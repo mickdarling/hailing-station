@@ -86,6 +86,7 @@ extension RootView {
                         showListening()
                     }
                 } : nil, listening: showListening, routes: showRoutes))
+                .environment(playback)
         } else {
             VoiceDockView(state: .resolve(talk: TalkActivity(phase: .idle, sendPending: false, interrupting: false),
                                           destination: screenDestination,

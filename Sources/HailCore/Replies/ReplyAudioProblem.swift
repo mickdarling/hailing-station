@@ -156,6 +156,9 @@ extension ReplyPlaybackController {
         }
     }
 
+    /// A later text-only reply leaves the last complete reply's audio available for replay.
+    public var hasReplayAudio: Bool { !lastAudio.isEmpty }
+
     /// Replay eligibility is independent of whether a stream still contains retained storage.
     func retainedReplayAudio(in stream: ReplyStreamState) -> [AudioPayload]? {
         guard !stream.audioNotKeptWhilePaused else { return nil }

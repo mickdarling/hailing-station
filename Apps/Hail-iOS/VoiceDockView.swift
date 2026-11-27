@@ -10,6 +10,8 @@ import SwiftUI
 /// it never takes Space from text selection or an editor.
 struct VoiceDockView: View {
     @Environment(\.stationPalette) private var palette
+    /// The connected station supplies its window's global player for the More menu.
+    @Environment(ReplyPlaybackController.self) private var playback: ReplyPlaybackController?
     let state: VoiceDockState
     /// The owner's live caption. It shows only while `state.showsCaption`.
     let caption: String?
@@ -80,15 +82,6 @@ struct VoiceDockView: View {
         .accessibilityIdentifier(talkIdentifier)
     }
 
-    private enum AccessoryTitle: String {
-        case paste = "Paste"
-        case interrupt = "Interrupt"
-        case privacy = "Privacy"
-        case more = "More controls"
-
-        var compact: String { self == .more ? "More" : rawValue }
-    }
-
     /// Side by side as icons, or, at accessibility sizes, stacked full width with their titles (Codex review of
     /// #1155): three scaled icon targets in a row would push controls off a narrow iPhone.
     private var accessories: some View {
@@ -127,6 +120,20 @@ struct VoiceDockView: View {
 
     private var moreMenu: some View {
         Menu {
+            if let playback {
+                Button("Replay", systemImage: "arrow.counterclockwise", action: playback.replayLatest)
+                    .disabled(playback.isCaptureSuppressed || !playback.hasReplayAudio)
+                    .accessibilityIdentifier("station.voice-dock.replay")
+                Button(playback.isMuted ? "Unmute" : "Mute",
+                       systemImage: playback.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                       action: playback.toggleMute)
+                    #if os(iOS)
+                    .accessibilityActivationPoint(.center)
+                    .menuActionDismissBehavior(.enabled)
+                    #endif
+                    .accessibilityIdentifier("station.voice-dock.mute")
+                Divider()
+            }
             Button("Audio routes", systemImage: "speaker.wave.2") { onIntent(.audioRoutes) }
                 .accessibilityIdentifier("station.voice-dock.routes")
             Button("Listening controls", systemImage: "ear") { onIntent(.listeningControls) }
@@ -162,6 +169,15 @@ struct VoiceDockView: View {
             .frame(minWidth: target, minHeight: target)
         }
     }
+}
+
+private enum AccessoryTitle: String {
+    case paste = "Paste"
+    case interrupt = "Interrupt"
+    case privacy = "Privacy"
+    case more = "More controls"
+
+    var compact: String { self == .more ? "More" : rawValue }
 }
 
 #Preview("Voice dock · synthetic") {
