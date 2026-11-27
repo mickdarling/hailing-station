@@ -33,6 +33,11 @@ extension StationScreenSeed {
         }
         await store.upsert(endpoint)
         if self != .offline { await store.connect(endpoint.id) }
+        if self == .destinations,
+           let annex = try? HostEndpoint(id: "annex", name: "Annex Mac", url: url.appendingPathComponent("annex")) {
+            await store.upsert(annex)
+            await store.connect(annex.id)
+        }
     }
 
     @MainActor func finishThread(in store: HostConnectionStore, playback: ReplyPlaybackController) {
@@ -55,7 +60,7 @@ extension StationScreenSeed {
             playback.ingest(event)
             playback.togglePause()
             if self == .captureSuppressed { playback.beginCaptureSuppression() }
-        case .ready, .offline: break
+        case .ready, .offline, .destinations: break
         }
     }
 
@@ -113,7 +118,10 @@ private actor StationSeedSocket: WebSocketTransport {
                                         capabilities: ["select_target", PastedText.capability],
                                         deviceName: "Studio Mac"))
         case .listTargets:
-            response = .targets([TargetInfo(id: "tmux:ui-test-seed", kind: "tmux", name: "Workbench", alive: true)])
+            response = .targets([
+                TargetInfo(id: "tmux:ui-test-seed", kind: "tmux", name: "Workbench", alive: true),
+                TargetInfo(id: "tmux:archive", kind: "tmux", name: "Archive", alive: false)
+            ])
         case .ping(let nonce): response = .pong(nonce: nonce)
         case .select(let target) where target == "tmux:ui-test-seed": return
         default: throw HostConnectionFailure.notReady

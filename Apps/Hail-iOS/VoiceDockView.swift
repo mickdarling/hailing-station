@@ -117,36 +117,9 @@ struct VoiceDockView: View {
     }
 
     private var moreMenu: some View {
-        Menu {
-            if let playback {
-                Button("Replay", systemImage: "arrow.counterclockwise", action: playback.replayLatest)
-                    .disabled(!playback.canReplayLatest)
-                    .accessibilityIdentifier("station.voice-dock.replay")
-                Button(playback.isMuted ? "Unmute" : "Mute",
-                       systemImage: playback.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
-                       action: playback.toggleMute)
-                    #if os(iOS)
-                    .accessibilityActivationPoint(.center)
-                    .menuActionDismissBehavior(.enabled)
-                    #endif
-                    .accessibilityIdentifier("station.voice-dock.mute")
-                Divider()
-            }
-            Button("Audio routes", systemImage: "speaker.wave.2") { onIntent(.audioRoutes) }
-                .accessibilityIdentifier("station.voice-dock.routes")
-            Button("Listening controls", systemImage: "ear") { onIntent(.listeningControls) }
-                .accessibilityIdentifier("station.voice-dock.listening")
-            if !wide, state.escape != .hidden {
-                Divider()
-                Button("Interrupt", systemImage: "xmark.octagon", role: .destructive) { onIntent(.escape) }
-                    .disabled(state.escape != .enabled)
-                    .accessibilityHint("Discards any active recording and sends Escape immediately to the target.")
-            }
-        } label: {
+        StationDockMoreMenu(playback: playback, escape: wide ? .hidden : state.escape, onIntent: onIntent) {
             accessoryLabel(.more, symbol: "ellipsis")
         }
-        .buttonStyle(.bordered)
-        .accessibilityIdentifier("station.voice-dock.more")
     }
 
     @ViewBuilder

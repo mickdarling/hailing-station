@@ -3,15 +3,13 @@ import SwiftUI
 
 extension RootView {
     var redesignedStation: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { tick in
-            stationScreen(privacy: stationPrivacy(at: tick.date))
-        }
-    }
-
-    private func stationScreen(privacy: StationScreenPrivacy) -> some View {
         StationScreen(hasDestination: destination != nil, needsRecovery: needsStationRecovery,
             header: { screenHeader }, listening: { phase, details in
-                stationRail(talk: phase, details: details, privacy: privacy)
+                TimelineView(.periodic(from: .now, by: 1)) { tick in
+                    let privacy = stationPrivacy(at: tick.date)
+                    stationRail(talk: phase, details: details, privacy: privacy)
+                        .preference(key: StationDockPrivacyKey.self, value: privacy)
+                }
                 ambientListeningSurface.stationCollapsed(!details.wrappedValue)
             }, pane: { details, recovery, review in
                 StationConversationPane(hasThread: chatThread != nil, needsSetup: stationAvailability == .unconfigured,
@@ -20,10 +18,10 @@ extension RootView {
                     fallback: { if destination == nil { conversationSurface } }, tools: { stationTools },
                     openDevices: openDevices, showsTools: details || destination == nil,
                     showsRecovery: recovery, reviewRecovery: review)
-            }, dock: { listening, routes in
+            }, dock: { privacy, listening, routes in
                 screenDock(privacy: privacy, showListening: listening, showRoutes: routes)
             },
-            routes: { audioSettingsOverview }, recoveryState: recoveryState,
+            routes: { dockRoutes }, recoveryState: recoveryState,
             inspectConnection: openDevices, chooseDestination: { showingDestinations = true })
             #if STATION_UI_FIXTURES
             .task(id: chatThread?.targetID) {
@@ -33,6 +31,14 @@ extension RootView {
             #if os(macOS)
             .stationBuildFooter()
             #endif
+    }
+
+    @ViewBuilder private var dockRoutes: some View {
+        #if os(iOS)
+        ScrollView { AudioRouteSummaryView(model: audioRoutes).padding() }
+        #else
+        audioSettingsOverview
+        #endif
     }
 
     private func openDevices() { navigation.apply(.select(.devices)) }
@@ -68,25 +74,26 @@ extension RootView {
     }
 
     @ViewBuilder
-    private func screenDock(privacy: StationScreenPrivacy, showListening: @escaping () -> Void,
+    private func screenDock(privacy: StationScreenPrivacy?, showListening: @escaping () -> Void,
                             showRoutes: @escaping () -> Void) -> some View {
         if let destination {
             let generation = connections.snapshots[destination.hostID]?.connectionGeneration
-            let stillDisplayed = {
+            let stillDisplayed: @MainActor @Sendable () -> Bool = {
                 self.destination == destination && connections.snapshots[destination.hostID]?.connectionGeneration
                     == generation
             }
             stationTranscription(for: destination).renderingDock(StationDockControls(
                 destination: { stillDisplayed() ? screenDestination : .none },
-                privacy: privacy.dockEnabled ? {
-                    guard stillDisplayed() else { return }
+                privacy: privacy?.dockEnabled == true ? {
+                    guard let privacy, stillDisplayed(), stationPrivacy() == privacy else { return }
                     if privacy.intent != nil {
                         activateStationPrivacy(privacy)
-                    } else if stationPrivacy() == privacy {
+                    } else {
                         showListening()
                     }
                 } : nil, listening: showListening, routes: showRoutes))
                 .environment(playback)
+                .environment(\.stationDockActionIsCurrent, stillDisplayed)
         } else {
             VoiceDockView(state: .resolve(talk: TalkActivity(phase: .idle, sendPending: false, interrupting: false),
                                           destination: screenDestination,
