@@ -29,6 +29,11 @@ public enum Schema {
         ])
     ])
 
+    private static let helloUUID: JSONValue = .object([
+        "type": .string("string"), "format": .string("uuid"),
+        "pattern": .string("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+    ])
+
     private static func payloadRule(_ type: FrameType) -> JSONValue {
         .object([
             "if": .object(["properties": .object(["type": .object(["const": .string(type.rawValue)])])]),
@@ -320,10 +325,7 @@ public enum Schema {
                 "capabilities": .object(["type": .string("array"), "items": .object(["type": .string("string")])]),
                 "deviceName": .object(["type": .string("string")]),
                 "deviceKind": .object(["enum": .array(AmbientTakeOver.deviceKinds.map(JSONValue.string))]),
-                "hostInstance": .object([
-                    "type": .string("string"), "format": .string("uuid"),
-                    "pattern": .string("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
-                ])
+                "deviceID": helloUUID, "hostInstance": helloUUID
             ]),
             "targets": .object([
                 "type": .string("array"),

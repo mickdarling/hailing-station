@@ -220,6 +220,7 @@ public actor HostSession {
     var peerCapabilities: Set<String> = []
     /// The device class its hello gave (#366), already checked against `AmbientTakeOver.deviceKinds`; or nil.
     var peerDeviceKind: String?
+    private(set) var peerDeviceID: UUID?
     // Every ledger write includes an audio admission (even final-only audio) or a retirement. A stop snapshots
     // the revision after its own retirement, so subsequent audio cannot hide inside the duplicate-stop window.
     var replyFlightRevision: UInt64 = 0
@@ -432,6 +433,7 @@ extension HostSession {
         peerName = hello.deviceName
         peerCapabilities = Set(hello.capabilities.prefix(64))
         peerDeviceKind = AmbientTakeOver.deviceKind(hello.deviceKind)
+        peerDeviceID = hello.deviceID
         let info = HelloInfo(
             versions: VersionNegotiation.supported,
             capabilities: authorizer.capabilities + [ReplySegments.capability, ModeSnapshot.capability]
