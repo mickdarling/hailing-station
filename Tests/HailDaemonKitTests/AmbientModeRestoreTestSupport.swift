@@ -37,7 +37,7 @@ final class RestoreRig: Sendable {
     let fake: FakeRightyo
     let env: AmbientWiringRig
     let clock = RestoreClock()
-    private let events = DuckEvents()
+    let events = DuckEvents()
     private let hooks = RestoreHooks()
     private let sessions = Mutex<[URLSession]>([])
     var router: AmbientRightyoRouter { env.router }

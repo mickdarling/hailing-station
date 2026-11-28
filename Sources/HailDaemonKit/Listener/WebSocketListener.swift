@@ -59,16 +59,25 @@ enum PeerAmbientTeardownScope {
 
 /// Structured lifecycle data only. Frame payloads and transcript text never enter listener logs.
 public struct WebSocketListenerEvent: Codable, Sendable, Equatable {
+    public struct AmbientAttribution: Codable, Sendable, Equatable {
+        public let deviceKind: String?
+        public let deviceID: UUID?
+        public let producerSessionID: String
+    }
+
     public var event: String
     public var sessionID: UUID?
     public var endpoint: String?
     public var detail: String?
+    public var ambientAttribution: AmbientAttribution?
 
-    public init(event: String, sessionID: UUID? = nil, endpoint: String? = nil, detail: String? = nil) {
+    public init(event: String, sessionID: UUID? = nil, endpoint: String? = nil, detail: String? = nil,
+                ambientAttribution: AmbientAttribution? = nil) {
         self.event = event
         self.sessionID = sessionID
         self.endpoint = endpoint
         self.detail = detail
+        self.ambientAttribution = ambientAttribution
     }
 }
 
@@ -269,6 +278,8 @@ extension WebSocketListener {
                                   sessionUpdatesEnabled: sessionUpdates.policy.enabled,
                                   modeSnapshot: { [ambient] in
             ambient?.modeSnapshot(connection: $0) ?? [.duckMode(on: false), .mediaMode(on: false)]
+        }, didNegotiate: { [weak self] in
+            await self?.registerHello($1, connection: $0)
         }, snapshotPrivacyOff: { [weak self] in
             await self?.privacyOffFromSnapshot(connection: $0) ?? .refused
         }, deviceVoiceStop: deviceStop,
@@ -276,6 +287,12 @@ extension WebSocketListener {
             replyAudioQueue.selectionWillChange(connection, retiring: retiring,
                 to: .init(target: target, generation: generation))
         })
+    }
+
+    private func registerHello(_ hello: HelloInfo, connection: UUID) {
+        guard !stopped, peers.values.contains(where: { $0.session.connectionID == connection }) else { return }
+        let device = AmbientPeerDevice(name: hello.deviceName, deviceClass: hello.deviceKind, deviceID: hello.deviceID)
+        ambient?.registerDevice(device, connection: connection)
     }
 
     private func accept(_ connection: NWConnection) async {
@@ -342,6 +359,8 @@ public struct TaskProgressAmbientAudience: Sendable, Equatable {
 
 public protocol AmbientListenerWiring: AnyObject, Sendable {
     func attach(_ listener: WebSocketListener)
+    /// Register authorized hello claims for content-free Ambient lifecycle attribution.
+    func registerDevice(_ device: AmbientPeerDevice, connection: UUID)
     /// Read-only effective first-start state (#941); never arms the connection or consumes parked state.
     func modeSnapshot(connection: UUID) -> [ControlPayload]
     /// An authorized snapshot-capable device's own off: refused, an armed switch exit, or parks cleared
@@ -387,23 +406,28 @@ public protocol AmbientListenerWiring: AnyObject, Sendable {
 }
 
 extension AmbientListenerWiring {
+    public func registerDevice(_ device: AmbientPeerDevice, connection: UUID) {}
     public func observe(_ diagnostics: DiagnosticLog) async {}
     public func stop(connection: UUID, device: AmbientPeerDevice?) { stop(connection: connection) }
 }
 
-/// A connection's Hello claims (#735 meeting mode restore (MM-E)): its device name and class. Client claims, never
-/// authentication: compared only so a restored meeting never records another device by accident; never logged.
+/// Session-local hello claims used for continuity and mode attribution. They do not authenticate a peer.
 public struct AmbientPeerDevice: Sendable, Equatable {
     public let name: String
     public let deviceClass: String?
+    public let deviceID: UUID?
 
-    public init(name: String, deviceClass: String?) { (self.name, self.deviceClass) = (name, deviceClass) }
+    public init(name: String, deviceClass: String?, deviceID: UUID? = nil) {
+        self.name = name
+        self.deviceClass = deviceClass
+        self.deviceID = deviceID
+    }
 
     /// The same claimed device: both known, the same name and the same class, which must be known too (an unknown or
     /// absent class never matches).
     static func matches(_ one: AmbientPeerDevice?, _ other: AmbientPeerDevice?) -> Bool {
         guard let one, let other, one.deviceClass != nil else { return false }
-        return one == other
+        return one.deviceClass == other.deviceClass && one.name == other.name
     }
 }
 
@@ -893,6 +917,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         var closed: Set<UUID> = []
         /// Connections whose owner turned duck mode on (#735), kept like `media`. A connection is never in both.
         var duck: [UUID: AmbientDuckTimer] = [:]
+        var devices: [UUID: AmbientPeerDevice] = [:]
         /// #735 meeting mode restore (MM-E): the meeting or media mode a dropped connection left on, daemon-wide and
         /// in RAM only, until the next ambient start restores it or privacy, the owner's off or its expiry ends it.
         var parked: ParkedModes?
@@ -1128,6 +1153,10 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         // Device playback diagnostics already report the actual end to RightyO; do not synthesize another end.
     }
 
+    public func registerDevice(_ device: AmbientPeerDevice, connection: UUID) {
+        state.withLock { $0.devices[connection] = device }
+    }
+
     public func stop(connection: UUID) { stop(connection: connection, device: nil) }
 
     /// Teardown parks a meeting or media mode still on (MM-E), or privacy (#941), before removing it, for next start
@@ -1138,6 +1167,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
             state.deviceVoiceStops[connection] = nil
             state.stopConfirmations[connection] = nil
             state.voiceStopLogs[connection] = nil
+            state.devices[connection] = nil
             park(connection: connection, device: device, in: &state)
             state.media.removeValue(forKey: connection)?.timer.cancel()
             endMeeting(connection: connection, reason: "connection", in: &state)
@@ -1806,10 +1836,14 @@ extension AmbientRightyoRouter {
         // child's own bound from now (round 4); while private after "unavailable", a recovery entry announces it.
         registerPrivacy(pipeline, connection: connection, target: target,
                         in: &state)
+        let device = state.devices[connection]
+        let attribution = WebSocketListenerEvent.AmbientAttribution(
+            deviceKind: device?.deviceClass, deviceID: device?.deviceID, producerSessionID: pipeline.session
+        )
         state.runs[id]?.task = Task { [weak self] in
             if reload { self?.emit("ambient_reloaded", detail: nil) }
-            self?.emit("ambient_started", connection: connection, detail: nil)
-            await self?.run(pipeline, id: id, stream: stream, connection: connection)
+            self?.emit("ambient_started", connection: connection, detail: nil, attribution: attribution)
+            await self?.run(pipeline, id: id, stream: stream, connection: connection, attribution: attribution)
         }
         return id
     }
@@ -2029,7 +2063,8 @@ extension AmbientRightyoRouter {
     }
 
     private func run(
-        _ pipeline: RightyoAmbientPipeline, id: UUID, stream: UUID, connection: UUID
+        _ pipeline: RightyoAmbientPipeline, id: UUID, stream: UUID, connection: UUID,
+        attribution: WebSocketListenerEvent.AmbientAttribution
     ) async {
         var failure: String?
         let detail: String
@@ -2058,7 +2093,8 @@ extension AmbientRightyoRouter {
             state.runs[id]?.ending = true
             return state.runs[id]?.replaced == true
         }
-        emit("ambient_ended", detail: (replacedNow ? "replaced " : "") + detail)
+        emit("ambient_ended", connection: connection, detail: (replacedNow ? "replaced " : "") + detail,
+             attribution: attribution)
         let (stillActive, replaced, reported, sessionChanged, listener, waiters) = state.withLock { state in
             let run = state.runs.removeValue(forKey: id)
             let replaced = run?.replaced ?? false
@@ -2110,8 +2146,10 @@ extension AmbientRightyoRouter {
         }
     }
 
-    func emit(_ event: String, connection: UUID? = nil, detail: String?) {
-        log(WebSocketListenerEvent(event: event, sessionID: connection, detail: detail))
+    func emit(_ event: String, connection: UUID? = nil, detail: String?,
+              attribution: WebSocketListenerEvent.AmbientAttribution? = nil) {
+        log(WebSocketListenerEvent(event: event, sessionID: connection, detail: detail,
+                                   ambientAttribution: attribution))
     }
 }
 

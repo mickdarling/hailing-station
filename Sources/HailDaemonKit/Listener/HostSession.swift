@@ -200,6 +200,7 @@ public actor HostSession {
 
     /// Listener-owned state readers; absent for callers without ambient wiring. The off callback checks the
     /// live peer before clearing parks, so teardown and shutdown cannot authorize a late snapshot switch.
+    let didNegotiate: (@Sendable (UUID, HelloInfo) async -> Void)?
     let snapshot: @Sendable (UUID) -> [ControlPayload]
     let deviceVoiceStop: (@Sendable (UUID, Int?) async -> Void)?
     let snapshotOff: (@Sendable (UUID) async -> ModeSnapshotPrivacyOff)?
@@ -266,12 +267,14 @@ public actor HostSession {
         modeSnapshot: @escaping @Sendable (UUID) -> [ControlPayload] = { _ in
             [.duckMode(on: false), .mediaMode(on: false)]
         },
+        didNegotiate: (@Sendable (UUID, HelloInfo) async -> Void)? = nil,
         snapshotPrivacyOff: (@Sendable (UUID) async -> ModeSnapshotPrivacyOff)? = nil,
         deviceVoiceStop: (@Sendable (UUID, Int?) async -> Void)? = nil,
         selectionWillChange: (@Sendable (UUID, Set<String>, String, UUID) -> Void)? = nil
     ) {
         self.selectionWillChange = selectionWillChange
         self.deviceVoiceStop = deviceVoiceStop
+        self.didNegotiate = didNegotiate
         snapshot = modeSnapshot
         snapshotOff = snapshotPrivacyOff
         self.host = host
@@ -429,11 +432,12 @@ extension HostSession {
               let version = VersionNegotiation.choose(offered: hello.versions) else {
             return failure(.protocolVersion, "no shared protocol version", close: true)
         }
-        state = .ready(version: version)
         peerName = hello.deviceName
         peerCapabilities = Set(hello.capabilities.prefix(64))
         peerDeviceKind = AmbientTakeOver.deviceKind(hello.deviceKind)
         peerDeviceID = hello.deviceID
+        await didNegotiate?(connectionID, hello)
+        state = .ready(version: version)
         let info = HelloInfo(
             versions: VersionNegotiation.supported,
             capabilities: authorizer.capabilities + [ReplySegments.capability, ModeSnapshot.capability]
