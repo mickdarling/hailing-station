@@ -106,3 +106,33 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
         }
     }
 }
+
+#if os(iOS)
+/// The split detail owns the safe areas and the active navigation stack owns the native title bar.
+struct StationSplitDetailSurface: ViewModifier {
+    enum Layer { case canvas, titleBar }
+
+    @Environment(\.stationPalette) private var palette
+    let section: StationSection
+    let regularWidth: Bool
+    let layer: Layer
+
+    func body(content: Content) -> some View {
+        if regularWidth {
+            let color = palette[section == .station ? .elevatedSurface : .surface]
+            switch layer {
+            case .canvas:
+                content
+                    .background(color, ignoresSafeAreaEdges: .vertical)
+                    .containerBackground(color, for: .navigation)
+            case .titleBar:
+                content
+                    .toolbarBackground(color, for: .navigationBar)
+                    .toolbarBackgroundVisibility(.visible, for: .navigationBar)
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif

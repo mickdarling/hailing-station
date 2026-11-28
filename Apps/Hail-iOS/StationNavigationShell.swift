@@ -18,6 +18,7 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
     @State private var detailPath: [ShellDetailRoute] = []
     @Environment(\.horizontalSizeClass) private var sizeClass
     private var isCollapsed: Bool { sizeClass == .compact }
+    private var isRegularPad: Bool { idiom == .pad && sizeClass == .regular }
     private var showsCompactSidebar: Bool { idiom == .pad && isCollapsed && state.compactColumn == .sidebar }
     #else
     @State private var detailPath: [ShellTool] = []
@@ -73,6 +74,7 @@ extension StationNavigationShell {
             #if os(iOS)
             .toolbar { if !isCollapsed { toggle } }
             .environment(\.shellSidebarToggle, isCollapsed ? nil : toggle)
+            .modifier(StationSplitDetailSurface(section: state.section, regularWidth: isRegularPad, layer: .canvas))
             #endif
         return NavigationSplitView(columnVisibility: columnVisibility(sidebarVisible),
                                    preferredCompactColumn: compactColumn) {
@@ -137,11 +139,14 @@ extension StationNavigationShell {
     #else
     private var pages: some View {
         NavigationStack(path: $detailPath) {
-            if state.section == .station {
-                StationSlot().toolbar(idiom == .phone ? .hidden : .automatic, for: .navigationBar)
-            } else {
-                detail(state.section).scrollContentBackground(.hidden).background(palette[.surface])
+            Group {
+                if state.section == .station {
+                    StationSlot().toolbar(idiom == .phone ? .hidden : .automatic, for: .navigationBar)
+                } else {
+                    detail(state.section).scrollContentBackground(.hidden).background(palette[.surface])
+                }
             }
+            .modifier(StationSplitDetailSurface(section: state.section, regularWidth: isRegularPad, layer: .titleBar))
         }
     }
 
@@ -155,9 +160,7 @@ extension StationNavigationShell {
     }
 
     @ViewBuilder private var stationPage: some View {
-        let stack = NavigationStack {
-            detail(.station).stationHiddenNavigationBar().stationAccessibilityScope()
-        }
+        let stack = NavigationStack { detail(.station).stationHiddenNavigationBar().stationAccessibilityScope() }
         if Dock.self == EmptyView.self { stack } else {
             // SwiftUI hosts the inset separately from the root (#1183).
             stack.safeAreaInset(edge: .bottom, spacing: 0) { dock(.station).stationAccessibilityScope() }

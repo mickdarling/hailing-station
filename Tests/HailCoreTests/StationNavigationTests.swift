@@ -38,6 +38,15 @@ struct StationNavigationTests {
         #expect(state.showsInspector)
     }
 
+    @Test func splitViewReportingDetailOnlyKeepsTheSidebarChoiceAcrossFullConversation() {
+        var state = StationNavigationState()
+        state.apply(.toggleFullConversation)
+        #expect(state.layout(for: .pad) == .split(sidebarVisible: false))
+        state.apply(.setSidebarHidden(true))
+        state.apply(.toggleFullConversation)
+        #expect(state.layout(for: .pad) == .split(sidebarVisible: true))
+    }
+
     @Test func fullConversationAppliesOnlyToTheStation() {
         var state = StationNavigationState(section: .settings)
         state.apply(.toggleFullConversation)
