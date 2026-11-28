@@ -50,7 +50,16 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
 
     @ViewBuilder private var arrangement: some View {
         switch state.layout(for: idiom) {
-        case .split(let sidebarVisible): split(sidebarVisible: sidebarVisible)
+        case .split(let sidebarVisible):
+            #if os(iOS)
+            VStack(spacing: 0) {
+                split(sidebarVisible: sidebarVisible)
+                // The collapsed split view owns its navigation bar and pushes. Tabs stay outside that stack.
+                if isCollapsed && state.compactColumn == .detail && !state.fullConversation { tabBar }
+            }
+            #else
+            split(sidebarVisible: sidebarVisible)
+            #endif
         #if os(iOS)
         case .tabs(let tabBarVisible):
             VStack(spacing: 0) {
@@ -83,6 +92,9 @@ extension StationNavigationShell {
                 .background(palette[.sidebar])
                 .navigationTitle(isCollapsed ? "Hailing Station" : "")
                 .navigationSplitViewColumnWidth(min: 180, ideal: 215, max: 260)
+                #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
+                .overlay(alignment: .bottomLeading) { StationSidebarStateFixture() }
+                #endif
         } detail: {
             if Inspector.self == EmptyView.self { column } else {
                 column.inspector(isPresented: inspectorPresented) {

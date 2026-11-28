@@ -68,8 +68,16 @@ struct HailApp: App {
         }
     }
 
-    private var stationWindow: some View {
-        stationContent.modifier(AppearanceSettingsPresentation())
+    @ViewBuilder private var stationWindow: some View {
+        let window = stationContent.modifier(AppearanceSettingsPresentation())
+        #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
+        if StationRedesignLaunch.idiom == .pad,
+           ProcessInfo.processInfo.arguments.contains("-fixture-compact-station-window") {
+            window.frame(maxWidth: 402).background { StationCompactWidthFixture() }
+        } else { window }
+        #else
+        window
+        #endif
     }
 
     @ViewBuilder
