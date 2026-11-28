@@ -58,6 +58,10 @@ extension RootView {
                 StationExpandToggle(expanded: Binding(get: { navigation.fullConversation }, set: { expanded in
                     if expanded != navigation.fullConversation { navigation.apply(.toggleFullConversation) }
                 }))
+                #if os(iOS)
+                .accessibilityValue(navigation.fullConversation ? "Full screen" : "Standard view",
+                                    isEnabled: StationPlatform.supportsWideLayout && horizontalSizeClass == .regular)
+                #endif
                 .padding(.trailing, 12)
             }
         }

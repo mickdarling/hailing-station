@@ -116,6 +116,8 @@ public struct StationNavigationState: Equatable, Sendable {
             guard section == .station else { return }
             fullConversation.toggle()
         case .setSidebarHidden(let hidden):
+            // The split view can report detail-only as it enters full conversation. Keep the user's sidebar choice.
+            guard !hidden || !fullConversation else { return }
             sidebarHidden = hidden
             // Revealing the sidebar asks for navigation, which full mode hides.
             if !hidden { fullConversation = false }
