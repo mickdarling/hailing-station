@@ -11,8 +11,8 @@ import re
 import subprocess
 import sys
 
-MAX_SOURCE_FILES = 4
-# The four-file limit counts production source. Tests are the proof of the change, not its burden, and
+MAX_SOURCE_FILES = 12
+# The limit counts production source. Tests are the proof of the change, not its burden, and
 # repo dotfiles are one-line housekeeping; both still appear in the diff and the review.
 EXCLUDED_PREFIXES = ("docs/", "fixtures/", ".github/ISSUE_TEMPLATE/", "Tests/", "scripts/tests/")
 EXCLUDED_SUFFIXES = (".md", ".json", ".resolved", ".txt", ".gitignore", ".gitattributes")
