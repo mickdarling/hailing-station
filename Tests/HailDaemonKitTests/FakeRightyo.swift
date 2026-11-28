@@ -14,7 +14,7 @@ struct FakeRightyo {
     let config: URL
 
     static let shared: URL = {
-        let directory = TestScratch.register(physical(FileManager.default.temporaryDirectory.appendingPathComponent(
+        let directory = TestScratch.register(physical(TestScratch.directory.appendingPathComponent(
             "fake-rightyo-shared-\(getpid())")))
         let executable = directory.appendingPathComponent("rightyo")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -36,7 +36,7 @@ struct FakeRightyo {
     }
 
     init(_ body: String, mode: mode_t = 0o755) throws {
-        directory = TestScratch.register(Self.physical(FileManager.default.temporaryDirectory
+        directory = TestScratch.register(Self.physical(TestScratch.directory
             .appendingPathComponent("fake-rightyo-\(UUID().uuidString)")))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         config = directory.appendingPathComponent("config.json")

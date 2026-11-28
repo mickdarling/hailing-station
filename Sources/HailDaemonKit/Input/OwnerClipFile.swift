@@ -7,6 +7,7 @@ final class OwnerClipFile: Sendable {
     enum Failure: String, Error { case invalidName, unsafeDirectory, exists, writeFailed }
     private let home: URL
     private let filename: String
+    static let stageDirectoryName = ".clip-staging-" + UUID().uuidString
 
     init(name: String, home: URL) throws {
         guard Self.valid(name) else { throw Failure.invalidName }
@@ -75,11 +76,11 @@ extension OwnerClipFile {
         return false
     }
 
-    private static func openDirectory(home: URL, create: Bool) throws -> Int32 {
+    private static func openDirectory(home: URL, create: Bool, leaf: String = "recordings") throws -> Int32 {
         var parent = try openHome(home)
         do {
             var info = stat()
-            for component in [".local", "share", "rightyo-fixtures", "recordings"] {
+            for component in [".local", "share", "rightyo-fixtures", leaf] {
                 if create, mkdirat(parent, component, 0o700) != 0, errno != EEXIST { throw Failure.unsafeDirectory }
                 let child = openat(parent, component, directoryFlags)
                 guard child >= 0 else { throw Failure.unsafeDirectory }
@@ -87,7 +88,7 @@ extension OwnerClipFile {
                 parent = child
                 guard fstat(child, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o022 == 0,
                       !CodexLauncher.hasExtendedACL(descriptor: child),
-                      component != "recordings" || info.st_mode & 0o7777 == 0o700 else { throw Failure.unsafeDirectory }
+                      component != leaf || info.st_mode & 0o7777 == 0o700 else { throw Failure.unsafeDirectory }
             }
             return parent
         } catch {
@@ -105,14 +106,19 @@ extension OwnerClipFile {
     final class Staged: Sendable {
         private let home: URL
         private let directory: Int32
+        private let namespace: OwnerClipStageNamespace
         private let file: Int32
         private let temporary: String
         private let filename: String
 
-        fileprivate init(home: URL, directory: Int32, file: Int32, temporary: String, filename: String) {
+        fileprivate init(home: URL, directory: Int32, namespace: OwnerClipStageNamespace, file: Int32,
+                         temporary: String, filename: String) {
             self.home = home
+            self.namespace = namespace
             (self.directory, self.file, self.temporary, self.filename) = (directory, file, temporary, filename)
         }
+
+        fileprivate var descriptor: Int32 { file }
 
         deinit {
             discard()
@@ -120,17 +126,22 @@ extension OwnerClipFile {
             close(directory)
         }
 
-        func discard() {
-            if stillOwnsStage { unlinkat(directory, temporary, 0) }
+        func discard() { discard(beforeRemoval: {}) }
+
+        func discard(beforeRemoval: () throws -> Void) rethrows {
+            guard stillOwnsStage else { return }
+            try beforeRemoval()
+            unlinkat(namespace.payloads, temporary, 0)
         }
 
         private var stillOwnsStage: Bool {
             var original = stat(), named = stat()
-            return fstat(file, &original) == 0 && fstatat(directory, temporary, &named, AT_SYMLINK_NOFOLLOW) == 0
+            return fstat(file, &original) == 0
+                && fstatat(namespace.payloads, temporary, &named, AT_SYMLINK_NOFOLLOW) == 0
                 && original.st_dev == named.st_dev && original.st_ino == named.st_ino
         }
 
-        func publish() throws {
+        func publish(beforeRename: () throws -> Void = {}) throws {
             let current = try OwnerClipFile.openDirectory(home: home, create: false)
             defer { close(current) }
             var pinned = stat(), visible = stat()
@@ -139,7 +150,8 @@ extension OwnerClipFile {
                 throw Failure.unsafeDirectory
             }
             guard stillOwnsStage else { throw Failure.writeFailed }
-            guard renameatx_np(directory, temporary, directory, filename, UInt32(RENAME_EXCL)) == 0 else {
+            try beforeRename()
+            guard renameatx_np(namespace.payloads, temporary, directory, filename, UInt32(RENAME_EXCL)) == 0 else {
                 throw errno == EEXIST ? Failure.exists : Failure.writeFailed
             }
         }
@@ -148,20 +160,14 @@ extension OwnerClipFile {
     /// The requested name never contains partial bytes. The stage owns cleanup until exclusive publication.
     func stage(_ pcm: Data, writePCM: (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) })
         throws -> Staged {
-        let directory = try Self.openDirectory(home: home, create: false)
-        let temporary = ".clip-" + UUID().uuidString
-        let file = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard file >= 0 else {
-            close(directory)
-            throw Failure.writeFailed
-        }
-        let staged = Staged(home: home, directory: directory, file: file, temporary: temporary, filename: filename)
+        let staged = try makeStage()
+        let file = staged.descriptor
         do {
             guard fchmod(file, 0o600) == 0, !CodexLauncher.hasExtendedACL(descriptor: file) else {
                 throw Failure.writeFailed
             }
             let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
-            try handle.write(contentsOf: Self.header(bytes: pcm.count))
+            try handle.write(contentsOf: OwnerClipWAV.header(bytes: pcm.count))
             try writePCM(handle, pcm)
             try handle.synchronize()
             return staged
@@ -170,25 +176,23 @@ extension OwnerClipFile {
         }
     }
 
-    func save(_ pcm: Data) throws { try stage(pcm).publish() }
-
-    private static func header(bytes: Int) -> Data {
-        var data = Data("RIFF".utf8)
-        func append<T: FixedWidthInteger>(_ value: T) {
-            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+    private func makeStage() throws -> Staged {
+        let directory = try Self.openDirectory(home: home, create: false)
+        do {
+            let root = try Self.openDirectory(home: home, create: true, leaf: Self.stageDirectoryName)
+            let namespace = try OwnerClipStageNamespace(root: root)
+            let temporary = ".clip-" + UUID().uuidString
+            let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+            let file = openat(namespace.payloads, temporary, flags, 0o600)
+            guard file >= 0 else { throw Failure.writeFailed }
+            return Staged(home: home, directory: directory, namespace: namespace, file: file,
+                          temporary: temporary, filename: filename)
+        } catch {
+            close(directory)
+            throw error
         }
-        append(UInt32(36 + bytes))
-        data.append(contentsOf: "WAVEfmt ".utf8)
-        append(UInt32(16))
-        append(UInt16(1))
-        append(UInt16(1))
-        append(UInt32(16_000))
-        append(UInt32(32_000))
-        append(UInt16(2))
-        append(UInt16(16))
-        data.append(contentsOf: "data".utf8)
-        append(UInt32(bytes))
-        return data
     }
+
+    func save(_ pcm: Data) throws { try stage(pcm).publish() }
 }
 #endif

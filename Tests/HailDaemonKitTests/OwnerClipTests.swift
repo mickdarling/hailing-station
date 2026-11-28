@@ -8,6 +8,10 @@ import Testing
     struct Home {
         let root = FakeRightyo.physical(TestScratch.directory.appendingPathComponent(UUID().uuidString))
         var directory: URL { root.appendingPathComponent(".local/share/rightyo-fixtures/recordings") }
+        var staging: URL {
+            root.appendingPathComponent(".local/share/rightyo-fixtures/" + OwnerClipFile.stageDirectoryName)
+        }
+        var stagePayloads: URL { staging.appendingPathComponent("payloads") }
         var output: URL { directory.appendingPathComponent("example.wav") }
         init() throws { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
         func remove() { try? FileManager.default.removeItem(at: root) }
@@ -114,8 +118,7 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: retired.path).isEmpty)
     }
 
-    @Test(arguments: ["leaderExit", "stopped", "cancelled", "error"])
-    func endingWithEOFPendingDiscardsTheWrittenPrefix(_ ending: String) async throws {
+    @Test func leaderExitWithEOFPendingDiscardsTheWrittenPrefix() async throws {
         let home = try Home()
         defer { home.remove() }
         let clock = ClipTestClock()
@@ -132,15 +135,7 @@ import Testing
         #expect(writer.write(Data([23, 24]), publicPCM: true))
         worker.sync {}
         #expect(try reader.read(upToCount: 2) == Data([23, 24]))
-        if ending == "leaderExit" {
-            exit.signal(.exited(0))
-        } else {
-            let line = """
-                {"schema_version":1,"type":"session","session_id":"demo","sequence":2,
-                 "emitted_at_ms":1,"phase":"\(ending)","reason":"done"}
-                """
-            writer.observeClipTerminal(try RightyoInputEvent.decode(Data(line.utf8)))
-        }
+        exit.signal(.exited(0))
         #expect(!writer.startClip(replacement))
         clock.expire()
         let result = await clip.result()

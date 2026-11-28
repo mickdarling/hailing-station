@@ -21,25 +21,70 @@ import Testing
         #expect(try FileManager.default.contentsOfDirectory(atPath: home.directory.path) == ["example.wav"])
     }
 
-    @Test func stagingCleanupPreservesAReplacementAtTheStagingName() throws {
+    @Test func stageCleanupDoesNotFollowAReplacementDirectoryAfterAWriteError() throws {
         let home = try OwnerClipTests.Home()
         defer { home.remove() }
         let file = try OwnerClipFile(name: "example", home: home.root)
-        let sentinel = Data([9, 10])
         let retired = home.root.appendingPathComponent("retired")
+        let sentinel = Data([9, 10])
+        var replacement: URL?
         #expect(throws: OwnerClipFile.Failure.writeFailed) {
-            try file.stage(Data([1, 2])) { _, _ in
-                let stagedName = try #require(FileManager.default.contentsOfDirectory(atPath: home.directory.path)
-                    .first { $0.hasPrefix(".clip-") })
-                let staged = home.directory.appendingPathComponent(stagedName)
-                try FileManager.default.moveItem(at: staged, to: retired)
-                try sentinel.write(to: staged, options: .withoutOverwriting)
+            try file.stage(Data([1, 2])) { handle, _ in
+                let stagePath = try Self.path(of: handle)
+                try FileManager.default.moveItem(at: home.staging, to: retired)
+                try FileManager.default.createDirectory(at: home.stagePayloads, withIntermediateDirectories: true)
+                try sentinel.write(to: stagePath, options: .withoutOverwriting)
+                replacement = stagePath
                 throw CocoaError(.fileWriteOutOfSpace)
             }
         }
-        let files = try FileManager.default.contentsOfDirectory(at: home.directory, includingPropertiesForKeys: nil)
-        #expect(files.count == 1)
-        #expect(try Data(contentsOf: #require(files.first)) == sentinel)
+        #expect(try Data(contentsOf: #require(replacement)) == sentinel)
+        let payloads = retired.appendingPathComponent("payloads")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: payloads.path).isEmpty)
+    }
+
+    @Test(arguments: [true, false])
+    func replacingTheStagingDirectoryAfterTheCheckCannotRedirectTheOperation(_ publish: Bool) throws {
+        let home = try OwnerClipTests.Home()
+        defer { home.remove() }
+        let file = try OwnerClipFile(name: "example", home: home.root)
+        var source: URL?
+        var staged: OwnerClipFile.Staged? = try file.stage(Data([1, 2])) { handle, pcm in
+            source = try Self.path(of: handle)
+            try handle.write(contentsOf: pcm)
+        }
+        let stagePath = try #require(source)
+        let retired = home.root.appendingPathComponent("retired-stage")
+        let sentinel = Data([9, 10])
+        let swap = {
+            // The competing process knows the exact pathname and runs after the production identity check.
+            let attempt = rename(stagePath.path, home.root.appendingPathComponent("stolen").path)
+            let error = errno
+            try #require(attempt == -1 && error == EACCES)
+            try FileManager.default.moveItem(at: home.staging, to: retired)
+            try FileManager.default.createDirectory(at: home.stagePayloads, withIntermediateDirectories: true)
+            try sentinel.write(to: stagePath, options: .withoutOverwriting)
+        }
+        if publish {
+            try #require(staged).publish(beforeRename: swap)
+            #expect(try Data(contentsOf: home.output).dropFirst(44) == Data([1, 2]))
+        } else {
+            try #require(staged).discard(beforeRemoval: swap)
+            #expect(!FileManager.default.fileExists(atPath: home.output.path))
+        }
+        staged = nil
+        #expect(try Data(contentsOf: stagePath) == sentinel)
+        let payloads = retired.appendingPathComponent("payloads")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: payloads.path).isEmpty)
+    }
+
+    private static func path(of file: FileHandle) throws -> URL {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let result = fcntl(file.fileDescriptor, F_GETPATH, &buffer)
+        try #require(result == 0)
+        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        let path = try #require(String(bytes: bytes, encoding: .utf8))
+        return URL(fileURLWithPath: path)
     }
 
     @Test func homeACLCheckStaysOnThePinnedInodeWhenAnAncestorMoves() throws {

@@ -348,6 +348,10 @@ extension RightyoAmbientPipeline {
 }
 
 extension RightyoAmbientPipeline {
+    var clipOutput: ClipOutputReceipt { child.lines.base.queued.clipOutput }
+
+    func startOwnerClip(_ clip: OwnerClip) -> Bool { child.input.startClip(clip, output: clipOutput) }
+
     private func closeRunInput() {
         child.input.endClipStream()
         requestOutcomes.close()
@@ -360,8 +364,6 @@ extension RightyoAmbientPipeline {
     /// agent. A turn is at most one of them.
     private func consumeRequestOutcome(_ event: RightyoInputEvent) async throws -> Bool {
         let generation = requestOutcomes.generation
-        // A terminal line revokes before the actor hop. A malformed terminal line ends the run too.
-        child.input.observeClipTerminal(event)
         let admitted = try await consumer.consume(event)
         if admitted, event.type == "request", let generation, let producer = event.requestId,
            let receipt = await consumer.lastReceipt, let reference = receipt.request {
@@ -433,7 +435,7 @@ extension RightyoAmbientPipeline {
                                                          budget: elapsed - progress.writtenDuration)
             let prefix = gap?.bytes ?? 0
             let accepted = if let pcm {
-                child.input.write(pcm, leadingSilenceBytes: prefix)
+                child.input.write(pcm, leadingSilenceBytes: prefix, publicPCM: !privateAudio)
             } else {
                 child.input.withhold(byteCount: byteCount, leadingSilenceBytes: prefix)
             }
@@ -634,13 +636,14 @@ public struct RightyoChildLines: AsyncSequence, Sendable {
 
     static func read(_ output: Int32, into lines: AsyncThrowingStream<Data, any Error>.Continuation,
                      queued: RightyoByteCount) {
-        defer { close(output) }
+        defer { close(output); queued.clipOutput.end() }
         var buffer = [UInt8](repeating: 0, count: 16_384), line = Data(), open = true
         while true {
             let count = buffer.withUnsafeMutableBytes { Darwin.read(output, $0.baseAddress, $0.count) }
             if count < 0, errno == EINTR { continue }
             guard count > 0 else {
                 guard open else { return }
+                queued.clipOutput.end()
                 do {
                     guard count == 0 else { throw RightyoChildError.transportLost }
                     if try line.isEmpty || emit(line, into: lines, queued: queued) { lines.finish() }
@@ -649,6 +652,7 @@ public struct RightyoChildLines: AsyncSequence, Sendable {
             }
             guard open else { continue }
             do { open = try split(buffer[..<count], line: &line, into: lines, queued: queued) } catch {
+                queued.clipOutput.end()
                 lines.finish(throwing: error)
                 open = false
             }
@@ -673,6 +677,7 @@ public struct RightyoChildLines: AsyncSequence, Sendable {
     /// False once the reader is gone; throws `backlog` past the queued-byte bound (the stream itself is unbounded).
     private static func emit(_ line: Data, into lines: AsyncThrowingStream<Data, any Error>.Continuation,
                              queued: RightyoByteCount) throws -> Bool {
+        queued.clipOutput.observe(line)
         let fits = queued.withLock { total in
             guard total + line.count <= RightyoChildProcess.maxQueuedBytes else { return false }
             total += line.count
@@ -690,6 +695,7 @@ public struct RightyoChildLines: AsyncSequence, Sendable {
 /// The stderr byte count, shared with the drain thread without retaining the child.
 final class RightyoByteCount: Sendable {
     private let count = Mutex(0)
+    let clipOutput = ClipOutputReceipt()
     func withLock<Result: Sendable>(_ body: (inout Int) -> Result) -> Result { count.withLock { body(&$0) } }
 }
 

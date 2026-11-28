@@ -179,22 +179,17 @@ final class RightyoStdinWriter: Sendable {
 extension RightyoStdinWriter {
     func discardClip(_ reason: OwnerClip.Failure) { state.withLock { $0.clip?.discard(reason) } }
 
-    /// A terminal event ends recording eligibility even while the stdout pipe is still open.
-    func observeClipTerminal(_ event: RightyoInputEvent) {
-        guard event.type == "session", event.phase != "started" else { return }
-        endClipStream()
-    }
-
     func endClipStream() {
         clipStreamEnded.withLock { $0 = true }
         discardClip(.streamChanged)
     }
 
-    func startClip(_ clip: OwnerClip) -> Bool {
+    func startClip(_ clip: OwnerClip, output: ClipOutputReceipt = .init()) -> Bool {
         state.withLock {
-            guard $0.acceptsInput, clipStreamAlive else { return false }
+            guard $0.acceptsInput, clipStreamAlive, !output.ended else { return false }
             $0.clip = clip
-            clip.start(ineligible: { [weak self] in self?.clipStreamAlive == true ? nil : .streamChanged })
+            clip.start(ineligible: { [weak self] in self?.clipStreamAlive == true ? nil : .streamChanged },
+                       commit: output.commit)
             return true
         }
     }
