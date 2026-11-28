@@ -5,7 +5,7 @@ import Testing
 /// The writer's file rules: rotation, permissions, the clock guard, the descriptor, and what this writer
 /// remembers about what it wrote (#42 items 1 and 5).
 @Suite struct AuditLogFileTests {
-    let scratch = FileManager.default.temporaryDirectory
+    let scratch = TestScratch.directory
         .appendingPathComponent("hail-audit-\(UUID().uuidString)", isDirectory: true)
     var dir: URL { scratch.appendingPathComponent("audit", isDirectory: true) }
     let day1 = Date(timeIntervalSince1970: 1_789_800_000)

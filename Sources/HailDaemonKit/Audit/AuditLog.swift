@@ -22,6 +22,8 @@ public actor AuditLog {
     public static let earliestDate = Date(timeIntervalSince1970: 1_767_225_600)  // 2026-01-01T00:00:00Z
     public let directory: URL
     let now: @Sendable () -> Date
+    var byteLimit = AuditLog.maxBytes
+    var clipAuditReservations: [UUID: Int] = [:]
     var synchronize: @Sendable (Int32) -> Int32 = { fsync($0) }
     var chain: AuditChain?
     var day = ""
@@ -44,16 +46,7 @@ public actor AuditLog {
     /// Appends to today's file, rotating on a new UTC day; a failed write drops the chain for a re-verify.
     @discardableResult
     public func record(_ event: AuditEvent) throws -> AuditRecord {
-        let date = now()
-        guard date >= Self.earliestDate else { throw AuditLogError.clockBeforeBuild }
-        let today = AuditChain.day(of: date)
-        if chain == nil || today != day { try open(day: today, at: date) }
-        guard var chain else { throw AuditLogError.unwritable(directory.path) }
-        let record = try chain.append(event, at: date)
-        try write(try AuditChain.encodeLine(record) + "\n", to: descriptor)
-        self.chain = chain
-        written[day] = Written(salt: chain.salt, hash: chain.lastHash, count: Int(clamping: chain.nextSeq))
-        return record
+        try append(event, keeping: clipAuditReservedBytes)
     }
 
     public nonisolated func path(day: String) -> URL { directory.appendingPathComponent("\(day).jsonl") }
@@ -105,11 +98,17 @@ public actor AuditLog {
         return try lines(of: data, path: url.path)
     }
 
-    func write(_ line: String, to fd: Int32) throws {
+    func write(_ line: String, to fd: Int32, keeping reserve: Int = 0) throws {
         let bytes = Array(line.utf8)
-        guard lseek(fd, 0, SEEK_END) + off_t(bytes.count) <= off_t(Self.maxBytes) else {
-            let full = path(day: day).path
+        let end = lseek(fd, 0, SEEK_END)
+        guard end >= 0 else {
+            let failed = path(day: day).path
             reset()
+            throw AuditLogError.unwritable(failed)
+        }
+        guard end + off_t(bytes.count) <= off_t(byteLimit - reserve) else {
+            let full = path(day: day).path
+            if reserve == 0 { reset() }
             throw AuditLogError.fileRefused(path: full, reason: "day file at capacity")
         }
         let count = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress, $0.count) }

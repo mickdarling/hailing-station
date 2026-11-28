@@ -5,7 +5,7 @@ import Testing
 /// The day files (#42 items 1 and 5): private, append-only, verified before they are continued, one per
 /// UTC day, refused when tampered or mislabelled.
 @Suite struct AuditLogTests {
-    let scratch = FileManager.default.temporaryDirectory
+    let scratch = TestScratch.directory
         .appendingPathComponent("hail-audit-\(UUID().uuidString)", isDirectory: true)
     var dir: URL { scratch.appendingPathComponent("audit", isDirectory: true) }
     let day1 = Date(timeIntervalSince1970: 1_789_800_000)  // 2026-09-19T06:40:00Z

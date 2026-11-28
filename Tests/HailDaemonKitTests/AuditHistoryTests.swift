@@ -3,7 +3,7 @@ import Testing
 @testable import HailDaemonKit
 
 @Suite struct AuditHistoryTests {
-    let scratch = FileManager.default.temporaryDirectory
+    let scratch = TestScratch.directory
         .appendingPathComponent("hail-audit-history-\(UUID().uuidString)", isDirectory: true)
     var dir: URL { scratch.appendingPathComponent("audit", isDirectory: true) }
     let day1 = Date(timeIntervalSince1970: 1_789_800_000)

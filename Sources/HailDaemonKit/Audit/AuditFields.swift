@@ -1,3 +1,5 @@
+import Foundation
+
 /// How each `AuditEvent` becomes stored fields (#42 item 2). Every external string is cleaned and named
 /// in `untrusted`; numbers and booleans are the daemon's own; delivered text becomes its salted hash.
 extension AuditChain {
@@ -96,4 +98,53 @@ extension AuditChain {
             if let keyID = device.keyID { own("device_key", .string(AuditField.clean(keyID))) }
         }
     }
+}
+
+extension AuditLog {
+    /// A clip outcome has only a bounded reason, two counts and the standard chain fields.
+    private static let clipAuditRecordBytes = 1_024
+
+    var clipAuditReservedBytes: Int { clipAuditReservations.values.reduce(0, +) * Self.clipAuditRecordBytes }
+
+    @discardableResult
+    func append(_ event: AuditEvent, keeping reserve: Int, recordLimit: Int = Int.max) throws -> AuditRecord {
+        let date = now()
+        guard date >= Self.earliestDate else { throw AuditLogError.clockBeforeBuild }
+        let today = AuditChain.day(of: date)
+        if chain == nil || today != day { try open(day: today, at: date) }
+        guard var chain else { throw AuditLogError.unwritable(directory.path) }
+        let record = try chain.append(event, at: date)
+        let line = try AuditChain.encodeLine(record) + "\n"
+        guard line.utf8.count <= recordLimit else { throw AuditLogError.unwritable(directory.path) }
+        try write(line, to: descriptor, keeping: reserve)
+        self.chain = chain
+        written[day] = Written(salt: chain.salt, hash: chain.lastHash, count: Int(clamping: chain.nextSeq))
+        return record
+    }
+
+    func beginOwnerClip(_ event: AuditEvent) throws -> UUID {
+        let reservation = UUID()
+        try append(event, keeping: clipAuditReservedBytes + 2 * Self.clipAuditRecordBytes)
+        clipAuditReservations[reservation] = 2
+        return reservation
+    }
+
+    func recordClipPublishing(_ event: AuditEvent, reservation: UUID) throws {
+        guard clipAuditReservations[reservation] == 2 else { throw AuditLogError.unwritable(directory.path) }
+        try appendReservedClipRecord(event)
+        clipAuditReservations[reservation] = 1
+    }
+
+    func recordClipTerminal(_ event: AuditEvent, reservation: UUID) throws {
+        guard clipAuditReservations[reservation] != nil else { throw AuditLogError.unwritable(directory.path) }
+        defer { clipAuditReservations.removeValue(forKey: reservation) }
+        try appendReservedClipRecord(event)
+    }
+
+    private func appendReservedClipRecord(_ event: AuditEvent) throws {
+        try append(event, keeping: clipAuditReservedBytes - Self.clipAuditRecordBytes,
+                   recordLimit: Self.clipAuditRecordBytes)
+    }
+
+    func setByteLimitForTesting(_ limit: Int) { byteLimit = limit }
 }

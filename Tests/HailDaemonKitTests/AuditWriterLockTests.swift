@@ -5,7 +5,7 @@ import Testing
 /// Retained dup references model inherited open-file descriptions without forking the Swift runtime.
 /// Each check happens while the duplicate is still open; closing it must not make the test pass.
 @Suite struct AuditWriterLockTests {
-    let scratch = FileManager.default.temporaryDirectory
+    let scratch = TestScratch.directory
         .appendingPathComponent("hail-audit-lock-\(UUID().uuidString)", isDirectory: true)
     var dir: URL { scratch.appendingPathComponent("audit", isDirectory: true) }
     let day1 = Date(timeIntervalSince1970: 1_789_800_000)

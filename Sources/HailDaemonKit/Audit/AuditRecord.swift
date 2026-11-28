@@ -34,7 +34,7 @@ public enum AuditEvent: Sendable, Equatable {
     case delivered(target: String, device: AuditDevice, text: String, confirmed: Bool, guardHits: [String],
                    stripped: Int)
     case deliveryRefused(target: String, device: AuditDevice, reason: String)
-    public enum ClipPhase: String, Codable, Sendable { case started, ended, refused, discarded }
+    public enum ClipPhase: String, Codable, Sendable { case started, publishing, ended, refused, discarded }
     case ownerClip(ClipPhase, durationMS: Int, bytes: Int, reason: String)
     case captured(target: String, device: AuditDevice)
     case pushed(tool: String, target: String, bytes: Int)
