@@ -53,3 +53,81 @@ extension EnvironmentValues {
 private struct StationSectionOpenerKey: EnvironmentKey {
     static let defaultValue: StationSectionOpener? = nil
 }
+
+/// The detail owns the same sidebar action at its root and on every pushed tool.
+struct ShellSidebarToggle: ToolbarContent {
+    let visible: Bool
+    let toggle: () -> Void
+
+    var body: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            Button(visible ? "Hide Sidebar" : "Show Sidebar", systemImage: "sidebar.left", action: toggle)
+                .accessibilityIdentifier("shell.sidebar.toggle")
+        }
+    }
+}
+
+#if os(iOS)
+enum ShellDetailRoute: Hashable {
+    case tool(ShellTool)
+    case appearance
+}
+
+extension EnvironmentValues {
+    @Entry var shellSidebarToggle: ShellSidebarToggle?
+}
+#endif
+
+struct ShellAppearanceEntry: View {
+    @Environment(\.appearanceSettingsPresented) private var isPresented
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+
+    var body: some View {
+        #if os(iOS)
+        if sizeClass == .compact || StationRedesignLaunch.idiom == .phone {
+            NavigationLink(value: ShellDetailRoute.appearance) {
+                Label("Appearance", systemImage: "textformat.size")
+            }
+            .accessibilityIdentifier("station.settings.appearance")
+        } else { sheetButton }
+        #else
+        sheetButton
+        #endif
+    }
+
+    private var sheetButton: some View {
+        Button("Appearance", systemImage: "textformat.size") { isPresented.wrappedValue = true }
+            .accessibilityIdentifier("station.settings.appearance")
+    }
+}
+
+#if os(iOS)
+struct PushedAppearanceSettings: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        AppearanceSettingsView().toolbar {
+            ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+/// The slot starts below the iPad split view's Back and sidebar controls (#1148).
+struct StationSlot: View {
+    var body: some View {
+        Color.clear
+            .anchorPreference(key: StationSlotKey.self, value: .bounds) { $0 }
+            .navigationTitle(StationSection.station.title)
+            .accessibilityHidden(true)
+    }
+}
+
+struct StationSlotKey: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = value ?? nextValue()
+    }
+}
+#endif
