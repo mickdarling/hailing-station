@@ -35,7 +35,17 @@ extension RootView {
 
     @ViewBuilder private var dockRoutes: some View {
         #if os(iOS)
-        ScrollView { AudioRouteSummaryView(model: audioRoutes).padding() }
+        AudioRoutesSheetView(state: .resolve(diagnostics: audioRoutes.diagnostics, inputs: audioRoutes.inputs,
+                             preferred: audioRoutes.preferredInput, selection: audioRoutes.selectionState,
+                             hfp: nil)) { intent in
+            Task {
+                switch intent {
+                case .selectInput(let id): _ = try? await audioRoutes.selectInput(id: id)
+                case .retryInput: _ = try? await audioRoutes.retryInputSelection()
+                case .setBluetoothHFP: break
+                }
+            }
+        }
         #else
         audioSettingsOverview
         #endif

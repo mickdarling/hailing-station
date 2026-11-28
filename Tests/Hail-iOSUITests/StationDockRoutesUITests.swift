@@ -22,8 +22,15 @@ final class StationDockRoutesUITests: XCTestCase, ShellWindowUITestSupport {
             let picker = app.navigationBars["Audio routes"]
             XCTAssertTrue(picker.waitForExistence(timeout: 5))
             XCTAssertTrue(routes.waitForNonExistence(timeout: 5))
-            waitUntilHittable(app.buttons["station.microphone"])
-            waitUntilHittable(element("station.output", in: app))
+            // #1454, 2026-11-27 owner decision: open the route picker and keep idle audio inactive.
+            let microphone = element("audio-routes.microphone", in: app)
+            waitUntilHittable(microphone)
+            XCTAssertTrue(microphone.label.contains("Audio inactive"))
+            let automatic = app.buttons["Automatic"].firstMatch
+            XCTAssertTrue(automatic.waitForExistence(timeout: 5))
+            XCTAssertFalse(automatic.isEnabled)
+            waitUntilHittable(app.staticTexts["Output"])
+            XCTAssertTrue(app.staticTexts["Choose a microphone while audio is active."].exists)
             XCTAssertFalse(element("settings.audio.overview", in: app).exists)
             activateButton("Done", in: picker.buttons)
             XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
