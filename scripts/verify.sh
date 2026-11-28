@@ -213,18 +213,36 @@ test_() {
 
 lint()  { echo "== lint";  swiftlint lint --strict --quiet; }
 
-trace_tests() (
-  # The subshell scopes cleanup to this lane. Never install into managed/system Python.
-  trace_python="${SPEC_TRACE_PYTHON:-}"
-  if [[ -z "$trace_python" ]]; then
-    trace_env="$(mktemp -d "${TMPDIR:-/tmp}/hailing-spec-trace.XXXXXX")"
-    trap 'rm -rf -- "$trace_env"' EXIT
-    python3 -m venv "$trace_env"
-    trace_python="$trace_env/bin/python"
-    "$trace_python" -m pip install -r scripts/spec-trace-requirements.txt
+trace_tests() {
+  if [[ -n ${SPEC_TRACE_PYTHON:-} ]]; then
+    "$SPEC_TRACE_PYTHON" -m unittest scripts/tests/test_trace.py
+    return
   fi
-  "$trace_python" -m unittest scripts/tests/test_trace.py
-)
+
+  # Never install into managed/system Python. Serialize rebuilds and tests sharing this venv.
+  python3 - <<'PYTHON'
+import fcntl
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+
+requirements = Path("scripts/spec-trace-requirements.txt")
+venv = Path(".build/spec-trace-venv")
+venv.parent.mkdir(exist_ok=True)
+python = venv / "bin/python"
+stamp = venv / ".requirements-sha256"
+
+with venv.with_suffix(".lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
+    if not (python.is_file() and stamp.is_file() and stamp.read_text() == digest):
+        subprocess.run([sys.executable, "-m", "venv", "--clear", str(venv)], check=True)
+        subprocess.run([str(python), "-m", "pip", "install", "-r", str(requirements)], check=True)
+        stamp.write_text(digest)
+    sys.exit(subprocess.call([str(python), "-m", "unittest", "scripts/tests/test_trace.py"]))
+PYTHON
+}
 
 scripts_() {
   echo "== scripts"
@@ -334,7 +352,7 @@ case "$cmd" in
   test) test_ ;;
   lint) lint ;;
   scripts) scripts_ ;;
-  sim) sim "${2:-full}" ;;
+  sim) sim "${2:-smoke}" ;;
   mac) mac ;;
   all) all ;;
   *) echo "usage: scripts/verify.sh {tools|build|test|lint|scripts|sim [full|smoke]|mac|all}"; exit 2 ;;
