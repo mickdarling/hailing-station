@@ -11,11 +11,11 @@ import Testing
         defer { home.remove() }
         let fake = try FakeRightyo("""
             /usr/bin/sed -e '$d' -e "s/formed-demo/$7/g" events.jsonl
-            /bin/dd bs=2 count=1 of=prefix 2>/dev/null
+            /bin/dd bs=2 count=1 2>/dev/null > prefix
             IFS= read -r unused < terminal-gate
             /usr/bin/sed -n -e '$p' events.jsonl |
                 /usr/bin/sed -e "s/formed-demo/$7/g" -e 's/"stopped"/"\(phase)"/'
-            /bin/dd bs=2 count=1 of=after-receipt 2>/dev/null
+            /bin/dd bs=2 count=1 2>/dev/null > after-receipt
             /bin/cat >/dev/null
             """)
         defer { fake.cleanUp() }

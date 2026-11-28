@@ -141,17 +141,18 @@ final class ClipOutputReceipt: Sendable {
         }
     }
 
-    func start(_ clip: OwnerClip, ineligible: @escaping @Sendable () -> OwnerClip.Failure?) -> Bool {
+    func start(_ clip: OwnerClip, checkPrivacy: @escaping OwnerClip.CommitGate = { $0(nil) },
+               ineligible: @escaping @Sendable () -> OwnerClip.Failure?) -> Bool {
         terminal.withLock {
             guard !$0.ended else { return false }
             $0.clip = clip
-            clip.start(ineligible: ineligible, commit: commit)
+            clip.start(ineligible: ineligible) { decision in
+                self.terminal.withLock {
+                    if $0.ended { decision(.streamChanged) } else { checkPrivacy(decision) }
+                }
+            }
             return true
         }
-    }
-
-    private func commit(_ decision: @Sendable (OwnerClip.Failure?) -> Void) {
-        terminal.withLock { decision($0.ended ? .streamChanged : nil) }
     }
 
     func waitForEnd() async { for await _ in receipt.stream {} }
