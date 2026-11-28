@@ -18,6 +18,7 @@ public final class RightyoChildProcess: Sendable {
     /// Owned group (#297): one queue observes exit/signals/reaps, preventing PID reuse.
     private let group: RightyoChildGroup
     private let stderrBytes = RightyoByteCount()
+    let privacyOff = RightyoPrivacyOffReceipt()
     private let timing: Timing
     /// Fixed validated executable/argv/environment; only RIGHTYO_ additions (#172). Coaching is explicitly opt-in.
     /// `startPrivate` (#735 S-2b) adds RightyO's start-private option; never with coaching.
@@ -60,8 +61,9 @@ public final class RightyoChildProcess: Sendable {
         Self.observeCoachingExit(group.exit, revocation: revocation, continuation: continuation)
         (processIdentifier, self.timing) = (child.pid, timing)
         Thread.detachNewThread { RightyoChildLines.read(child.output, into: pair.continuation, queued: queued) }
-        Thread.detachNewThread { [stderrBytes] in
-            Self.drainErrors(child.errors) { count in stderrBytes.withLock { $0 += count } }
+        Thread.detachNewThread { [stderrBytes, privacyOff] in
+            let confirm: (() -> Void)? = if replyControl { { privacyOff.notify() } } else { nil }
+            Self.drainErrors(child.errors, onPrivacyOff: confirm) { count in stderrBytes.withLock { $0 += count } }
         }
     }
 

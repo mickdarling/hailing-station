@@ -123,18 +123,6 @@ extension RightyoChildProcess {
     }
 
     struct SpawnedChild { let pid: pid_t, input: Int32, output: Int32, errors: Int32, control: Int32? }
-
-    /// Counts stderr bytes and discards them; diagnostics may quote audio-derived text.
-    static func drainErrors(_ errors: Int32, counting: (Int) -> Void) {
-        defer { close(errors) }
-        var buffer = [UInt8](repeating: 0, count: 4_096)
-        while true {
-            let count = buffer.withUnsafeMutableBytes { read(errors, $0.baseAddress, $0.count) }
-            if count < 0, errno == EINTR { continue }
-            guard count > 0 else { return }
-            counting(count)
-        }
-    }
 }
 
 /// Pending stdin chunks, FIFO with a head index: append, eviction and expiry are O(1) amortised, even at the
