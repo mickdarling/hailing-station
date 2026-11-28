@@ -36,7 +36,6 @@ enum StationRedesignLaunch {
         #endif
         return StationRedesignFlags { defaults.object(forKey: $0) }
     }()
-
     /// The device family, fixed for the life of the app, never the window width.
     static var idiom: StationNavigationIdiom {
         #if os(macOS)
