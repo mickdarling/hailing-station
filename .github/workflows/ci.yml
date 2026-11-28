@@ -63,8 +63,8 @@ jobs:
             git diff --no-renames --name-only -z "origin/$BASE_REF"...HEAD > "$paths"
             while IFS= read -r -d '' path; do
               case "$path" in
-                # The generator and packaged fixture trees are inputs regardless of file extension.
-                Sources/HailProtocol/*|Sources/HailProtocolFixtures/*|Sources/hail-protocol-gen/*|fixtures/*) ;;
+                # Target resources and verification inputs can also have a Markdown extension.
+                Apps/*|Sources/*|Tests/*|fixtures/*|scripts/*|.github/workflows/*) ;;
                 docs/*|*.md|.github/ISSUE_TEMPLATE/*) continue ;;
               esac
               docs_only=false
