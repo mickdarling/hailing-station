@@ -23,7 +23,7 @@ For any PR touching `.github/` or `scripts/`, the maintainer diffs those changes
 
 Changes are developed from issue specifications and kept small enough to review. Pull requests should identify the issue they close or advance, name the tests that cover their acceptance criteria, and pass the repository verification scripts.
 
-Before opening a PR, read [AGENTS.md](AGENTS.md), `scripts/pr-shape.py`, and the PR template. Check the first spec reference, open issue/spec label, four-production-file limit, security label, and test traceability before submitting. Finish intended commits before requesting independent review and retain the full current head SHA.
+Before opening a PR, read [AGENTS.md](AGENTS.md), `scripts/pr-shape.py`, and the PR template. Check the first spec reference, open issue/spec label, the limit of 12 production files, security label, and test traceability before submitting. Finish intended commits before requesting independent review and retain the full current head SHA.
 
 A draft still awaiting review may fail the review-record check; record that as a pending review, not a hash/implementation failure or an invented verdict. Smart review selection, skipped review, quota errors, and absent findings from a failed review are not approval. Preserve exact-head independent review requirements and old comment history; any later push requires a fresh review.
 
@@ -37,11 +37,36 @@ Run before pushing:
 scripts/verify.sh all
 ```
 
-Simulator verification additionally requires the full Xcode toolchain:
+The required CI `gate` includes the `simulator` job when its inputs change in a pull request
+and on every push to main. The job runs `scripts/verify.sh mac` and `scripts/verify.sh sim smoke`.
+The smoke gate requires both of these existing `Hail-iOSUITests` cases to pass on each simulator:
+
+- `ShellWindowStationScreenTests/testOnboarding`
+- `ShellWindowUITests/testRedesignedConversationHasNoTextSizeControl`
+
+`ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices` stays in the full
+suite. In the shared-lane baseline, the iPhone Devices screen's Mac Setup button stayed
+unhittable past the assertion deadline, matching the symptom recorded in [#1437]. The iPad
+case reached the two-minute execution limit and still needs its own tracking issue.
+
+`scripts/verify.sh sim` runs the smoke UI subset by default. Nightly CI and the explicit local
+command below run the full UI suite, which requires at least one passing case on each device
+and allows device-specific skips. The nightly `gate` also requires the macOS build and the
+other CI jobs to succeed. Use the full Xcode toolchain and unconfigured iOS 26
+simulators. The defaults are iPhone 17 and iPad (A16).
+Set `HAIL_UI_IPHONE_SIMULATOR` and `HAIL_UI_IPAD_SIMULATOR` to use other simulator names.
+For concurrent local runs, set `HAIL_UI_IPHONE_UDID` and `HAIL_UI_IPAD_UDID` to dedicated
+simulator clones and `HAIL_VERIFY_DERIVED_DATA` to a separate DerivedData directory.
 
 ```sh
-scripts/verify.sh sim
+scripts/verify.sh sim full
 ```
+
+Each invocation builds once and runs the UI tests serially on the two simulators. XCTest streams
+case starts and results and gives each case a 120-second execution allowance. Xcode saves separate
+`.xcresult` bundles under `.build/verify-ios` by default and prints their directory at the end.
+
+[#1437]: https://github.com/mickdarling/hailing-station/issues/1437
 
 Never commit credentials, Apple signing material, device identifiers, private network information, captured media, transcripts, generated Xcode projects, or local configuration.
 

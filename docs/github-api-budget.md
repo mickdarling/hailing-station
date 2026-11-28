@@ -32,7 +32,7 @@ It prints one line per resource with the remaining budget and the local reset ti
 
 ## Timed pollers
 
-Hailing Station itself has **no timed GitHub pollers**. `haild` and the apps make no GitHub calls. Every workflow in `.github/workflows/` runs on pull request or push events, not on a schedule.
+Hailing Station itself has **no timed GitHub pollers**. `haild` and the apps make no GitHub calls. The nightly simulator run in `.github/workflows/ci.yml` only builds and tests on its runner.
 
 The same account's budget is also spent by these, as of 2026-10-17:
 
