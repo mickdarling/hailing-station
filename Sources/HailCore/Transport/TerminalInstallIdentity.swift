@@ -1,14 +1,44 @@
 import Foundation
+import Security
 
 enum TerminalInstallIdentity {
     // Swift initializes this once, including when several hosts negotiate their first hello concurrently.
-    static let current = load(from: .standard)
+    static let current = load(read: read, add: add)
 
-    static func load(from defaults: UserDefaults) -> UUID {
-        let key = "hailing-station.terminal-install-id.v1"
-        if let saved = defaults.string(forKey: key), let id = UUID(uuidString: saved) { return id }
+    // Never import the former preference value. Another device may have restored a copy of that preference.
+    static func load(read: () -> UUID?, add: (UUID) -> Bool) -> UUID {
+        if let saved = read() { return saved }
         let id = UUID()
-        defaults.set(id.uuidString, forKey: key)
-        return id
+        // Another process with the same app identity may have created the item first.
+        if add(id) { return id }
+        // If the keychain is unavailable, keep a fresh process-local ID.
+        return read() ?? id
+    }
+
+    private static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Bundle.main.bundleIdentifier ?? "hailing-station",
+            kSecAttrAccount as String: "terminal-install-id.v2",
+            kSecUseDataProtectionKeychain as String: true,
+            kSecAttrSynchronizable as String: false
+        ]
+    }
+
+    private static func read() -> UUID? {
+        var lookup = query
+        lookup[kSecReturnData as String] = true
+        var value: CFTypeRef?
+        guard SecItemCopyMatching(lookup as CFDictionary, &value) == errSecSuccess,
+              let data = value as? Data,
+              let string = String(data: data, encoding: .utf8) else { return nil }
+        return UUID(uuidString: string)
+    }
+
+    private static func add(_ id: UUID) -> Bool {
+        var item = query
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        item[kSecValueData as String] = Data(id.uuidString.utf8)
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
 }

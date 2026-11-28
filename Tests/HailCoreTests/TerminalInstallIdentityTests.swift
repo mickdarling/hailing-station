@@ -3,17 +3,34 @@ import Testing
 @testable import HailCore
 
 @Suite struct TerminalInstallIdentityTests {
-    @Test func reopeningInstallDefaultsRetainsIdentityAndANewInstallGetsAnother() throws {
+    @Test func copiedPreferencesCannotCopyTerminalIdentity() throws {
         let first = UUID().uuidString, second = UUID().uuidString
         let installed = try #require(UserDefaults(suiteName: first))
-        let fresh = try #require(UserDefaults(suiteName: second))
+        let restored = try #require(UserDefaults(suiteName: second))
         defer {
             installed.removePersistentDomain(forName: first)
-            fresh.removePersistentDomain(forName: second)
+            restored.removePersistentDomain(forName: second)
         }
-        let original = TerminalInstallIdentity.load(from: installed)
-        let reopened = try #require(UserDefaults(suiteName: first))
-        #expect(TerminalInstallIdentity.load(from: reopened) == original)
-        #expect(TerminalInstallIdentity.load(from: fresh) != original)
+        let oldKey = "hailing-station.terminal-install-id.v1"
+        let oldID = UUID()
+        installed.set(oldID.uuidString, forKey: oldKey)
+        restored.setPersistentDomain(try #require(installed.persistentDomain(forName: first)), forName: second)
+        #expect(restored.string(forKey: oldKey) == oldID.uuidString)
+
+        // #1456, 2026-11-27 owner decision: the per-install ID survives reopening, while a device
+        // restored from copied defaults generates its own device-only item.
+        var firstDevice: UUID?, secondDevice: UUID?
+        let original = TerminalInstallIdentity.load(read: { firstDevice }, add: { firstDevice = $0; return true })
+        let reopened = TerminalInstallIdentity.load(read: { firstDevice }, add: { _ in false })
+        let copied = TerminalInstallIdentity.load(read: { secondDevice }, add: { secondDevice = $0; return true })
+        #expect(reopened == original)
+        #expect(copied != original && copied != oldID && original != oldID)
+    }
+
+    @Test func simultaneousCreationReusesTheWinningItem() {
+        let winner = UUID()
+        var saved: UUID?
+        let result = TerminalInstallIdentity.load(read: { saved }, add: { _ in saved = winner; return false })
+        #expect(result == winner)
     }
 }
