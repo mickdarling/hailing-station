@@ -88,6 +88,8 @@ import Testing
         case .ownerSelection: .ownerReselect
         }
         #expect(rig.controller.listeningState == .stopped(reason))
+        // An owner reselection can start teardown on a separate task before update returns.
+        if loss == .ownerSelection { try await waitUntil { @MainActor in rig.released == 1 } }
         #expect(rig.controller.binding == nil && rig.released == 1)
         try await rig.expectNoAdditionalPCM()
         await rig.close()

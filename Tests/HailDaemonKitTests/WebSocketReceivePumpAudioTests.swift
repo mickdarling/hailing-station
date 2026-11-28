@@ -22,7 +22,7 @@ extension WebSocketReceivePumpTests {
             } else { await park.wait() }
         }
         rig.transport.deliver(.application(try pumpMarker(1)))
-        try await park.entered.wait("dispatch parked")
+        try await park.entered.wait()
         let worker = try #require(rig.pump.worker)
         let senderClock = ContinuousClock()
         let senderStart = senderClock.now
@@ -42,7 +42,7 @@ extension WebSocketReceivePumpTests {
         #expect(delivered.withLock { $0.isEmpty })
         if closeDuringStall {
             rig.transport.deliver(.terminal("peer closed"))
-            #expect(try await rig.ended.wait("close before release") == "peer closed")
+            #expect(try await rig.ended.wait() == "peer closed")
             #expect(rig.lifecycle.isRetired)
         }
         park.release.finish(.success(()))
@@ -72,7 +72,7 @@ extension WebSocketReceivePumpTests {
             #expect(await hostGate.admit(audio, connection: connection) == nil)
         }
         rig.transport.deliver(.application(try pumpMarker(1)))
-        try await park.entered.wait("parity dispatch parked")
+        try await park.entered.wait()
         let worker = try #require(rig.pump.worker)
         for sequence in 0...36 {
             rig.transport.deliver(.application(try pumpAudio(stream, sequence, final: sequence == 36)))
@@ -102,7 +102,7 @@ struct PumpAudioPark: Sendable {
     let release = SelectionPreflightSignal<Void>()
     func wait() async {
         entered.finish(.success(()))
-        _ = try? await release.wait("audio dispatch release", timeout: .seconds(15))
+        _ = try? await release.wait()
     }
 }
 

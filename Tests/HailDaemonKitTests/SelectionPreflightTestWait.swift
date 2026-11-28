@@ -34,21 +34,25 @@ final class SelectionPreflightSignal<Value: Sendable>: Sendable {
         }
         defer { deadline.cancel() }
         do {
-            return try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    let result = state.withLock { state -> Result<Value, any Error>? in
-                        if let result = state.result { return result }
-                        state.waiter = continuation
-                        return nil
-                    }
-                    if let result { continuation.resume(with: result) }
-                }
-            } onCancel: {
-                self.finish(.failure(CancellationError()))
-            }
+            return try await wait()
         } catch {
             if error is SelectionPreflightWaitError { Issue.record("Selection preflight wait failed: \(error)") }
             throw error
+        }
+    }
+
+    func wait() async throws -> Value {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let result = state.withLock { state -> Result<Value, any Error>? in
+                    if let result = state.result { return result }
+                    state.waiter = continuation
+                    return nil
+                }
+                if let result { continuation.resume(with: result) }
+            }
+        } onCancel: {
+            self.finish(.failure(CancellationError()))
         }
     }
 }

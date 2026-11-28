@@ -121,7 +121,7 @@ final class DuckRig: Sendable {
          clips: AmbientAckLibrary? = nil, timeout: TimeInterval = AmbientRightyoRouter.defaultDuckTimeout,
          capabilities: [String] = [],
          startDeadline: TimeInterval = DuckRig.deadline, ackDeadline: TimeInterval = DuckRig.deadline,
-         confirmTimeout: TimeInterval? = nil,
+         confirmTimeout: TimeInterval? = nil, privacyClock: AmbientPrivacyClock = .init(),
          onEvent: (@Sendable (WebSocketListenerEvent) -> Void)? = nil) async throws {
         fake = try FakeRightyo(script ?? FakeRightyo.ackingControl() + "\n" + AmbientPrivacyEntryTests.fixture(
             saying: words, enrolled: enrolled, advertises: advertises, version: version))
@@ -129,7 +129,7 @@ final class DuckRig: Sendable {
         let events = DuckEvents()
         env = try await ambientRig(fake, timing: .init(eofGrace: 20, termGrace: 20), acknowledgements: clips,
                                    replyControl: true, duckTimeout: timeout, startDeadline: startDeadline,
-                                   ackDeadline: ackDeadline, confirmTimeout: confirmTimeout,
+                                   ackDeadline: ackDeadline, confirmTimeout: confirmTimeout, privacyClock: privacyClock,
                                    onEvent: { event in
             events.list.withLock { $0.append(event) }
             onEvent?(event)

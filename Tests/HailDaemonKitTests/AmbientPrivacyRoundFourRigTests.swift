@@ -19,26 +19,29 @@ import Testing
     \(FakeRightyo.ackingTail)
     """
 
-    /// 1. The entry's bound is 6 s here; a reload at about 4 s registers a child that confirms its private start at
-    /// about 6.5 s, past the entry's bound but inside its own (6 s from its registration: 3.5 s to spare on a loaded
-    /// runner; the old child, which never acks, is not refused by its own ack deadline meanwhile). It is not killed,
-    /// nothing is refused, and "privacy on" plays once it confirms. (a8de9f2 killed it at the entry's bound.)
+    /// The replacement registers at 4 s. At 6.5 s the router must still wait for it until its own 10 s bound.
     @Test func aReloadLateInAnEntryIsWaitedForNotKilled() async throws {
         let first = AmbientDuckReloadTests.entry
             .replacingOccurrences(of: FakeRightyo.ackingTail,
                                   with: AmbientPrivacyConfirmAfterAckTests.holdAcks + FakeRightyo.ackingTail)
+        let timeline = PrivacyReloadTimeline()
         let rig = try await DuckRig(script: AmbientDuckReloadTests.staged(first, Self.heldStartPrivate),
-                                    clips: AmbientDuckModeTests.clips, confirmTimeout: 6)
+                                    clips: AmbientDuckModeTests.clips, confirmTimeout: 6,
+                                    privacyClock: timeline.deadlines, onEvent: timeline.record)
         defer { rig.close() }
-        #expect(await eventually { rig.details("ambient_duck").count == 1 })
-        let entered = ContinuousClock.now
-        try await Task.sleep(for: .milliseconds(4_000))
+        try await timeline.opened.wait()
+        #expect(rig.details("ambient_duck").count == 1)
+        try await timeline.waitingForEntry.wait()
+        let entered = timeline.clock.now
+        timeline.clock.advance(by: .seconds(4))
         #expect(await rig.env.router.reload() == .reloaded)
-        #expect(entered.duration(to: .now) < .seconds(6), "the reload must land inside the entry's bound")
-        try await Task.sleep(until: entered.advanced(by: .milliseconds(6_500)))
+        #expect(entered.duration(to: timeline.clock.now) < .seconds(6), "the reload must land inside the entry's bound")
+        timeline.clock.advance(by: .milliseconds(2_500))
+        try await timeline.waitingForReplacement.wait()
         #expect(rig.details("ambient_duck_confirmed").isEmpty)
         FileManager.default.createFile(atPath: rig.fake.directory.appendingPathComponent("go2").path, contents: nil)
-        #expect(await eventually { !rig.details("ambient_duck_confirmed").isEmpty })
+        try await timeline.confirmed.wait()
+        #expect(!rig.details("ambient_duck_confirmed").isEmpty)
         _ = await rig.settledEvents()
         await rig.finish()
         #expect(rig.details("ambient_duck_confirmed") == ["on=true playback=idle " + Announce.privacyOn])
@@ -97,6 +100,36 @@ import Testing
         await rig.finish()
         #expect(rig.details("ambient_duck_confirmed").last
             == "on=true reason=recovery still_on playback=idle " + Announce.privacyOn)
+    }
+}
+
+private final class PrivacyReloadTimeline: Sendable {
+    private enum Failure: Error { case earlyConfirmation }
+    let clock = ProgressTestClock()
+    let opened = SelectionPreflightSignal<Void>(), confirmed = SelectionPreflightSignal<Void>()
+    let waitingForEntry = SelectionPreflightSignal<Void>(), waitingForReplacement = SelectionPreflightSignal<Void>()
+
+    var deadlines: AmbientPrivacyClock {
+        let origin = clock.now
+        return AmbientPrivacyClock(now: { self.clock.now }, sleepUntil: { deadline in
+            if deadline >= origin + .seconds(6), deadline < origin + .milliseconds(6_500) {
+                self.waitingForEntry.finish(.success(()))
+            }
+            // Distinguish the new member's timer from the entry cap at 12 s and the child's 30 s watchdog.
+            if deadline >= origin + .seconds(10), deadline < origin + .seconds(12) {
+                self.waitingForReplacement.finish(.success(()))
+            }
+            try await self.clock.clock.sleepUntil(deadline)
+        })
+    }
+
+    func record(_ event: WebSocketListenerEvent) {
+        if event.event == "ambient_duck" { opened.finish(.success(())) }
+        if event.event == "ambient_duck_confirmed" {
+            confirmed.finish(.success(()))
+            waitingForEntry.finish(.failure(Failure.earlyConfirmation))
+            waitingForReplacement.finish(.failure(Failure.earlyConfirmation))
+        }
     }
 }
 #endif

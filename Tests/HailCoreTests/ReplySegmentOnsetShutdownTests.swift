@@ -4,7 +4,7 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-@Suite struct ReplySegmentOnsetShutdownTests {
+@Suite(.timeLimit(.minutes(1))) struct ReplySegmentOnsetShutdownTests {
     @Test(arguments: [false, true])
     func stoppedObservationCannotAnalyseOrFireEvenAfterReplacement(_ replace: Bool) async throws {
         let fixture = OnsetFixture()
@@ -20,7 +20,7 @@ import Testing
         fixture.clock.advance(by: .milliseconds(300))
         let blocked = BlockedObservation.start(on: guarder)
         defer { blocked.resume.signal() }
-        try #require(await waitForSignal(blocked.read) == .success)
+        try #require(await blocked.read.wait())
         fixture.privacy = true
         fixture.ambient = false
         fixture.window = nil
@@ -34,7 +34,7 @@ import Testing
         }
         let before = guarder.segmentOnsetGate.diagnostics
         blocked.resume.signal()
-        try #require(await waitForSignal(blocked.done) == .success)
+        try #require(await blocked.done.wait())
         let after = guarder.segmentOnsetGate.diagnostics
         #expect(after.levels.counts == before.levels.counts)
         #expect(after.floors.counts == before.floors.counts)
@@ -46,16 +46,17 @@ import Testing
         let fixture = OnsetFixture()
         let guarder = fixture.guarder
         let input = fixture.input
-        let entered = DispatchSemaphore(value: 0)
+        let entered = OnsetSignal()
         let release = DispatchSemaphore(value: 0)
-        let observed = DispatchSemaphore(value: 0)
-        let stopping = DispatchSemaphore(value: 0)
-        let stopped = DispatchSemaphore(value: 0)
-        let completed = Mutex(false)
+        let observed = OnsetSignal()
+        let stopping = OnsetSignal()
+        let stopped = OnsetSignal()
+        let stopReturned = DispatchSemaphore(value: 0)
+        let completion = Mutex((callback: false, atStop: false))
         guarder.configureSegmentOnset(input: { input }, onOnset: {
             entered.signal()
-            _ = release.wait(timeout: .now() + 5)
-            completed.withLock { $0 = true }
+            release.wait()
+            completion.withLock { $0.callback = true }
         })
         guarder.segmentOnsetGate.openWindow()
         try fixture.calibrate()
@@ -68,27 +69,30 @@ import Testing
             guarder.observeSegmentOnset(buffer)
         }.start()
         defer { release.signal() }
-        try #require(await waitForSignal(entered) == .success)
+        try #require(await entered.wait())
         Thread {
             stopping.signal()
             guarder.stopSegmentOnset()
+            completion.withLock { $0.atStop = $0.callback }
+            stopReturned.signal()
             stopped.signal()
         }.start()
-        try #require(await waitForSignal(stopping) == .success)
-        #expect(await waitForSignal(stopped, seconds: 0.02) == .timedOut)
+        try #require(await stopping.wait())
+        #expect(await waitForStopReturn(stopReturned) == .timedOut)
         release.signal()
-        try #require(await waitForSignal(stopped) == .success)
-        #expect(completed.withLock { $0 })
-        try #require(await waitForSignal(observed) == .success)
+        try #require(await stopped.wait())
+        #expect(completion.withLock { $0.atStop }, "stop returned before the callback completed")
+        #expect(completion.withLock { $0.callback })
+        try #require(await observed.wait())
         #expect(guarder.segmentOnsetGate.diagnostics.onsets == 1)
     }
 }
 
 /// An observation of 300 ms at −20 dBFS that blocks just after reading authorization until `resume` is signalled.
 private struct BlockedObservation {
-    let read = DispatchSemaphore(value: 0)
+    let read = OnsetSignal()
     let resume = DispatchSemaphore(value: 0)
-    let done = DispatchSemaphore(value: 0)
+    let done = OnsetSignal()
 
     static func start(on guarder: AmbientReplyEchoGuard) -> Self {
         let blocked = Self()
@@ -97,18 +101,33 @@ private struct BlockedObservation {
             guard let buffer = try? onsetPCM(-20, seconds: 0.3) else { return }
             guarder.observeSegmentOnset(buffer, afterAuthorization: {
                 blocked.read.signal()
-                _ = blocked.resume.wait(timeout: .now() + 5)
+                blocked.resume.wait()
             })
         }.start()
         return blocked
     }
 }
 
-/// Suspend the test task while a dedicated thread performs the bounded wait, including the negative check.
-private func waitForSignal(_ semaphore: DispatchSemaphore, seconds: Double = 5) async -> DispatchTimeoutResult {
+/// A signal sent before the test is scheduled is buffered. Cancelling the suite also unblocks the waiter.
+private struct OnsetSignal: Sendable {
+    private let event = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
+
+    func signal() {
+        event.continuation.yield(())
+        event.continuation.finish()
+    }
+
+    func wait() async -> Bool {
+        var iterator = event.stream.makeAsyncIterator()
+        return await iterator.next() != nil
+    }
+}
+
+/// The callback remains held by the test for the whole 20 ms exclusion check.
+private func waitForStopReturn(_ semaphore: DispatchSemaphore) async -> DispatchTimeoutResult {
     await withCheckedContinuation { continuation in
         Thread {
-            continuation.resume(returning: semaphore.wait(timeout: .now() + seconds))
+            continuation.resume(returning: semaphore.wait(timeout: .now() + .milliseconds(20)))
         }.start()
     }
 }

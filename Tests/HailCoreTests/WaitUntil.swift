@@ -2,12 +2,8 @@ import Foundation
 import Testing
 import HailTestSupport
 
-// Fixture scheduling watchdog; protocol deadlines use injected clocks and separate assertions. A timeout records
-// how the wait went (#704): its polls, the longest single condition check, and the longest overshoot of a 5 ms
-// sleep. A long overshoot means the waiter itself was not scheduled; a long check means the condition waited on a
-// busy actor. It also records whether the condition was true when checked once more after the deadline (for the
-// record only: a late pass is still a timeout), and the scripted connector opens since the wait began, this test's
-// and the whole process's: none for this test means its connection opening tasks never reached `connector.open`.
+// Fixture watchdog (#704). Only completed poll intervals spend the budget. A stalled executor or a
+// hop to a busy actor cannot consume polls the test never got to run. Product deadlines use their own clocks.
 func waitUntil(
     timeout: Duration = .seconds(10),
     file: String = #fileID,
@@ -17,22 +13,25 @@ func waitUntil(
     _ = StallWatchdog.started // #704: names what stalls the pool, on CI only
     let clock = ContinuousClock()
     let start = clock.now
-    let deadline = start.advanced(by: timeout)
+    var remaining = timeout
     var polls = 0, longestCheck = Duration.zero, longestOvershoot = Duration.zero
-    while clock.now < deadline {
+    while remaining > .zero {
+        try Task.checkCancellation()
         let checked = clock.now
         if try await condition() { return }
         polls += 1
         longestCheck = max(longestCheck, clock.now - checked)
         let slept = clock.now
-        try await Task.sleep(for: .milliseconds(5))
-        longestOvershoot = max(longestOvershoot, clock.now - slept - .milliseconds(5))
+        let interval = min(remaining, .milliseconds(5))
+        try await Task.sleep(for: interval)
+        remaining -= interval
+        longestOvershoot = max(longestOvershoot, clock.now - slept - interval)
     }
     let gaveUp = clock.now - start, lateStart = clock.now
     let late = (try? await condition()) ?? false
     let lateCheck = clock.now - lateStart
     Issue.record(Comment(rawValue: "waitUntil gave up at \(file):\(line) after \(polls) polls in \(gaveUp); "
-        + "longest check \(longestCheck), longest sleep overshoot \(longestOvershoot); true after the deadline: "
+        + "longest check \(longestCheck), longest sleep overshoot \(longestOvershoot); true after the poll budget: "
         + "\(late) (checked in \(lateCheck)); connector opens since the wait began: "
         + ScriptedConnector.opens(since: start)))
     throw SocketTestError.conditionTimedOut(file: file, line: line)

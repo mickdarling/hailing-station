@@ -160,6 +160,7 @@ public final class RightyoAmbientPipeline: Sendable {
         /// How long a child has to emit `started` while privacy is wished for before it is killed (and, until then, it
         /// hears no audio).
         public var startDeadline: TimeInterval = RightyoAmbientPipeline.defaultStartDeadline
+        var privacyClock = AmbientPrivacyClock()
         var privacyRetryClock = PrivacyRetryClock()
         /// Monotonic gap accounting clock; tests advance it without waiting.
         var gapClock: @Sendable () -> ContinuousClock.Instant = { .now }
@@ -213,7 +214,7 @@ public final class RightyoAmbientPipeline: Sendable {
     private let startsPrivate: Bool
     /// Each on-write's ack deadline (#735 S-8).
     private let ackDeadline: TimeInterval
-    private let ackDeadlines = AmbientAckDeadlines()
+    private let ackDeadlines: AmbientAckDeadlines
     private let onDuckUnsupported: (@Sendable () -> Bool)?
     private let onVoiceDestination: (@Sendable (String, VoiceDestinations.Destination, String) -> Void)?
     private let onVoiceRouteRefused: (@Sendable (RightyoVoiceRouting.Refusal) -> Void)?
@@ -256,13 +257,13 @@ public final class RightyoAmbientPipeline: Sendable {
         onVoiceDuck = configuration.onVoiceDuck
         (self.duck, onDuckUnsupported) = (duck, configuration.onDuckUnsupported)
         (startDeadline, startsPrivate) = (configuration.startDeadline, configuration.startPrivate)
+        ackDeadlines = AmbientAckDeadlines(clock: configuration.privacyClock)
         ackDeadline = configuration.ackDeadline
         gapClock = configuration.gapClock
         gapLog = AmbientGapLog(emit: configuration.onGapFill)
         onVoiceDestination = configuration.onVoiceDestination
         (onVoiceRouteRefused, onDeliveryRefused) = (configuration.onVoiceRouteRefused, configuration.onDeliveryRefused)
-        acknowledgement = relay
-        self.heard = heard
+        (acknowledgement, self.heard) = (relay, heard)
         overheard = AmbientOverheardRelay(onOverheard: configuration.onOverheard, isEcho: configuration.isEcho)
         ownerVoice = AmbientOwnerVoiceRelay(onOwnerVoice: configuration.onOwnerVoice)
     }
@@ -537,8 +538,8 @@ extension RightyoAmbientPipeline {
     /// run then throws `RightyoPrivacyRefusal.unconfirmedStart`. Nil for a child without privacy handling.
     private func armStartDeadline() -> Task<Void, Never>? {
         guard onVoiceDuck != nil || startsPrivate else { return nil }
-        return Task { [startExpired, startDeadline] in
-            try? await Task.sleep(for: .seconds(startDeadline))
+        return Task { [startExpired, startDeadline, clock = ackDeadlines.clock] in
+            try? await clock.sleep(for: startDeadline)
             guard !Task.isCancelled else { return }
             await startExpired()
         }
@@ -1317,6 +1318,16 @@ extension AmbientDuckControl {
     }
 }
 
+/// Shared by a privacy entry and its children's start and acknowledgement deadlines.
+struct AmbientPrivacyClock: Sendable {
+    var now: @Sendable () -> ContinuousClock.Instant = { .now }
+    var sleepUntil: @Sendable (ContinuousClock.Instant) async throws -> Void = { try await Task.sleep(until: $0) }
+
+    func sleep(for seconds: TimeInterval) async throws {
+        try await sleepUntil(now() + .seconds(seconds))
+    }
+}
+
 struct PrivacyRetryClock: Sendable {
     private static let queue = DispatchQueue(label: "hailing.rightyo-child.privacy-off")
     var now: @Sendable () -> DispatchTime = { .now() }
@@ -1534,6 +1545,9 @@ final class AmbientAckDeadlines: Sendable {
         var closed = false
     }
     private let state = Mutex(State())
+    let clock: AmbientPrivacyClock
+    init(clock: AmbientPrivacyClock = .init()) { self.clock = clock }
+
     /// The key of a fresh start deadline (#735 S-8 HS-C round 2); on-writes count from 1.
     static let freshStart = 0
 
@@ -1544,8 +1558,8 @@ final class AmbientAckDeadlines: Sendable {
             state.tasks[write]?.task.cancel()
             let id = UUID()
             // Created under the lock, so its own removal (which takes the lock) always follows this insertion.
-            state.tasks[write] = (id, Task { [weak self] in
-                try? await Task.sleep(for: .seconds(seconds))
+            state.tasks[write] = (id, Task { [weak self, clock] in
+                try? await clock.sleep(for: seconds)
                 if !Task.isCancelled { await expired(write) }
                 self?.state.withLock { state in
                     if state.tasks[write]?.id == id { state.tasks[write] = nil }
