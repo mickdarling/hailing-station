@@ -47,8 +47,7 @@ The smoke gate requires both of these existing `Hail-iOSUITests` cases to pass o
 `ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices` stays in the full
 suite. In the shared-lane baseline, the iPhone Devices screen's Mac Setup button stayed
 unhittable past the assertion deadline, matching the symptom recorded in [#1437]. The iPad
-case reached the two-minute execution limit and remains open under [#1492]'s full-suite
-acceptance criteria.
+case reached the two-minute execution limit and still needs its own tracking issue.
 
 `scripts/verify.sh sim` runs the smoke UI subset by default. Nightly CI and the explicit local
 command below run the full UI suite, which requires at least one passing case on each device
@@ -68,7 +67,6 @@ case starts and results and gives each case a 120-second execution allowance. Xc
 `.xcresult` bundles under `.build/verify-ios` by default and prints their directory at the end.
 
 [#1437]: https://github.com/mickdarling/hailing-station/issues/1437
-[#1492]: https://github.com/mickdarling/hailing-station/issues/1492
 
 Never commit credentials, Apple signing material, device identifiers, private network information, captured media, transcripts, generated Xcode projects, or local configuration.
 
