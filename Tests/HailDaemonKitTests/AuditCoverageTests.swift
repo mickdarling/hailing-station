@@ -17,6 +17,7 @@ import Testing
         .delivered(target: "tmux:a", device: "ipad", text: "ls", confirmed: true, guardHits: ["sudo"], stripped: 2),
         .deliveryRefused(target: "tmux:a", device: "ipad", reason: "locked"),
         .captured(target: "tmux:a", device: "ipad"), .pushed(tool: "vbsay", target: "tmux:a", bytes: 12),
+        .ownerClip(.requested, durationMS: 1_000, bytes: 0, reason: "owner"),
         .ownerClip(.started, durationMS: 1_000, bytes: 0, reason: "owner"),
         .ownerClip(.publishing, durationMS: 1_000, bytes: 2, reason: "ready"),
         .ownerClip(.ended, durationMS: 1_000, bytes: 2, reason: "saved"),
@@ -47,7 +48,7 @@ import Testing
         #expect(kinds == [
             "chain_opened", "paired", "revoked", "rotated", "connected", "disconnected", "allowed", "denied",
             "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed",
-            "clip_started", "clip_publishing", "clip_ended", "clip_refused", "clip_discarded"
+            "clip_requested", "clip_started", "clip_publishing", "clip_ended", "clip_refused", "clip_discarded"
         ])
     }
 

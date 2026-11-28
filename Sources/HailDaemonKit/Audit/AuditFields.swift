@@ -124,12 +124,20 @@ extension AuditLog {
         return record
     }
 
-    func beginOwnerClip(_ event: AuditEvent) throws -> UUID {
+    func beginOwnerClip(durationMS: Int) throws -> UUID {
         let reservation = UUID()
-        let start = try identifiedClip(event, as: reservation)
-        try append(start, keeping: clipAuditReservedBytes + 2 * Self.clipAuditRecordBytes)
-        clipAuditReservations[reservation] = 2
+        let request = AuditEvent.ownerClip(.requested, durationMS: durationMS, bytes: 0, reason: "owner",
+                                           id: reservation)
+        try append(request, keeping: clipAuditReservedBytes + 3 * Self.clipAuditRecordBytes)
+        clipAuditReservations[reservation] = 3
         return reservation
+    }
+
+    func recordClipStarted(durationMS: Int, reservation: UUID) throws {
+        guard clipAuditReservations[reservation] == 3 else { throw AuditLogError.unwritable(directory.path) }
+        try appendReservedClipRecord(.ownerClip(.started, durationMS: durationMS, bytes: 0, reason: "owner",
+                                                id: reservation))
+        clipAuditReservations[reservation] = 2
     }
 
     @discardableResult
