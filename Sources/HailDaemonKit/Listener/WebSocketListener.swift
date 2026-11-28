@@ -731,7 +731,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
     public struct Configuration: Sendable {
         public var executable: URL
         public var config: URL
-        public var target: String
+        public var target: String?
         /// Initial startup validation hint only. Stream dispatch uses the admission scope's binding.
         public var binding: String
         /// Admit turns that are not `live-microphone`. Tests only; the daemon leaves it false.
@@ -800,8 +800,8 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         public var destinations: VoiceDestinations?
         var notes = VoiceNoteRunner()
 
-        public init(executable: URL, config: URL, target: String, binding: String, allowSynthetic: Bool = false,
-                    timing: RightyoChildProcess.Timing = .init(),
+        public init(executable: URL, config: URL, target: String? = nil, binding: String = "",
+                    allowSynthetic: Bool = false, timing: RightyoChildProcess.Timing = .init(),
                     shutdownGrace: TimeInterval = AmbientRightyoRouter.defaultShutdownGrace, audit: AuditLog? = nil,
                     acknowledgements: AmbientAckLibrary? = nil, replyControl: Bool = false) {
             (self.audit, self.acknowledgements, self.replyControl) = (audit, acknowledgements, replyControl)
@@ -1543,11 +1543,12 @@ extension AmbientRightyoRouter {
         state.peakQueue = max(state.peakQueue, state.queue.count)
     }
 
-    /// Every start keeps its pre-admission binding. Configured streams also retain their original owner grant;
-    /// no startup hint, listing or asynchronous resolution belongs in this router.
+    /// Every start keeps its pre-admission binding. Streams without a configured target, or matching the configured
+    /// target, also retain their original owner grant; no startup hint, listing or async resolution belongs here.
     private func destination(for scope: AmbientStreamScope) -> Destination? {
         guard let binding = scope.binding, !binding.isEmpty else { return nil }
-        guard scope.target != configuration.target || scope.policyGeneration != nil else { return nil }
+        guard (configuration.target != nil && scope.target != configuration.target)
+            || scope.policyGeneration != nil else { return nil }
         return Destination(target: scope.target, binding: binding, policyGeneration: scope.policyGeneration)
     }
 
@@ -1753,11 +1754,12 @@ extension AmbientRightyoRouter {
                 notices.acknowledgement?.cancel()
             }
         }
-        let configured = destination.target == configuration.target
+        let sessionChange = configuration.target == nil
+            ? destination.policyGeneration != nil : destination.target == configuration.target
         return AmbientListenerDispatcher(listener: listener, audit: configuration.audit, selection: selection,
                                          streamTarget: destination.target, refusalNotices: notices,
                                          binding: destination.binding, policyGeneration: destination.policyGeneration,
-                                         bindingChanged: configured ? bindingChanged : nil)
+                                         bindingChanged: sessionChange ? bindingChanged : nil)
     }
 
     private func voiceRouting(_ listener: WebSocketListener) -> RightyoVoiceRouting? {
@@ -1805,7 +1807,7 @@ extension AmbientRightyoRouter {
                         in: &state)
         state.runs[id]?.task = Task { [weak self] in
             if reload { self?.emit("ambient_reloaded", detail: nil) }
-            self?.emit("ambient_started", connection: connection, detail: nil)
+            self?.emit("ambient_started", connection: connection, detail: "target=\(target)")
             await self?.run(pipeline, id: id, stream: stream, connection: connection)
         }
         return id

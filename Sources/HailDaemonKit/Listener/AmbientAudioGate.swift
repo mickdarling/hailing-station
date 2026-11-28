@@ -146,6 +146,8 @@ public actor AmbientAudioGate {
         let connection: UUID
         /// The owner's device class from its hello (#366), or nil; used only to name it to the next owner.
         let device: String?
+        /// The target this stream opened on (#327); continuing segments must keep matching it.
+        let target: String
         var lastSequence: Int
         var lastActivity: ContinuousClock.Instant
         /// The session's selection generation when the stream opened (#636), nil from a caller that tracks none.
@@ -153,8 +155,8 @@ public actor AmbientAudioGate {
         let policyGeneration: TargetPolicyGeneration?
     }
 
-    /// The single target an ambient stream may feed; the session's selection must also name it.
-    public nonisolated let target: String
+    /// Optional pinned target; nil follows whichever target the session has selected (#327).
+    public nonisolated let target: String?
     /// Ends a stream opened before the owner selected away and back (#636).
     static let reselectedMessage = "ambient stopped: the destination was selected again"
     private let sink: any AmbientAudioSink
@@ -191,7 +193,7 @@ public actor AmbientAudioGate {
 
     /// `sweepInterval` drives the idle end without further traffic; nil leaves expiry to `expireIdle()`.
     public init(
-        target: String, sink: any AmbientAudioSink, sweepInterval: Duration? = .seconds(1),
+        target: String? = nil, sink: any AmbientAudioSink, sweepInterval: Duration? = .seconds(1),
         endedStreamCapacity: Int = defaultEndedStreamCapacity,
         clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
     ) {
@@ -346,6 +348,13 @@ extension AmbientAudioGate {
                   connection: connection, device: device)
     }
 
+    /// The target a segment must match: the pinned target when set, otherwise the active stream's target for a
+    /// continuing segment or the session's current selection for a new stream (#327).
+    private func expectedTarget(for selection: AmbientSelection, retained: Stream?) -> String? {
+        if let target { return target }
+        return retained?.target ?? selection.target
+    }
+
     /// The same, with the session's selection generation, which a stream this segment opens keeps (#636).
     func admission(
         _ audio: AudioPayload, frameTarget: String?, selection: AmbientSelection, connection: UUID, device: String?,
@@ -358,8 +367,13 @@ extension AmbientAudioGate {
         // Observe after the admission hop, outside the generation lock; no suspension precedes the compare.
         expected?.observePolicy()
         let result: AmbientAdmission
+        guard let allowedTarget = expectedTarget(for: selection, retained: retained), !allowedTarget.isEmpty else {
+            let refusal = refuse(.notAllowed, "ambient target is not selected", connection: connection)
+            return publishAdmission(.refused(refusal.0, refusal.1), expected: expected,
+                                    stream: audio.streamID, connection: connection)
+        }
         // Compare and commit only gate state/events under the lock; no sink, child validation, spawn or await.
-        if let expected, expected.target == target, let admitted = expected.performIfCurrent({
+        if let expected, expected.target == allowedTarget, let admitted = expected.performIfCurrent({
             let scope = AmbientStreamScope(target: selection.target ?? "", selection: selection.generation,
                                            binding: binding, policyGeneration: expected)
             return admitCurrent(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: device)
@@ -369,7 +383,7 @@ extension AmbientAudioGate {
             let scope = AmbientStreamScope(target: selection.target ?? "", selection: selection.generation)
             result = admitCurrent(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: device)
         } else {
-            let changed = expected?.target == target && expected?.wasGranted == true
+            let changed = expected?.target == allowedTarget && expected?.wasGranted == true
             let message = changed ? "ambient target_policy_changed"
                 : "ambient target is not allowed — run haild targets allow on the Mac"
             let refusal = refuse(.notAllowed, message, connection: connection)
@@ -431,7 +445,10 @@ extension AmbientAudioGate {
     private func check(
         _ audio: AudioPayload, frameTarget: String?, scope: AmbientStreamScope, connection: UUID, device: String?
     ) -> (ErrorCode, String)? {
-        guard frameTarget == target, scope.target == target else {
+        let requiredTarget = target ?? (active?.id == audio.streamID && active?.connection == connection
+            ? active?.target : scope.target)
+        guard let requiredTarget, !requiredTarget.isEmpty,
+              frameTarget == requiredTarget, scope.target == requiredTarget else {
             return refuse(.notAllowed, "ambient target is not selected", connection: connection)
         }
         guard Self.hasAmbientShape(audio), let stream = audio.streamID else {
@@ -483,10 +500,11 @@ extension AmbientAudioGate {
             moved.removeFirst(max(0, moved.count - Self.movedStreamCapacity))
         }
         end(.superseded)
-        active = Stream(id: stream, connection: connection, device: device, lastSequence: -1, lastActivity: clock(),
-                        selection: scope.selection, policyGeneration: scope.policyGeneration)
+        let admittedTarget = target ?? scope.target
+        active = Stream(id: stream, connection: connection, device: device, target: admittedTarget, lastSequence: -1,
+                        lastActivity: clock(), selection: scope.selection, policyGeneration: scope.policyGeneration)
         streamed.insert(connection)
-        let admitted = AmbientStreamScope(target: target, selection: scope.selection, binding: scope.binding,
+        let admitted = AmbientStreamScope(target: admittedTarget, selection: scope.selection, binding: scope.binding,
                                           policyGeneration: scope.binding == nil ? nil : scope.policyGeneration)
         emit(.started(stream: stream, connection: connection, scope: admitted))
         return nil
