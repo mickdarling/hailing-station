@@ -115,8 +115,8 @@ import Testing
         await rig.cleanUp()
     }
 
-    @Test func aSelectedNonConfiguredTargetsMismatchKeepsItsExistingTerminalError() async throws {
-        // Gate injection exercises the router's alternate selected-target seam, as its stream-target tests do.
+    @Test func aPolicyBackedAlternateTargetMismatchAlsoUsesTheSessionChangeNotice() async throws {
+        // #327: any policy-backed stream follows the selected target even when a legacy --ambient-target hint differs.
         let rig = try await ConfiguredAmbientRig.make(behavior: RightyoAmbientPendingInputTests.twoRequests,
             capabilities: Self.capabilities, routerTarget: VoiceRouteRig.deck)
         do {
@@ -125,13 +125,12 @@ import Testing
             try #require(await eventually { rig.router.activeStream == stream })
             try await rig.rebind()
             try RightyoAmbientPendingInputTests.release(rig.fake, "go1")
-            let frame = try await receiveFrame(on: rig.pair.sockets[0], step: "existing selected-target stop")
-            #expect(frame.payload == .control(.error(code: .notAllowed,
-                message: "ambient stopped: dispatch bindingMismatch")))
+            let notice = try await receiveFrame(on: rig.pair.sockets[0], step: "selected-target session-change notice")
+            let stop = try await receiveFrame(on: rig.pair.sockets[0], step: "selected-target session-change stop")
+            #expect(notice.payload == .control(Self.notice) && stop.payload == .control(Self.stopped))
             await boundedSettle(rig.router)
-            #expect(rig.events.details("ambient_delivery_refused").isEmpty)
             #expect(await rig.base.adapter.deliveries.isEmpty)
-            try await barrier(on: rig.pair.sockets[0], step: "no configured-target notice for selected target")
+            try await barrier(on: rig.pair.sockets[0], step: "session-change notice settled for alternate target")
         } catch {
             await rig.cleanUp()
             throw error

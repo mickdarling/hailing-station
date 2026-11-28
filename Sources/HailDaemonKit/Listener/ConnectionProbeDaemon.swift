@@ -59,8 +59,9 @@ public enum ConnectionProbeDaemon {
         var personalTerminal: URL?
         /// `--single-terminal-reply-fallback`: a single-phone demo bridge, only with `--personal-terminal`.
         var singleTerminalReplyFallback = false
-        /// `--ambient-rightyo`, `--ambient-rightyo-config`, `--ambient-target` (#203): all three or none, only
-        /// with `--personal-terminal --single-terminal-reply-fallback` (replies reach the phone only that way).
+        /// `--ambient-rightyo` and `--ambient-rightyo-config` (#203, #327): both or none, only with
+        /// `--personal-terminal --single-terminal-reply-fallback`. `--ambient-target` is optional; ambient streams
+        /// follow whichever allowed session is currently selected.
         var ambient: AmbientOptions?
         /// `--device-diagnostics` (#234), only with `--personal-terminal`: where accepted diagnostics are
         /// stored. Without the flag the capability is not advertised and nothing is written.
@@ -166,8 +167,7 @@ extension ConnectionProbeDaemon {
         #if os(macOS)
         if let ambientOptions = options.ambient {
             let router = try await ambientRouter(ambientOptions, host: host, timing: timing, audit: audit, log: log)
-            authorizer = PersonalTerminalAuthorizer(ambientAudio: AmbientAudioGate(target: ambientOptions.target,
-                                                                                  sink: router))
+            authorizer = PersonalTerminalAuthorizer(ambientAudio: AmbientAudioGate(target: nil, sink: router))
             ambient = router
         }
         #endif
@@ -220,7 +220,7 @@ extension ConnectionProbeDaemon {
     }
 
     struct AmbientOptions: Equatable {
-        var executable: URL, config: URL, target: String
+        var executable: URL, config: URL, target: String?
         var ackClips: URL? // `--ambient-ack-clips` (rightyo#105); nil or no clips leaves acknowledgements off.
         var replyControl = false // `--ambient-reply-control` (rightyo#124), only with `--device-diagnostics`.
         var destinations: URL? // `--ambient-destinations` (#552); a missing file leaves spoken notes off.
@@ -255,8 +255,9 @@ extension ConnectionProbeDaemon {
         let control = on.contains("--ambient-reply-control"), diagnostics = on.contains("--device-diagnostics")
         guard !control || (!ambient.isEmpty && diagnostics) else { throw WebSocketListenerError.invalidArguments }
         guard !ambient.isEmpty else { return nil }
-        guard let executable = ambient["--ambient-rightyo"], let config = ambient["--ambient-rightyo-config"],
-              let target = ambient["--ambient-target"] else { throw WebSocketListenerError.invalidArguments }
+        guard let executable = ambient["--ambient-rightyo"], let config = ambient["--ambient-rightyo-config"] else {
+            throw WebSocketListenerError.invalidArguments
+        }
         let duckTimeout = try ambient["--ambient-duck-timeout"].map { value in
             guard let seconds = TimeInterval(value), AmbientRightyoRouter.duckTimeoutRange.contains(seconds) else {
                 throw WebSocketListenerError.invalidArguments
@@ -264,7 +265,8 @@ extension ConnectionProbeDaemon {
             return seconds
         }
         return AmbientOptions(executable: URL(fileURLWithPath: executable), config: URL(fileURLWithPath: config),
-                              target: target, ackClips: ambient["--ambient-ack-clips"].map(URL.init(fileURLWithPath:)),
+                              target: ambient["--ambient-target"],
+                              ackClips: ambient["--ambient-ack-clips"].map(URL.init(fileURLWithPath:)),
                               replyControl: control,
                               destinations: ambient["--ambient-destinations"].map(URL.init(fileURLWithPath:)),
                               duckTimeout: duckTimeout)
@@ -293,22 +295,26 @@ extension ConnectionProbeDaemon {
         public var description: String { "--voice-routes \(path): \(reason)" }
     }
 
-    /// Startup validation (#203): the executable and config pass the child's own checks, and the target is
-    /// listed, alive and bound. This binding is an initial validation hint only; fresh ambient streams resolve
-    /// their own binding against the owner's current policy generation before admission.
+    /// Startup validation (#203, #327): the executable and config pass the child's own checks; when an optional
+    /// `--ambient-target` is supplied it is also validated as listed, alive and bound. Fresh ambient streams always
+    /// resolve their own binding against the owner's current policy generation before admission.
     static func ambientRouter(
         _ options: AmbientOptions, host: HailHost, timing: RightyoChildProcess.Timing = .init(),
         audit: AuditLog? = nil, log: @escaping @Sendable (WebSocketListenerEvent) -> Void
     ) async throws -> AmbientRightyoRouter {
-        // The reply block quotes the target: an unsafe or guarded id would refuse every stream, so refuse now.
-        try RightyoInputConsumer.validateTarget(options.target)
         try RightyoChildProcess.validate(executable: options.executable, config: options.config)
-        let listing = try await host.registry.listing()
-        guard let listed = listing.first(where: { $0.info.id == options.target }) else {
-            throw HostError.unknownTarget(options.target)
-        }
-        guard listed.info.alive, let binding = listed.binding, !binding.isEmpty else {
-            throw RightyoInputError.unavailableBinding
+        var binding = ""
+        if let target = options.target {
+            // The reply block quotes the target: an unsafe or guarded id would refuse every stream, so refuse now.
+            try RightyoInputConsumer.validateTarget(target)
+            let listing = try await host.registry.listing()
+            guard let listed = listing.first(where: { $0.info.id == target }) else {
+                throw HostError.unknownTarget(target)
+            }
+            guard listed.info.alive, let listedBinding = listed.binding, !listedBinding.isEmpty else {
+                throw RightyoInputError.unavailableBinding
+            }
+            binding = listedBinding
         }
         let library = options.ackClips.map(AmbientAckLibrary.init(directory:))
         let clips = library.flatMap { $0.isEmpty ? nil : $0 }

@@ -91,24 +91,21 @@ extension HostSession {
         let selection = AmbientSelection(target: selectedTarget, generation: selectionGeneration)
         let retained = ambientPolicyGeneration
         let opening = audio.sequence == 0 && audio.streamID != ambientPolicyStream
+        let resolvedTarget = gate.target ?? selection.target
         // Refresh before minting an opening grant; the gate still rechecks after the actor hop (#1028).
-        if opening { host.targetPolicy.snapshot(for: gate.target).observePolicy() }
-        let policyGeneration = host.targetPolicy.snapshot(for: gate.target)
+        if opening, let resolvedTarget { host.targetPolicy.snapshot(for: resolvedTarget).observePolicy() }
+        let policyGeneration = resolvedTarget.map { host.targetPolicy.snapshot(for: $0) }
         var binding: String?
-        if opening, target == gate.target, selection.target == gate.target,
-           AmbientAudioGate.hasAmbientShape(audio), policyGeneration.wasGranted {
-            // Resolve once for this admission, against the original owner grant; never use a startup hint.
-            let resolved = await ambientBinding(policyGeneration)
-            binding = resolved.binding
-            guard selection == AmbientSelection(target: selectedTarget, generation: selectionGeneration) else {
-                return failure(.notAllowed, AmbientAudioGate.reselectedMessage, close: false, version: version)
+        if opening, let resolvedTarget, target == resolvedTarget, selection.target == resolvedTarget,
+           AmbientAudioGate.hasAmbientShape(audio), let policyGeneration, policyGeneration.wasGranted {
+            let outcome = await resolveAmbientOpening(
+                target: resolvedTarget, selection: selection, generation: policyGeneration, version: version
+            )
+            if let refusal = outcome.refusal {
+                ambientPolicyGeneration = retained
+                return refusal
             }
-            guard binding != nil else {
-                // Build this refusal under the opening grant without replacing an older child's authority.
-                ambientPolicyGeneration = policyGeneration
-                defer { ambientPolicyGeneration = retained }
-                return ambientBindingRefusal(changed: resolved.changed, version: version)
-            }
+            binding = outcome.binding
             // A child can refuse startup before admission returns; its error belongs to this attempt's grant.
             ambientPolicyGeneration = policyGeneration
         }
@@ -128,6 +125,25 @@ extension HostSession {
             defer { if opening { ambientPolicyGeneration = retained } }
             return failure(code, message, close: false, version: version)
         }
+    }
+
+    private func resolveAmbientOpening(
+        target: String, selection: AmbientSelection, generation: TargetPolicyGeneration, version: Int
+    ) async -> (binding: String?, refusal: HostSessionResult?) {
+        guard (try? RightyoInputConsumer.validateTarget(target)) != nil else {
+            return (nil, failure(.notAllowed, "ambient target identifier is not valid", close: false, version: version))
+        }
+        // Resolve once for this admission, against the original owner grant; never use a startup hint.
+        let resolved = await ambientBinding(generation)
+        guard selection == AmbientSelection(target: selectedTarget, generation: selectionGeneration) else {
+            return (nil, failure(.notAllowed, AmbientAudioGate.reselectedMessage, close: false, version: version))
+        }
+        guard let binding = resolved.binding else {
+            // Build this refusal under the opening grant without replacing an older child's authority.
+            ambientPolicyGeneration = generation
+            return (nil, ambientBindingRefusal(changed: resolved.changed, version: version))
+        }
+        return (binding, nil)
     }
 
     private func ambientBindingRefusal(changed: Bool, version: Int) -> HostSessionResult {

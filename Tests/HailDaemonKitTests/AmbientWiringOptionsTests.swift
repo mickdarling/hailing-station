@@ -3,8 +3,8 @@ import Synchronization
 import Testing
 @testable import HailDaemonKit
 
-/// `haild run` ambient flags (#203): all three or none, and only on the personal terminal with the
-/// single-terminal reply fallback.
+/// `haild run` ambient flags (#203, #327): executable and config required together, `--ambient-target` optional,
+/// and only on the personal terminal with the single-terminal reply fallback.
 @Suite(.frozenGuardBudget) struct AmbientWiringOptionsTests {
     static let base = ["--bind", "127.0.0.1", "--port", "4100"]
     static let personal = ["--personal-terminal", "--single-terminal-reply-fallback"]
@@ -23,6 +23,13 @@ import Testing
                                          config: URL(fileURLWithPath: "/opt/rightyo/config.json"), target: "tmux:a"))
         #expect(options.singleTerminalReplyFallback)
         #expect(options.ambient?.ackClips == nil)
+    }
+
+    @Test func ambientTargetIsOptionalSoDaemonFollowsSelectedSession() throws {
+        let flags = Array(Self.ambient.prefix(4))
+        let options = try ConnectionProbeDaemon.options(Self.base + Self.personal + flags)
+        #expect(options.ambient == .init(executable: URL(fileURLWithPath: "/opt/rightyo/bin/rightyo"),
+                                         config: URL(fileURLWithPath: "/opt/rightyo/config.json"), target: nil))
     }
 
     @Test func theAckClipFolderRidesWithTheAmbientFlags() throws {
@@ -62,7 +69,8 @@ import Testing
         refused.append(base + ["--connection-probe"] + ambient)
         refused.append(base + ["--connection-probe", "--single-terminal-reply-fallback"] + ambient)
         // Incomplete sets.
-        refused.append(head + exe + config)
+        refused.append(head + exe)
+        refused.append(head + config)
         refused.append(head + config + target)
         refused.append(head + target)
         // Bad values: relative paths, a target that is another option, missing or empty.
@@ -103,6 +111,11 @@ import Testing
         let router = try await ConnectionProbeDaemon.ambientRouter(options, host: rig.host, log: { _ in })
         #expect(router.configuration.binding == "reply-binding")
         #expect(!router.configuration.allowSynthetic)
+        let dynamic = ConnectionProbeDaemon.AmbientOptions(executable: fake.executable, config: fake.config,
+                                                           target: nil)
+        let follow = try await ConnectionProbeDaemon.ambientRouter(dynamic, host: rig.host, log: { _ in })
+        #expect(follow.configuration.target == nil && follow.configuration.binding.isEmpty)
+        #expect(follow.status().target == nil)
         var unknown = options
         unknown.target = "recipient:missing"
         await #expect(throws: HostError.unknownTarget("recipient:missing")) {
