@@ -6,7 +6,9 @@ extension RootView {
         @ViewBuilder history: (StationChatThread) -> History
     ) -> StationConversationContent<History> {
         if let thread = chatThread { return .history(history(thread)) }
-        if let reply = playback.latest { return .reply(ReplyPlaybackView(reply: reply, playback: playback)) }
+        if let reply = playback.latest {
+            return .reply(ReplyPlaybackView(reply: reply, playback: playback, redesigned: true))
+        }
         return .empty
     }
 

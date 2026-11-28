@@ -93,8 +93,7 @@ struct TranscriptPasteBlock: View {
                 Button(expanded ? "Show Less" : "Show All") {
                     withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
                 }
-                .stationTranscriptFont(.caption, style: .caption1, scaleWithAppearance: redesigned)
-                .fontWeight(.semibold)
+                .font(.caption.weight(.semibold))
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("station.chat.paste.toggle")
             }

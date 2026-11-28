@@ -4,6 +4,7 @@ import SwiftUI
 struct ReplyPlaybackView: View {
     let reply: ReplyPresentation
     @Bindable var playback: ReplyPlaybackController
+    var redesigned = false
 
     private var displayedReply: ReplyPresentation { playback.presentationForDisplay ?? reply }
 
@@ -47,7 +48,16 @@ struct ReplyPlaybackView: View {
         .accessibilityElement(children: .contain)
     }
 
+    @ViewBuilder
     private var transcript: some View {
+        if redesigned {
+            transcriptText.stationTranscriptFont(.body, style: .body)
+        } else {
+            transcriptText
+        }
+    }
+
+    private var transcriptText: some View {
         Text(displayedReply.transcript ?? "Receiving spoken reply…")
             .frame(maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(displayedReply.transcript == nil ? .secondary : .primary)
