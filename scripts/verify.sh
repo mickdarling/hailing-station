@@ -229,13 +229,27 @@ import subprocess
 import sys
 
 requirements = Path("scripts/spec-trace-requirements.txt")
-venv = Path(os.environ.get("HAIL_SPEC_TRACE_VENV") or ".build/spec-trace-venv")
-venv.parent.mkdir(exist_ok=True)
+cache = Path(os.environ.get("HAIL_SPEC_TRACE_VENV") or ".build/spec-trace-venv")
+cache.mkdir(parents=True, exist_ok=True)
+managed = cache / "hailing-station-trace"
+owner = managed / ".owner"
+owner_text = "Hailing Station spec trace cache\n"
+venv = managed / "venv"
 python = venv / "bin/python"
 stamp = venv / ".requirements-sha256"
 
-with venv.with_suffix(".lock").open("a") as lock:
+with (cache / ".hailing-station-trace.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
+    # Keep the ownership marker outside the venv so it survives an interrupted rebuild.
+    try:
+        managed.mkdir()
+    except FileExistsError:
+        pass
+    else:
+        owner.write_text(owner_text)
+    if (managed.is_symlink() or owner.is_symlink() or not owner.is_file()
+            or owner.read_text() != owner_text or venv.is_symlink()):
+        sys.exit(f"Refusing to use an unmanaged spec trace cache at {managed}")
     digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
     if not (python.is_file() and stamp.is_file() and stamp.read_text() == digest):
         subprocess.run([sys.executable, "-m", "venv", "--clear", str(venv)], check=True)
