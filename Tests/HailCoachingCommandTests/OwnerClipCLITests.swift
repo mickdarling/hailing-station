@@ -14,7 +14,7 @@ import Testing
         }
     }
 
-    @Test func noticesSurviveTwoRepliesInOneSocketRead() async throws {
+    @Test func theStartNoticeIsVisibleBeforeTheDaemonCanReceiveTheRequest() async throws {
         let rig = try VoiceGuardsCLIRig(setting: .on)
         defer { rig.cleanUp() }
         let socket = rig.directory.appendingPathComponent("replies.sock")
@@ -26,9 +26,23 @@ import Testing
         let stub = try VoiceGuardsReplyStub(socket: socket, reply: notices)
         try await stub.start()
         let output = Mutex<[String]>([])
-        try await recordClip(["--seconds", "1", "--name", "test"], socket: socket) { message in
-            output.withLock { $0.append(message) }
+        let noticeArrived = AsyncStream<Void>.makeStream()
+        let allowRequest = DispatchSemaphore(value: 0)
+        let recording = Task {
+            try await recordClip(["--seconds", "1", "--name", "test"], socket: socket) { message in
+                output.withLock { $0.append(message) }
+                if message.hasPrefix("Recording started") {
+                    noticeArrived.continuation.finish()
+                    allowRequest.wait()
+                }
+            }
         }
+        defer { allowRequest.signal() }
+        for await _ in noticeArrived.stream {}
+        #expect(output.withLock { $0 } == ["Recording started (limit 1 s)."])
+        #expect(await stub.requestCount == 0)
+        allowRequest.signal()
+        try await recording.value
         #expect(output.withLock { $0 } == ["Recording started (limit 1 s).",
                                            "Recording ended. Saved 320 bytes of PCM."])
         #expect(await stub.requestCount == 1)

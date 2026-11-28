@@ -72,41 +72,54 @@ extension LocalReplyEndpoint {
                          sendStart: @Sendable (LocalReplyResponse) async -> Bool) async -> LocalReplyResponse {
         defer { router.releaseOwnerClip(clip) }
         let start = LocalOwnerClipReport(phase: .started, reason: "owner", durationMS: clip.seconds * 1_000, bytes: 0)
-        guard await appendClipAudit(start) else {
+        guard let reservation = try? await audit.beginOwnerClip(start.auditEvent) else {
             return .clip(.init(phase: .refused, reason: "auditFailure", durationMS: 0, bytes: 0))
         }
         guard await sendStart(.clip(start)) else {
-            return await completeOwnerClip(.init(reason: "streamChanged", milliseconds: 0, bytes: 0), staged: nil)
+            return await completeOwnerClip(.init(reason: "streamChanged", milliseconds: 0, bytes: 0),
+                                           staged: nil, reservation: reservation)
         }
         do {
             try router.armOwnerClip(clip)
         } catch {
             let reason = (error as? OwnerClip.Failure) ?? .streamChanged
-            return await completeOwnerClip(.init(reason: reason.rawValue, milliseconds: 0, bytes: 0), staged: nil)
+            return await completeOwnerClip(.init(reason: reason.rawValue, milliseconds: 0, bytes: 0),
+                                           staged: nil, reservation: reservation)
         }
         // An armed clip's decision and cleanup outlive the requesting socket.
         let (result, staged) = await Task { await clip.stageResult() }.value
-        return await completeOwnerClip(result, staged: staged)
+        return await completeOwnerClip(result, staged: staged, reservation: reservation)
     }
 
-    private func completeOwnerClip(_ result: OwnerClip.Result, staged: OwnerClipFile.Staged?) async
-        -> LocalReplyResponse {
-        let report = Self.terminalClipReport(result)
-        guard await appendClipAudit(report) else {
-            guard let staged else { return .clip(report) }
+    private func completeOwnerClip(
+        _ result: OwnerClip.Result, staged: OwnerClipFile.Staged?, reservation: UUID
+    ) async -> LocalReplyResponse {
+        let outcome = if let staged {
+            await publishClip(staged, result: result, reservation: reservation)
+        } else { result }
+        let report = Self.terminalClipReport(outcome)
+        // The reservation is consumed even when the terminal append encounters an I/O failure.
+        _ = try? await audit.recordClipTerminal(report.auditEvent, reservation: reservation)
+        return .clip(report)
+    }
+
+    private func publishClip(
+        _ staged: OwnerClipFile.Staged, result: OwnerClip.Result, reservation: UUID
+    ) async -> OwnerClip.Result {
+        let intent = AuditEvent.ownerClip(.publishing, durationMS: result.milliseconds,
+                                          bytes: result.bytes, reason: "ready")
+        do {
+            try await audit.recordClipPublishing(intent, reservation: reservation)
+        } catch {
             staged.discard()
-            return .clip(.init(phase: .discarded, reason: "auditFailure", durationMS: report.durationMS,
-                               bytes: report.bytes))
+            return .init(reason: "auditFailure", milliseconds: result.milliseconds, bytes: result.bytes)
         }
         do {
-            try staged?.publish()
-            return .clip(report)
+            try staged.publish()
+            return result
         } catch {
-            staged?.discard()
-            let discarded = Self.terminalClipReport(result.fileFailure(error))
-            // A competing owner can claim the name after staging. Record the outcome after the earlier intent.
-            _ = await appendClipAudit(discarded)
-            return .clip(discarded)
+            staged.discard()
+            return result.fileFailure(error)
         }
     }
 

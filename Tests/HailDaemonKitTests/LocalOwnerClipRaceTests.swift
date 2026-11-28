@@ -62,7 +62,7 @@ import Testing
     }
 
     @Test(arguments: [false, true])
-    func aStagedClipWaitsForTheTerminalAppendAndIsDeletedWhenTheDayIsFull(_ fillDay: Bool) async throws {
+    func aStagedClipWaitsForThePublicationAuditAndIsDiscardedWhenItFails(_ fillDay: Bool) async throws {
         let rig = try await LocalClipRaceRig.make(blockAudit: 2)
         defer { rig.auditGate.release() }
         let attempt = rig.run { _ in true }
@@ -70,8 +70,11 @@ import Testing
         rig.feed([5, 6], sequence: 0)
         rig.clock.expire()
         await rig.auditGate.arrived.wait()
-        let staged = try rig.files()
-        #expect(staged.count == 1 && staged.first?.hasPrefix(".clip-") == true)
+        let stage = try FileManager.default.attributesOfItem(atPath: rig.home.staging.path)
+        #expect(stage[.posixPermissions] as? Int == 0o200)
+        #expect(throws: (any Error).self) {
+            try FileManager.default.contentsOfDirectory(atPath: rig.home.stagePayloads.path)
+        }
         #expect(!FileManager.default.fileExists(atPath: rig.home.output.path))
         #expect(try rig.auditKinds() == ["clip_started"])
         let day = rig.audit.path(day: ClipAuditGate.day)
@@ -88,18 +91,44 @@ import Testing
         } else {
             #expect(report == .init(phase: .ended, reason: "saved", durationMS: 1_000, bytes: 2))
             #expect(try rig.files() == ["example.wav"])
-            #expect(try rig.auditKinds() == ["clip_started", "clip_ended"])
+            #expect(try rig.auditKinds() == ["clip_started", "clip_publishing", "clip_ended"])
             #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == Data([5, 6]))
         }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: rig.home.stagePayloads.path).isEmpty)
         try handle.close()
         await rig.finish()
     }
 
-    @Test func claimingTheNameDuringTerminalAuditPreservesTheOtherFile() async throws {
-        let rig = try await LocalClipRaceRig.make(blockAudit: 2)
+    @Test func theSavedAuditFollowsTheExclusiveRename() async throws {
+        let rig = try await LocalClipRaceRig.make(blockAudit: 3)
         defer { rig.auditGate.release() }
         let attempt = rig.run { _ in true }
         await rig.clock.waiting.wait()
+        rig.feed([5, 6], sequence: 0)
+        rig.clock.expire()
+        await rig.auditGate.arrived.wait()
+        #expect(try rig.auditKinds() == ["clip_started", "clip_publishing"])
+        #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == Data([5, 6]))
+        rig.auditGate.release()
+        #expect(await attempt.value.ownerClip?.reason == "saved")
+        #expect(try rig.auditKinds() == ["clip_started", "clip_publishing", "clip_ended"])
+        await rig.finish()
+    }
+
+    @Test func collisionDuringPublicationAuditKeepsAReservedTruthfulTerminalRecord() async throws {
+        let rig = try await LocalClipRaceRig.make(byteLimit: 4_096)
+        defer { rig.auditGate.release() }
+        let attempt = rig.run { _ in true }
+        await rig.clock.waiting.wait()
+        var full = false
+        for _ in 0..<32 {
+            do { try await rig.audit.record(.denied(target: "tmux:synthetic")) } catch {
+                full = true
+                break
+            }
+        }
+        #expect(full)
+        rig.auditGate.blockNext()
         rig.feed([5, 6], sequence: 0)
         rig.clock.expire()
         await rig.auditGate.arrived.wait()
@@ -110,87 +139,12 @@ import Testing
         #expect(report == .init(phase: .discarded, reason: "exists", durationMS: 1_000, bytes: 2))
         #expect(try rig.files() == ["example.wav"])
         #expect(try Data(contentsOf: rig.home.output) == competing)
-        #expect(try rig.auditKinds() == ["clip_started", "clip_ended", "clip_discarded"])
+        let records = try rig.clipRecords()
+        #expect(records.map(\.kind) == ["clip_started", "clip_publishing", "clip_discarded"])
+        #expect(records.map { $0.fields["reason"] } == [.string("owner"), .string("ready"), .string("exists")])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: rig.home.stagePayloads.path).isEmpty)
         await rig.finish()
     }
 }
 
-private struct LocalClipRaceRig {
-    let ambient: ClipRouterRig
-    let worker: DispatchQueue
-    let home: OwnerClipTests.Home
-    let clock: ClipTestClock
-    let auditGate: ClipAuditGate
-    let audit: AuditLog
-    let endpoint: LocalReplyEndpoint
-    let clip: OwnerClip
-    var router: AmbientRightyoRouter { ambient.env.router }
-    var armed: Bool { router.state.withLock { $0.ownerClipArmed } }
-    var clockStarted: Bool { clock.waiting.count >= 1 }
-
-    static func make(blockAudit: Int? = nil) async throws -> Self {
-        let worker = DispatchQueue(label: "synthetic.local-clip")
-        let ambient = try await ClipRouterRig.make(worker: worker)
-        let home = try OwnerClipTests.Home()
-        try #require(chmod(home.root.path, 0o700) == 0)
-        let clock = ClipTestClock()
-        let clip = try OwnerClip(seconds: 1, name: "example", home: home.root, clock: clock.clock)
-        let auditGate = ClipAuditGate(blockAudit)
-        let audit = AuditLog(directory: home.root.appendingPathComponent("audit"), now: auditGate.now)
-        let endpoint = try LocalReplyEndpoint(socketURL: home.root.appendingPathComponent("socket"),
-                                              destination: ambient.env.listener, audit: audit)
-        try ambient.env.router.reserveOwnerClip(clip)
-        return Self(ambient: ambient, worker: worker, home: home, clock: clock, auditGate: auditGate,
-                    audit: audit, endpoint: endpoint, clip: clip)
-    }
-
-    func run(sendStart: @escaping @Sendable (LocalReplyResponse) async -> Bool) -> Task<LocalReplyResponse, Never> {
-        Task { await endpoint.finishOwnerClip(clip, router: router, sendStart: sendStart) }
-    }
-
-    func feed(_ bytes: [UInt8], sequence: Int) {
-        ambient.feed(bytes, sequence: sequence)
-        worker.sync {}
-    }
-
-    func auditKinds() throws -> [String] {
-        let directory = audit.path(day: ClipAuditGate.day).deletingLastPathComponent()
-        return try AuditHistory(directory: directory).today(at: ClipAuditGate.date)
-            .map { try JSONDecoder().decode(AuditRecord.self, from: Data($0.utf8)).kind }
-            .filter { $0.hasPrefix("clip_") }
-    }
-
-    func files() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: home.directory.path) }
-
-    func finish() async {
-        await ambient.finish()
-        ambient.fake.cleanUp()
-        home.remove()
-    }
-}
-
-private final class ClipAuditGate: Sendable {
-    static let date = Date(timeIntervalSince1970: 1_767_225_600)
-    static let day = "2026-01-01"
-    private let count = Mutex(0)
-    private let blockedRecord: Int?
-    private let gate = DispatchSemaphore(value: 0)
-    let arrived = ObservedCounter()
-
-    init(_ blockedRecord: Int?) { self.blockedRecord = blockedRecord }
-
-    func now() -> Date {
-        let current = count.withLock { state in
-            state += 1
-            return state
-        }
-        if current == blockedRecord {
-            arrived.increment()
-            gate.wait()
-        }
-        return Self.date
-    }
-
-    func release() { gate.signal() }
-}
 #endif

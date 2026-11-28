@@ -57,10 +57,13 @@ import Testing
         let lines = try history.today(at: Date())
         let records = try lines.map { try JSONDecoder().decode(AuditRecord.self, from: Data($0.utf8)) }
             .filter { $0.kind.hasPrefix("clip_") }
-        #expect(records.map(\.kind) == ["clip_refused", "clip_started", "clip_ended", "clip_started", "clip_discarded"])
+        #expect(records.map(\.kind) == [
+            "clip_refused", "clip_started", "clip_publishing", "clip_ended", "clip_started", "clip_discarded"
+        ])
         #expect(records.allSatisfy { Set($0.fields.keys) == ["bytes", "duration_ms", "reason"] })
         #expect(records.compactMap { $0.fields["reason"] } == [
-            .string("invalidRequest"), .string("owner"), .string("saved"), .string("owner"), .string("privacy")
+            .string("invalidRequest"), .string("owner"), .string("ready"), .string("saved"),
+            .string("owner"), .string("privacy")
         ])
         #expect(!lines.joined().contains("unlogged") && !lines.joined().contains("QzX!"))
     }
