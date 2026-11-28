@@ -6,6 +6,7 @@ extension AuditChain {
     /// keys that exist, hex hashes, and a timestamp in the form this chain writes.
     /// The keys every record of a kind must carry; extra keys are allowed (a later minor version may add
     /// one), missing ones are not. Pinned by `AuditCoverageTests`.
+    private static let clipFields: Set<String> = ["duration_ms", "bytes", "reason"]
     static let requiredKeys: [String: Set<String>] = [
         "chain_opened": ["salt", "day"], "paired": ["device"],
         "revoked": ["device"], "rotated": ["key_id"],
@@ -13,6 +14,7 @@ extension AuditChain {
         "denied": ["target"], "tier_changed": ["target", "tier"],
         "delivered": ["target", "device", "text_hash", "bytes", "confirmed", "guard_hits", "stripped"],
         "delivery_refused": ["target", "device", "reason"], "captured": ["target", "device"],
+        "clip_started": clipFields, "clip_ended": clipFields, "clip_refused": clipFields, "clip_discarded": clipFields,
         "pushed": ["tool", "target", "bytes"], "lockdown": ["on", "reason"], "doctor_failed": ["check", "reason"]
     ]
 

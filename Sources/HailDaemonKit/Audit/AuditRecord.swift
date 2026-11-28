@@ -34,16 +34,15 @@ public enum AuditEvent: Sendable, Equatable {
     case delivered(target: String, device: AuditDevice, text: String, confirmed: Bool, guardHits: [String],
                    stripped: Int)
     case deliveryRefused(target: String, device: AuditDevice, reason: String)
+    public enum ClipPhase: String, Codable, Sendable { case started, ended, refused, discarded }
+    case ownerClip(ClipPhase, durationMS: Int, bytes: Int, reason: String)
     case captured(target: String, device: AuditDevice)
     case pushed(tool: String, target: String, bytes: Int)
     case lockdown(on: Bool, reason: String)
     case doctorFailed(check: String, reason: String)
 
     /// Every kind a v1 record may carry; `verify` refuses any other.
-    public static let kinds: Set<String> = [
-        "chain_opened", "paired", "revoked", "rotated", "connected", "disconnected", "allowed", "denied",
-        "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed"
-    ]
+    public static let kinds = Set(AuditChain.requiredKeys.keys)
 
     public var kind: String {
         switch self {
@@ -58,6 +57,7 @@ public enum AuditEvent: Sendable, Equatable {
         case .tierChanged: return "tier_changed"
         case .delivered: return "delivered"
         case .deliveryRefused: return "delivery_refused"
+        case .ownerClip(let phase, _, _, _): return "clip_" + phase.rawValue
         case .captured: return "captured"
         case .pushed: return "pushed"
         case .lockdown: return "lockdown"

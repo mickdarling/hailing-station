@@ -17,6 +17,10 @@ import Testing
         .delivered(target: "tmux:a", device: "ipad", text: "ls", confirmed: true, guardHits: ["sudo"], stripped: 2),
         .deliveryRefused(target: "tmux:a", device: "ipad", reason: "locked"),
         .captured(target: "tmux:a", device: "ipad"), .pushed(tool: "vbsay", target: "tmux:a", bytes: 12),
+        .ownerClip(.started, durationMS: 1_000, bytes: 0, reason: "owner"),
+        .ownerClip(.ended, durationMS: 1_000, bytes: 2, reason: "saved"),
+        .ownerClip(.refused, durationMS: 0, bytes: 0, reason: "busy"),
+        .ownerClip(.discarded, durationMS: 20, bytes: 2, reason: "privacy"),
         .lockdown(on: true, reason: "five failed handshakes"), .doctorFailed(check: "bind", reason: "0.0.0.0")
     ]
 
@@ -26,6 +30,11 @@ import Testing
         for event in Self.everyEvent {
             let record = try chain.append(event, at: date)
             #expect(!record.fields.isEmpty, "\(event.kind) stores something")
+            if case .ownerClip(_, let duration, let bytes, let reason) = event {
+                #expect(record.fields == ["duration_ms": .int(duration), "bytes": .int(bytes),
+                                          "reason": .string(reason)])
+                #expect(record.untrusted.isEmpty)
+            }
             lines.append(try AuditChain.encodeLine(record))
         }
         #expect(try AuditChain.verify(lines: lines).count == Self.everyEvent.count)
@@ -36,7 +45,8 @@ import Testing
         #expect(kinds.count == Self.everyEvent.count, "kinds are distinct")
         #expect(kinds == [
             "chain_opened", "paired", "revoked", "rotated", "connected", "disconnected", "allowed", "denied",
-            "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed"
+            "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed",
+            "clip_started", "clip_ended", "clip_refused", "clip_discarded"
         ])
     }
 

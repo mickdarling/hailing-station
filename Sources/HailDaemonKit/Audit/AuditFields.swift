@@ -38,7 +38,7 @@ extension AuditChain {
         case .doctorFailed(let check, let reason):
             builder.own("check", .string(AuditField.clean(check)))
             builder.external("reason", reason)
-        case .delivered, .deliveryRefused, .captured, .pushed:
+        case .delivered, .deliveryRefused, .captured, .pushed, .ownerClip:
             deliveryFields(for: event, into: &builder)
         }
         return (builder.fields, builder.untrusted.sorted())
@@ -62,6 +62,10 @@ extension AuditChain {
             builder.external("target", target)
             builder.device(device)
             builder.external("reason", reason)
+        case .ownerClip(_, let duration, let bytes, let reason):
+            builder.own("duration_ms", .int(duration))
+            builder.own("bytes", .int(bytes))
+            builder.own("reason", .string(AuditField.clean(reason)))
         case .captured(let target, let device):
             builder.external("target", target)
             builder.device(device)
