@@ -73,6 +73,7 @@ extension StationNavigationShell {
             #if os(iOS)
             .toolbar { if !isCollapsed { toggle } }
             .environment(\.shellSidebarToggle, isCollapsed ? nil : toggle)
+            .modifier(StationSplitDetailSurface(regularWidth: !isCollapsed))
             #endif
         return NavigationSplitView(columnVisibility: columnVisibility(sidebarVisible),
                                    preferredCompactColumn: compactColumn) {
