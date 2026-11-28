@@ -1807,7 +1807,7 @@ extension AmbientRightyoRouter {
                         in: &state)
         state.runs[id]?.task = Task { [weak self] in
             if reload { self?.emit("ambient_reloaded", detail: nil) }
-            self?.emit("ambient_started", connection: connection, detail: "target=\(target)")
+            self?.emit("ambient_started", connection: connection, detail: nil)
             await self?.run(pipeline, id: id, stream: stream, connection: connection)
         }
         return id

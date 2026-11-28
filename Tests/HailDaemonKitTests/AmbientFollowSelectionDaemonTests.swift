@@ -11,8 +11,8 @@ import Testing
     private final class EventBox: Sendable {
         let recorded = Mutex<[WebSocketListenerEvent]>([])
         func append(_ event: WebSocketListenerEvent) { recorded.withLock { $0.append(event) } }
-        func startedTargets() -> [String] {
-            recorded.withLock { $0.filter { $0.event == "ambient_started" }.compactMap(\.detail) }
+        func startedCount() -> Int {
+            recorded.withLock { $0.filter { $0.event == "ambient_started" }.count }
         }
     }
 
@@ -41,7 +41,8 @@ import Testing
             "--ambient-rightyo", fake.executable.path, "--ambient-rightyo-config", fake.config.path
         ])
         options.port = 0
-        let audit = AuditLog(directory: scratch.appendingPathComponent("audit"))
+        let auditDirectory = scratch.appendingPathComponent("audit")
+        let audit = AuditLog(directory: auditDirectory)
         let (listener, endpoint) = try await ConnectionProbeDaemon.compose(
             options, host: host, hostName: "mac-test", audit: audit,
             timing: .init(eofGrace: 20, termGrace: 20), log: { events.append($0) }
@@ -83,7 +84,10 @@ import Testing
         await harness.router.settle()
         let deliveries = await harness.adapter.deliveries
         #expect(deliveries.map(\.target) == ["a", "b"] && deliveries.map(\.binding) == ["binding-a", "binding-b"])
-        #expect(harness.events.startedTargets() == ["target=tmux:a", "target=tmux:b"])
+        #expect(harness.events.startedCount() == 2)
+        let history = try AuditHistory(directory: scratch.appendingPathComponent("audit")).today()
+        #expect(history.contains { $0.contains("ambient-dispatch") && $0.contains("tmux:a") })
+        #expect(history.contains { $0.contains("ambient-dispatch") && $0.contains("tmux:b") })
         await harness.endpoint?.stop()
         await harness.listener.stop(reason: "synthetic test complete")
     }
