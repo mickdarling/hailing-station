@@ -27,7 +27,7 @@ jobs:
           # base.ref, not base.sha: the sha is frozen at the PR's last sync and predates later gate changes on main
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
-      - name: Fetch trees for the version rule
+      - name: Fetch commits for the version rule
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_MERGE_SHA: ${{ github.sha }}
@@ -35,19 +35,28 @@ jobs:
           version_repo="$RUNNER_TEMP/protocol-version.git"
           git init --bare "$version_repo"
           git -C "$version_repo" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          git -C "$version_repo" fetch --no-tags --filter=blob:none origin \
+          # Rename detection and version reads need blobs available locally.
+          git -C "$version_repo" fetch --no-tags origin \
             "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" "$PR_MERGE_SHA"
           git -C "$version_repo" update-ref --no-deref HEAD "$PR_MERGE_SHA"
       - name: Version bump rule
         if: github.event_name == 'pull_request'
+        shell: bash
         working-directory: ${{ runner.temp }}/protocol-version.git
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           base="origin/$BASE_REF"
-          types_changed=$(git diff --name-only "$base"...HEAD -- Sources/HailProtocol | grep -v -E 'Schema.swift' || true)
-          extract() { git show "$1:Sources/HailProtocol/ProtocolVersion.swift" 2>/dev/null | sed -nE 's/.*static let current = ([0-9]+).*/\1/p' | head -1; }
+          if ! protocol_paths=$(git diff --name-only "$base"...HEAD -- Sources/HailProtocol); then
+            echo "::error::Could not compare HailProtocol paths on base and head"; exit 1
+          fi
+          types_changed=$(grep -v -E 'Schema.swift' <<< "$protocol_paths") || [[ $? -eq 1 ]]
+          extract() {
+            local source
+            source=$(git show "$1:Sources/HailProtocol/ProtocolVersion.swift") || return
+            sed -nE '/static let current = [0-9]+/{s/.*static let current = ([0-9]+).*/\1/p;q;}' <<< "$source"
+          }
           before=$(extract "$base"); after=$(extract HEAD)
           if ! [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
             echo "::error::ProtocolVersion.current not found as an integer on base ('$before') or head ('$after')"; exit 1
