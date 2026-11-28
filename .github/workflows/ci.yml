@@ -57,7 +57,8 @@ jobs:
   simulator:
     name: simulator
     runs-on: macos-26
-    timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 30 }}
+    # The full simulator matrix exceeded 90 minutes on the shared validation Mac (#1492).
+    timeout-minutes: ${{ github.event_name == 'schedule' && 150 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Select Xcode
