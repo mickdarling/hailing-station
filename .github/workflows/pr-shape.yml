@@ -28,45 +28,66 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
       - name: Fetch commits for the version rule
+        shell: bash
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
           PR_MERGE_SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           version_repo="$RUNNER_TEMP/protocol-version.git"
           git init --bare "$version_repo"
           git -C "$version_repo" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
-          # Rename detection and version reads need blobs available locally.
-          git -C "$version_repo" fetch --no-tags origin \
-            "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" "$PR_MERGE_SHA"
+          # Fetch the event merge commit and its parents, including the base version blob.
+          git -C "$version_repo" fetch --no-tags origin "$PR_MERGE_SHA"
           git -C "$version_repo" update-ref --no-deref HEAD "$PR_MERGE_SHA"
       - name: Version bump rule
         if: github.event_name == 'pull_request'
-        shell: bash
+        shell: python
         working-directory: ${{ runner.temp }}/protocol-version.git
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          base="origin/$BASE_REF"
-          if ! protocol_paths=$(git diff --name-only "$base"...HEAD -- Sources/HailProtocol); then
-            echo "::error::Could not compare HailProtocol paths on base and head"; exit 1
-          fi
-          types_changed=$(grep -v -E 'Schema.swift' <<< "$protocol_paths") || [[ $? -eq 1 ]]
-          extract() {
-            local source
-            source=$(git show "$1:Sources/HailProtocol/ProtocolVersion.swift") || return
-            sed -nE '/static let current = [0-9]+/{s/.*static let current = ([0-9]+).*/\1/p;q;}' <<< "$source"
-          }
-          before=$(extract "$base"); after=$(extract HEAD)
-          if ! [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
-            echo "::error::ProtocolVersion.current not found as an integer on base ('$before') or head ('$after')"; exit 1
-          fi
-          compatible=false; echo ",$LABELS," | grep -q ',protocol:compatible,' && compatible=true
-          if [ -n "$types_changed" ] && [ "$after" -le "$before" ] && [ "$compatible" = false ]; then
-            echo "::error::HailProtocol types changed without a ProtocolVersion bump ($before -> $after); bump it or label the PR protocol:compatible with a reviewer note"; exit 1
-          fi
-          if [ "$after" -lt "$before" ]; then echo "::error::ProtocolVersion went backwards ($before -> $after)"; exit 1; fi
-          echo "version rule: ok ($before -> $after, compatible=$compatible)"
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def version_at(commit):
+              path = "Sources/HailProtocol/ProtocolVersion.swift"
+              if not git("ls-tree", commit, "--", path).startswith((b"100644 blob ", b"100755 blob ")):
+                  sys.exit(f"::error::{path} must be a regular file at {commit}")
+              source = git("show", f"{commit}:{path}").decode("utf-8")
+              # Require one unconditional literal declaration in the enum. Only line comments are ignored.
+              declaration = re.fullmatch(
+                  r"\s*public[ \t]+enum[ \t]+ProtocolVersion[ \t]*\{\s*"
+                  r"public[ \t]+static[ \t]+let[ \t]+current[ \t]*=[ \t]*([0-9]+)\s*\}\s*",
+                  re.sub(r"//[^\r\n]*", "", source),
+                  flags=re.ASCII,
+              )
+              if declaration is None:
+                  sys.exit(f"::error::Expected one decimal integer declaration of ProtocolVersion.current at {commit}")
+              digits = declaration[1].lstrip("0") or "0"
+              if len(digits) > 19 or int(digits) > (1 << 63) - 1:
+                  sys.exit(f"::error::ProtocolVersion.current is outside the Swift Int range at {commit}")
+              return int(digits)
+
+          merge = git("rev-list", "--parents", "-n", "1", "HEAD").decode("ascii").split()
+          if len(merge) != 3:
+              sys.exit("::error::Expected a two-parent PR merge commit")
+          head, base, _ = merge
+          paths = git("diff", "--no-renames", "--name-only", "-z", base, head, "--", "Sources/HailProtocol/")
+          types_changed = any(path and path != b"Sources/HailProtocol/Schema.swift" for path in paths.split(b"\0"))
+          before, after = version_at(base), version_at(head)
+          compatible = "protocol:compatible" in json.loads(os.environ["LABELS"])
+          if after < before:
+              sys.exit(f"::error::ProtocolVersion went backwards ({before} -> {after})")
+          if types_changed and after == before and not compatible:
+              sys.exit(f"::error::HailProtocol types changed without a ProtocolVersion bump ({before} -> {after}); "
+                       "bump it or label the PR protocol:compatible with a reviewer note")
+          print(f"version rule: ok ({before} -> {after}, compatible={str(compatible).lower()})")
       - name: Check PR shape
         env:
           GH_TOKEN: ${{ github.token }}
