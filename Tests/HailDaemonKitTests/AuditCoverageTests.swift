@@ -23,6 +23,7 @@ import Testing
         .ownerClip(.ended, durationMS: 1_000, bytes: 2, reason: "saved"),
         .ownerClip(.refused, durationMS: 0, bytes: 0, reason: "busy"),
         .ownerClip(.discarded, durationMS: 20, bytes: 2, reason: "privacy"),
+        .clipInterrupted(id: UUID(), reason: "armingUnknown"),
         .lockdown(on: true, reason: "five failed handshakes"), .doctorFailed(check: "bind", reason: "0.0.0.0")
     ]
 
@@ -37,6 +38,10 @@ import Testing
                                           "reason": .string(reason)])
                 #expect(record.untrusted.isEmpty)
             }
+            if case .clipInterrupted(let id, let reason) = event {
+                #expect(record.fields == ["clip_id": .string(id.uuidString), "reason": .string(reason)])
+                #expect(record.untrusted.isEmpty)
+            }
             lines.append(try AuditChain.encodeLine(record))
         }
         #expect(try AuditChain.verify(lines: lines).count == Self.everyEvent.count)
@@ -48,7 +53,8 @@ import Testing
         #expect(kinds == [
             "chain_opened", "paired", "revoked", "rotated", "connected", "disconnected", "allowed", "denied",
             "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed",
-            "clip_requested", "clip_started", "clip_publishing", "clip_ended", "clip_refused", "clip_discarded"
+            "clip_requested", "clip_started", "clip_publishing", "clip_ended", "clip_refused", "clip_discarded",
+            "clip_interrupted"
         ])
     }
 

@@ -40,7 +40,7 @@ extension AuditChain {
         case .doctorFailed(let check, let reason):
             builder.own("check", .string(AuditField.clean(check)))
             builder.external("reason", reason)
-        case .delivered, .deliveryRefused, .captured, .pushed, .ownerClip:
+        case .delivered, .deliveryRefused, .captured, .pushed, .ownerClip, .clipInterrupted:
             deliveryFields(for: event, into: &builder)
         }
         return (builder.fields, builder.untrusted.sorted())
@@ -68,6 +68,9 @@ extension AuditChain {
             builder.own("duration_ms", .int(duration))
             builder.own("bytes", .int(bytes))
             if let id { builder.own("clip_id", .string(id.uuidString)) }
+            builder.own("reason", .string(AuditField.clean(reason)))
+        case .clipInterrupted(let id, let reason):
+            builder.own("clip_id", .string(id.uuidString))
             builder.own("reason", .string(AuditField.clean(reason)))
         case .captured(let target, let device):
             builder.external("target", target)
@@ -105,7 +108,9 @@ extension AuditLog {
     /// A clip outcome has only an opaque id, a bounded reason, two counts and the standard chain fields.
     private static let clipAuditRecordBytes = 1_024
 
-    var clipAuditReservedBytes: Int { clipAuditReservations.values.reduce(0, +) * Self.clipAuditRecordBytes }
+    var clipAuditReservedBytes: Int {
+        clipAuditReservations.values.reduce(0) { $0 + $1.recordsLeft } * Self.clipAuditRecordBytes
+    }
 
     @discardableResult
     func append(_ event: AuditEvent, keeping reserve: Int, recordLimit: Int = Int.max,
@@ -126,35 +131,49 @@ extension AuditLog {
 
     func beginOwnerClip(durationMS: Int) throws -> UUID {
         let reservation = UUID()
+        let rules = PolicyFile(directory: directory)
+        try rules.createDirectoryIfMissing(synchronize: synchronize)
+        guard let dir = try rules.openDirectory() else { throw AuditLogError.unwritable(directory.path) }
+        defer { close(dir) }
+        guard let owner = try ClipAuditOwnership.acquire(reservation, in: dir) else {
+            throw AuditLogError.inUse(directory.path)
+        }
         let request = AuditEvent.ownerClip(.requested, durationMS: durationMS, bytes: 0, reason: "owner",
                                            id: reservation)
         try append(request, keeping: clipAuditReservedBytes + 3 * Self.clipAuditRecordBytes)
-        clipAuditReservations[reservation] = 3
+        clipAuditReservations[reservation] = ClipAuditReservation(recordsLeft: 3, owner: owner)
         return reservation
     }
 
     func recordClipStarted(durationMS: Int, reservation: UUID) throws {
-        guard clipAuditReservations[reservation] == 3 else { throw AuditLogError.unwritable(directory.path) }
+        guard clipAuditReservations[reservation]?.recordsLeft == 3 else {
+            throw AuditLogError.unwritable(directory.path)
+        }
         try appendReservedClipRecord(.ownerClip(.started, durationMS: durationMS, bytes: 0, reason: "owner",
                                                 id: reservation))
-        clipAuditReservations[reservation] = 2
+        clipAuditReservations[reservation]?.recordsLeft = 2
     }
 
     @discardableResult
     func recordClipPublishing(_ event: AuditEvent, reservation: UUID) throws -> AuditRecord {
-        guard clipAuditReservations[reservation] == 2 else { throw AuditLogError.unwritable(directory.path) }
+        guard clipAuditReservations[reservation]?.recordsLeft == 2 else {
+            throw AuditLogError.unwritable(directory.path)
+        }
         let record = try appendReservedClipRecord(identifiedClip(event, as: reservation))
-        clipAuditReservations[reservation] = 1
+        clipAuditReservations[reservation]?.recordsLeft = 1
         return record
     }
 
     func recordClipTerminal(_ event: AuditEvent, reservation: UUID) throws {
-        guard clipAuditReservations[reservation] != nil else { throw AuditLogError.unwritable(directory.path) }
+        guard clipAuditReservations[reservation]?.owner != nil else { throw AuditLogError.unwritable(directory.path) }
         try appendReservedClipRecord(identifiedClip(event, as: reservation), recoverableClip: true)
         releaseClipReservation(reservation)
     }
 
     func releaseClipReservation(_ reservation: UUID) { clipAuditReservations.removeValue(forKey: reservation) }
+
+    // A published outcome pending reconciliation keeps its audit space after publication work ends.
+    func releaseClipOwnership(_ reservation: UUID) { clipAuditReservations[reservation]?.owner = nil }
 
     private func identifiedClip(_ event: AuditEvent, as id: UUID) throws -> AuditEvent {
         guard case .ownerClip(let phase, let duration, let bytes, let reason, _) = event else {

@@ -17,6 +17,7 @@ extension AuditChain {
         "clip_requested": clipFields, "clip_started": clipFields,
         "clip_publishing": clipFields, "clip_ended": clipFields,
         "clip_refused": clipFields, "clip_discarded": clipFields,
+        "clip_interrupted": ["clip_id", "reason"],
         "pushed": ["tool", "target", "bytes"], "lockdown": ["on", "reason"], "doctor_failed": ["check", "reason"]
     ]
 

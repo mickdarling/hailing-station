@@ -38,6 +38,7 @@ public enum AuditEvent: Sendable, Equatable {
         case requested, started, publishing, ended, refused, discarded
     }
     case ownerClip(ClipPhase, durationMS: Int, bytes: Int, reason: String, id: UUID? = nil)
+    case clipInterrupted(id: UUID, reason: String)
     case captured(target: String, device: AuditDevice)
     case pushed(tool: String, target: String, bytes: Int)
     case lockdown(on: Bool, reason: String)
@@ -60,6 +61,7 @@ public enum AuditEvent: Sendable, Equatable {
         case .delivered: return "delivered"
         case .deliveryRefused: return "delivery_refused"
         case .ownerClip(let phase, _, _, _, _): return "clip_" + phase.rawValue
+        case .clipInterrupted: return "clip_interrupted"
         case .captured: return "captured"
         case .pushed: return "pushed"
         case .lockdown: return "lockdown"
