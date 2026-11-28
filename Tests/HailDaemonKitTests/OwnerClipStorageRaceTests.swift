@@ -18,29 +18,28 @@ import Testing
             }
         }
         #expect(try Data(contentsOf: home.output) == sentinel)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: home.directory.path) == ["example.wav"])
+        #expect(try home.recordings() == ["example.wav"])
     }
 
     @Test func stageCleanupDoesNotFollowAReplacementDirectoryAfterAWriteError() throws {
         let home = try OwnerClipTests.Home()
         defer { home.remove() }
         let file = try OwnerClipFile(name: "example", home: home.root)
-        let retired = home.root.appendingPathComponent("retired")
+        let retired = home.directory.appendingPathComponent("retired")
         let sentinel = Data([9, 10])
         var replacement: URL?
         #expect(throws: OwnerClipFile.Failure.writeFailed) {
             try file.stage(Data([1, 2])) { handle, _ in
                 let stagePath = try Self.path(of: handle)
                 try FileManager.default.moveItem(at: home.staging, to: retired)
-                try FileManager.default.createDirectory(at: home.stagePayloads, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: home.staging, withIntermediateDirectories: true)
                 try sentinel.write(to: stagePath, options: .withoutOverwriting)
                 replacement = stagePath
                 throw CocoaError(.fileWriteOutOfSpace)
             }
         }
         #expect(try Data(contentsOf: #require(replacement)) == sentinel)
-        let payloads = retired.appendingPathComponent("payloads")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: payloads.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: retired.path).isEmpty)
     }
 
     @Test(arguments: [true, false])
@@ -54,15 +53,11 @@ import Testing
             try handle.write(contentsOf: pcm)
         }
         let stagePath = try #require(source)
-        let retired = home.root.appendingPathComponent("retired-stage")
+        let retired = home.directory.appendingPathComponent("retired-stage")
         let sentinel = Data([9, 10])
         let swap = {
-            // The competing process knows the exact pathname and runs after the production identity check.
-            let attempt = rename(stagePath.path, home.root.appendingPathComponent("stolen").path)
-            let error = errno
-            try #require(attempt == -1 && error == EACCES)
             try FileManager.default.moveItem(at: home.staging, to: retired)
-            try FileManager.default.createDirectory(at: home.stagePayloads, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: home.staging, withIntermediateDirectories: true)
             try sentinel.write(to: stagePath, options: .withoutOverwriting)
         }
         if publish {
@@ -74,8 +69,62 @@ import Testing
         }
         staged = nil
         #expect(try Data(contentsOf: stagePath) == sentinel)
-        let payloads = retired.appendingPathComponent("payloads")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: payloads.path).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: retired.path).isEmpty)
+    }
+
+    @Test func startupRemovesOnlyInterruptedDaemonPayloadsWithinRecordings() throws {
+        let home = try OwnerClipTests.Home()
+        defer { home.remove() }
+        try OwnerClipFile.recoverInterruptedStages(home: home.root)
+        let file = try OwnerClipFile(name: "example", home: home.root)
+        let interrupted = home.staging.appendingPathComponent(".clip-" + UUID().uuidString)
+        let unrelated = home.staging.appendingPathComponent(".clip-unrelated")
+        let symlink = home.staging.appendingPathComponent(".clip-" + UUID().uuidString)
+        let pcm = Data([1, 2])
+        var staged: OwnerClipFile.Staged? = try file.stage(pcm) { handle, pcm in
+            let path = try Self.path(of: handle)
+            #expect(path.deletingLastPathComponent().path == home.staging.path)
+            try handle.write(contentsOf: pcm)
+            try FileManager.default.moveItem(at: path, to: interrupted)
+        }
+        try #require(staged != nil)
+        #expect(throws: OwnerClipFile.Failure.unsafeDirectory) {
+            try OwnerClipFile.recoverInterruptedStages(home: home.root)
+        }
+        staged = nil
+        try pcm.write(to: unrelated)
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: unrelated)
+        #expect(try Data(contentsOf: interrupted).dropFirst(44) == pcm)
+        try OwnerClipFile.recoverInterruptedStages(home: home.root)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: home.staging.path))
+            == [unrelated.lastPathComponent, symlink.lastPathComponent])
+        #expect(try Data(contentsOf: unrelated) == pcm)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: home.directory.path) == [
+            OwnerClipFile.stageDirectoryName
+        ])
+    }
+
+    @Test func recordingsStageAndPublishedFileHavePrivateOwnerModes() throws {
+        let home = try OwnerClipTests.Home()
+        defer { home.remove() }
+        let file = try OwnerClipFile(name: "example", home: home.root)
+        try file.save(Data([1, 2]))
+        for (url, mode) in [(home.directory, 0o700), (home.staging, 0o700), (home.output, 0o600)] {
+            var info = stat()
+            try #require(lstat(url.path, &info) == 0)
+            #expect(info.st_uid == getuid())
+            #expect(info.st_mode & 0o7777 == mode_t(mode))
+        }
+        try #require(chmod(home.staging.path, 0o755) == 0)
+        #expect(throws: OwnerClipFile.Failure.unsafeDirectory) {
+            try OwnerClipFile(name: "other", home: home.root).save(Data([1, 2]))
+        }
+        #expect(throws: OwnerClipFile.Failure.unsafeDirectory) {
+            try OwnerClipFile.recoverInterruptedStages(home: home.root)
+        }
+        var info = stat()
+        try #require(lstat(home.staging.path, &info) == 0)
+        #expect(info.st_mode & 0o7777 == 0o755)
     }
 
     private static func path(of file: FileHandle) throws -> URL {

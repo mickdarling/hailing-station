@@ -116,9 +116,14 @@ final class ClipOutputReceipt: Sendable {
         let type: String, phase: String?
     }
 
-    private let terminal = Mutex(false)
+    private struct State {
+        var ended = false
+        weak var clip: OwnerClip?
+    }
+
+    private let terminal = Mutex(State())
     private let receipt = AsyncStream<Void>.makeStream()
-    var ended: Bool { terminal.withLock { $0 } }
+    var ended: Bool { terminal.withLock { $0.ended } }
 
     func observe(_ line: Data) {
         guard !ended else { return }
@@ -129,52 +134,27 @@ final class ClipOutputReceipt: Sendable {
 
     func end() {
         terminal.withLock {
-            guard !$0 else { return }
-            $0 = true
+            guard !$0.ended else { return }
+            $0.clip?.discard(.streamChanged)
+            $0.ended = true
             receipt.continuation.finish()
         }
     }
 
-    func commit(_ decision: @Sendable (OwnerClip.Failure?) -> Void) {
-        terminal.withLock { decision($0 ? .streamChanged : nil) }
-    }
-
-    func waitForEnd() async { for await _ in receipt.stream {} }
-}
-
-/// The payload directory is pinned before its parent loses search permission. Creating, renaming and removing
-/// payloads then use the held directory descriptor. Moving the parent cannot grant access to its children.
-final class OwnerClipStageNamespace: Sendable {
-    private let root: Int32
-    let payloads: Int32
-
-    init(root: Int32) throws {
-        do {
-            guard flock(root, LOCK_EX | LOCK_NB) == 0,
-                  mkdirat(root, "payloads", 0o700) == 0 || errno == EEXIST else {
-                throw OwnerClipFile.Failure.unsafeDirectory
-            }
-            let child = openat(root, "payloads", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard child >= 0 else { throw OwnerClipFile.Failure.unsafeDirectory }
-            var info = stat()
-            guard fstat(child, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o7777 == 0o700,
-                  !CodexLauncher.hasExtendedACL(descriptor: child), fchmod(root, 0o200) == 0 else {
-                close(child)
-                throw OwnerClipFile.Failure.unsafeDirectory
-            }
-            self.root = root
-            payloads = child
-        } catch {
-            close(root)
-            throw error
+    func start(_ clip: OwnerClip, ineligible: @escaping @Sendable () -> OwnerClip.Failure?) -> Bool {
+        terminal.withLock {
+            guard !$0.ended else { return false }
+            $0.clip = clip
+            clip.start(ineligible: ineligible, commit: commit)
+            return true
         }
     }
 
-    deinit {
-        close(payloads)
-        fchmod(root, 0o700)
-        close(root)
+    private func commit(_ decision: @Sendable (OwnerClip.Failure?) -> Void) {
+        terminal.withLock { decision($0.ended ? .streamChanged : nil) }
     }
+
+    func waitForEnd() async { for await _ in receipt.stream {} }
 }
 
 enum OwnerClipWAV {

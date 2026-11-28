@@ -186,10 +186,10 @@ extension RightyoStdinWriter {
 
     func startClip(_ clip: OwnerClip, output: ClipOutputReceipt = .init()) -> Bool {
         state.withLock {
-            guard $0.acceptsInput, clipStreamAlive, !output.ended else { return false }
+            guard $0.acceptsInput, clipStreamAlive, output.start(clip, ineligible: { [weak self] in
+                self?.clipStreamAlive == true ? nil : .streamChanged
+            }) else { return false }
             $0.clip = clip
-            clip.start(ineligible: { [weak self] in self?.clipStreamAlive == true ? nil : .streamChanged },
-                       commit: output.commit)
             return true
         }
     }

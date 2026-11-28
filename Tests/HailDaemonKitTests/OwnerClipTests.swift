@@ -8,10 +8,14 @@ import Testing
     struct Home {
         let root = FakeRightyo.physical(TestScratch.directory.appendingPathComponent(UUID().uuidString))
         var directory: URL { root.appendingPathComponent(".local/share/rightyo-fixtures/recordings") }
-        var staging: URL {
-            root.appendingPathComponent(".local/share/rightyo-fixtures/" + OwnerClipFile.stageDirectoryName)
+        var staging: URL { directory.appendingPathComponent(OwnerClipFile.stageDirectoryName) }
+        func recordings() throws -> [String] {
+            let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            if files.contains(OwnerClipFile.stageDirectoryName) {
+                #expect(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
+            }
+            return files.filter { $0 != OwnerClipFile.stageDirectoryName }
         }
-        var stagePayloads: URL { staging.appendingPathComponent("payloads") }
         var output: URL { directory.appendingPathComponent("example.wav") }
         init() throws { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
         func remove() { try? FileManager.default.removeItem(at: root) }
@@ -140,7 +144,7 @@ import Testing
         clock.expire()
         let result = await clip.result()
         #expect(result.reason == "streamChanged" && result.bytes == 2)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: home.directory.path).isEmpty)
+        #expect(try home.recordings().isEmpty)
     }
 
     private func permissions(_ url: URL) throws -> Int {
