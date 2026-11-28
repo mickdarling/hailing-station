@@ -1,8 +1,6 @@
 import HailCore
 import SwiftUI
-#if os(iOS)
-import UIKit
-#elseif os(macOS)
+#if os(macOS)
 import AppKit
 #endif
 
@@ -20,6 +18,7 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
     @State private var detailPath: [ShellDetailRoute] = []
     @Environment(\.horizontalSizeClass) private var sizeClass
     private var isCollapsed: Bool { sizeClass == .compact }
+    private var showsCompactSidebar: Bool { idiom == .pad && isCollapsed && state.compactColumn == .sidebar }
     #else
     @State private var detailPath: [ShellTool] = []
     private var isCollapsed: Bool { false }
@@ -29,17 +28,8 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
         arrangement
             #if os(iOS)
             .overlayPreferenceValue(StationSlotKey.self) { slot in
-                GeometryReader { proxy in
-                    let frame = slot.map { proxy[$0] }
-                    let hidden = frame == nil
-                    stationPage
-                        .environment(\.stationAccessibilityHidden, hidden)
-                        .frame(width: frame?.width ?? 0, height: frame?.height ?? 0)
-                        .position(x: frame?.midX ?? 0, y: frame?.midY ?? 0)
-                        .stationCollapsed(hidden)
-                        .onChange(of: hidden) { UIAccessibility.post(notification: .layoutChanged, argument: nil) }
-                }
-                .allowsHitTesting(slot != nil)
+                // The collapsed split view can retain the detail's anchor behind its sidebar.
+                StationSlotOverlay(slot: showsCompactSidebar ? nil : slot, content: stationPage)
             }
             .onChange(of: state.section) { detailPath.removeAll() }
             #endif
@@ -55,7 +45,7 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
             VStack(spacing: 0) {
                 split(sidebarVisible: sidebarVisible)
                 // The collapsed split view owns its navigation bar and pushes. Tabs stay outside that stack.
-                if isCollapsed && state.compactColumn == .detail && !state.fullConversation { tabBar }
+                if isCollapsed && !showsCompactSidebar && !state.fullConversation { tabBar }
             }
             #else
             split(sidebarVisible: sidebarVisible)
@@ -92,6 +82,10 @@ extension StationNavigationShell {
                 .background(palette[.sidebar])
                 .navigationTitle(isCollapsed ? "Hailing Station" : "")
                 .navigationSplitViewColumnWidth(min: 180, ideal: 215, max: 260)
+                .onAppear {
+                    // A nested pop can consume SwiftUI's compact-column update before this root appears.
+                    if isCollapsed { send(.setCompactColumn(.sidebar)) }
+                }
                 #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
                 .overlay(alignment: .bottomLeading) { StationSidebarStateFixture() }
                 #endif
@@ -174,13 +168,17 @@ extension StationNavigationShell {
 
 private extension StationNavigationShell {
     var sectionSelection: Binding<StationSection?> {
-        Binding(get: { state.sidebarSelection(collapsed: isCollapsed) }, set: { next in
+        // A selected row can keep the detail on the collapsed stack after native Back.
+        // In compact width, let the preferred column alone drive sidebar/detail navigation.
+        Binding(get: { isCollapsed ? nil : state.section }, set: { next in
             if let next { send(.select(next)) }
         })
     }
 
     var compactColumn: Binding<NavigationSplitViewColumn> {
         Binding(get: { state.compactColumn == .sidebar ? .sidebar : .detail }, set: { column in
+            // SwiftUI also reports .sidebar while popping a tool back to its detail root.
+            if isCollapsed && column == .sidebar && !detailPath.isEmpty { return }
             send(.setCompactColumn(column == .sidebar ? .sidebar : .detail))
         })
     }

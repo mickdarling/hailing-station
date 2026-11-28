@@ -1,5 +1,8 @@
 import HailCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 enum ShellTool: Hashable, Sendable {
     case setup, listening, audio, privacy, voices, notifications, targets, advanced, labs, turnTaking
@@ -121,6 +124,26 @@ struct StationSlot: View {
             .anchorPreference(key: StationSlotKey.self, value: .bounds) { $0 }
             .navigationTitle(StationSection.station.title)
             .accessibilityHidden(true)
+    }
+}
+
+/// Keep Station mounted even when the split view no longer shows its detail slot.
+struct StationSlotOverlay<Content: View>: View {
+    let slot: Anchor<CGRect>?
+    let content: Content
+
+    var body: some View {
+        GeometryReader { proxy in
+            let frame = slot.map { proxy[$0] }
+            let hidden = frame == nil
+            content
+                .environment(\.stationAccessibilityHidden, hidden)
+                .frame(width: frame?.width ?? 0, height: frame?.height ?? 0)
+                .position(x: frame?.midX ?? 0, y: frame?.midY ?? 0)
+                .stationCollapsed(hidden)
+                .onChange(of: hidden) { UIAccessibility.post(notification: .layoutChanged, argument: nil) }
+        }
+        .allowsHitTesting(slot != nil)
     }
 }
 
