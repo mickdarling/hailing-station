@@ -31,8 +31,10 @@ struct VoiceDockView: View {
             if state.showsCaption {
                 liveCaption
             }
+            // Native bordered accessories can be taller than Talk. Keep both at the bottom inset in compact rows.
             let row = typeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+                ? AnyLayout(VStackLayout(spacing: 8))
+                : AnyLayout(HStackLayout(alignment: wide ? .center : .bottom, spacing: 8))
             row {
                 primaryButton
                 accessories
@@ -42,6 +44,8 @@ struct VoiceDockView: View {
         .padding(.vertical, 8)
         .background(palette[.elevatedSurface])
         .overlay(alignment: .top) { Divider().overlay(palette[.separator]) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("station.voice-dock")
     }
 
     private var liveCaption: some View {
