@@ -410,23 +410,23 @@ extension RightyoAmbientPipeline {
 
     /// Sequence-aware ambient input only. Suppressed input advances nothing; a later gap remains bounded.
     /// Confirmed-private input keeps its existing in-memory exit recognition, without synthesizing silence.
-    func send(audio pcm: Data, sequence: Int, clipGeneration: ClipRecordingGeneration? = nil)
+    func send(audio pcm: Data, sequence: Int, clipPermission: ClipCapturePermission? = nil)
         -> (accepted: Bool, gap: AmbientGapFill?) {
-        admit(pcm, byteCount: pcm.count, sequence: sequence, clipGeneration: clipGeneration)
+        admit(pcm, byteCount: pcm.count, sequence: sequence, clipPermission: clipPermission)
     }
 
     /// Accounts for a withheld segment, enqueueing only the silence for a preceding gap.
     /// Returns the same acceptance and gap as forwarding the segment.
     func withhold(sequence: Int, byteCount: Int) -> (accepted: Bool, gap: AmbientGapFill?) {
-        admit(nil, byteCount: byteCount, sequence: sequence, clipGeneration: nil)
+        admit(nil, byteCount: byteCount, sequence: sequence, clipPermission: nil)
     }
 
-    private func admit(_ pcm: Data?, byteCount: Int, sequence: Int, clipGeneration: ClipRecordingGeneration?)
+    private func admit(_ pcm: Data?, byteCount: Int, sequence: Int, clipPermission: ClipCapturePermission?)
         -> (accepted: Bool, gap: AmbientGapFill?) {
         let (result, detail) = duck.withPCMAdmission { admission ->
             ((accepted: Bool, gap: AmbientGapFill?), String?) in
             guard admission.allowed else { return ((true, nil), nil) }
-            let permission = clipGeneration.flatMap { admission.clipPermission(daemon: $0) }
+            let permission = clipPermission?.child == admission.clipGeneration ? clipPermission : nil
             return account(pcm, byteCount: byteCount, sequence: sequence, privateAudio: admission.wanted,
                            clipPermission: permission)
         }
@@ -489,6 +489,8 @@ extension RightyoAmbientPipeline {
 
     /// Whether this child advertised the meeting control and was told `on` (#735 MM-D; a log token and tests).
     func meetingHeld(_ on: Bool) -> Bool { meeting.holds(on) }
+
+    var clipPrivacyOffReceipt: RightyoPrivacyOffReceipt { child.privacyOff }
 
     func ownerClipPermission(daemon: ClipRecordingGeneration) -> ClipCapturePermission? {
         duck.withPCMAdmission {

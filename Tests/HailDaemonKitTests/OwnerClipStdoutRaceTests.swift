@@ -9,18 +9,8 @@ import Testing
     func terminalReceiptRevokesWhileDispatchIsParkedAndStdoutIsOpen(_ phase: String) async throws {
         let home = try OwnerClipTests.Home()
         defer { home.remove() }
-        let fake = try FakeRightyo("""
-            /usr/bin/sed -e '$d' -e "s/formed-demo/$7/g" events.jsonl |
-                /usr/bin/sed -e '1s/"phase": "started"/"phase": "started", "duck": {"version": 3}/'
-            /bin/dd bs=2 count=1 2>/dev/null > prefix
-            IFS= read -r unused < terminal-gate
-            /usr/bin/sed -n -e '$p' events.jsonl |
-                /usr/bin/sed -e "s/formed-demo/$7/g" -e 's/"stopped"/"\(phase)"/'
-            /bin/dd bs=2 count=1 2>/dev/null > after-receipt
-            /bin/cat >/dev/null
-            """)
+        let fake = try Self.terminalChild(phase)
         defer { fake.cleanUp() }
-        try fake.install(fixture: "enrolled-formed-request.jsonl")
         let audio = try ClipReceiptAudioGates(directory: fake.directory)
         let dispatcher = ParkedClipDispatch()
         let pipeline = try RightyoAmbientPipeline(configuration: .init(
@@ -35,12 +25,12 @@ import Testing
         let daemon = ClipRecordingGeneration()
         let permission = try #require(pipeline.ownerClipPermission(daemon: daemon))
         try #require(pipeline.startOwnerClip(clip, permission: permission))
-        try #require(pipeline.send(audio: Data([23, 24]), sequence: 0, clipGeneration: daemon).accepted)
+        try #require(pipeline.send(audio: Data([23, 24]), sequence: 0, clipPermission: permission).accepted)
         #expect(try audio.read(audio.prefix) == Data([23, 24]))
         #expect(pipeline.counters.writtenBytes == 2)
         try audio.allowTerminal.write(contentsOf: Data([10]))
         await pipeline.clipOutput.waitForEnd()
-        try #require(pipeline.send(audio: Data([25, 26]), sequence: 1).accepted)
+        try #require(pipeline.send(audio: Data([25, 26]), sequence: 1, clipPermission: permission).accepted)
         #expect(try audio.read(audio.afterReceipt) == Data([25, 26]))
         #expect(pipeline.counters.writtenBytes == 4)
         clock.expire()
@@ -50,6 +40,21 @@ import Testing
         dispatcher.resume.continuation.finish()
         pipeline.finishInput()
         _ = await run.result
+    }
+
+    private static func terminalChild(_ phase: String) throws -> FakeRightyo {
+        let fake = try FakeRightyo("""
+            /usr/bin/sed -e '$d' -e "s/formed-demo/$7/g" events.jsonl |
+                /usr/bin/sed -e '1s/"phase": "started"/"phase": "started", "duck": {"version": 3}/'
+            /bin/dd bs=2 count=1 2>/dev/null > prefix
+            IFS= read -r unused < terminal-gate
+            /usr/bin/sed -n -e '$p' events.jsonl |
+                /usr/bin/sed -e "s/formed-demo/$7/g" -e 's/"stopped"/"\(phase)"/'
+            /bin/dd bs=2 count=1 2>/dev/null > after-receipt
+            /bin/cat >/dev/null
+            """)
+        try fake.install(fixture: "enrolled-formed-request.jsonl")
+        return fake
     }
 }
 

@@ -893,7 +893,16 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         /// cancelled) when it ends, times out or the connection stops. Every child registered meanwhile is told.
         var media: [UUID: AmbientMediaTimer] = [:]
         /// #735 meeting mode (rightyo#227): the profile, start and guarded timeout; exclusive with media and privacy.
-        var meeting: [UUID: AmbientMeetingTimer] = [:]
+        var meeting: [UUID: AmbientMeetingTimer] = [:] {
+            willSet {
+                // A renewal removes and reinserts the timer. Compare its new profile with the clip's reservation.
+                guard let reservation = clipReservation, let profile = reservation.meetingProfile,
+                      let connection = runs[reservation.run]?.connection,
+                      let nextProfile = newValue[connection]?.profile, nextProfile != profile else { return }
+                clipReservation?.meetingProfileChanged = true
+                reservation.clip.discard(.modeChanged)
+            }
+        }
         /// Connections `stop(connection:)` tore down (#735 meeting mode review rounds 1 and 4), recorded there and
         /// never inferred: a late media or meeting entry from a child of theirs, running or still being made, is
         /// refused. A connection id is never reused, so the mark is never lifted for a live connection; it is only
@@ -1052,8 +1061,10 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
                 guard let owner = state.newestConnection else { return nil }
                 reapplyOnLife(owner, in: &state)
             }
-            let admission = AudioAdmission(startID: state.newestStartID, privacy: state.privateAdmission(event),
-                                           clipGeneration: state.recordingGeneration())
+            let privacy = state.privateAdmission(event)
+            // Only a confirmed-public child at admission can tag a segment, including when the handoff queues.
+            let permission = state.segmentClipPermission(event, privateAdmission: privacy)
+            let admission = AudioAdmission(startID: state.newestStartID, privacy: privacy, clipPermission: permission)
             let admitted = (event: event, admission: admission)
             // Shutting down: nothing more is queued (starts are refused inline as stopping).
             if state.shuttingDown { return admitted }
@@ -1338,6 +1349,8 @@ extension AmbientRightyoRouter {
         let clip: OwnerClip
         let run: UUID
         let permission: ClipCapturePermission
+        let meetingProfile: MeetingProfile?
+        var meetingProfileChanged = false
         var armed = false
     }
 
@@ -1349,7 +1362,9 @@ extension AmbientRightyoRouter {
                   let permission = active.pipeline.ownerClipPermission(daemon: generation) else {
                 throw OwnerClip.Failure.privacy
             }
-            state.clipReservation = ClipReservation(clip: clip, run: active.run, permission: permission)
+            let profile = state.newestConnection.flatMap { state.meeting[$0]?.profile }
+            state.clipReservation = ClipReservation(clip: clip, run: active.run, permission: permission,
+                                                    meetingProfile: profile)
         }
     }
 
@@ -1360,6 +1375,7 @@ extension AmbientRightyoRouter {
                 throw OwnerClip.Failure.streamChanged
             }
             guard reservation.permission.isValid else { throw OwnerClip.Failure.privacy }
+            guard !reservation.meetingProfileChanged else { throw OwnerClip.Failure.modeChanged }
             guard active.pipeline.startOwnerClip(clip, permission: reservation.permission) else {
                 throw reservation.permission.isValid ? OwnerClip.Failure.streamChanged : OwnerClip.Failure.privacy
             }
@@ -1380,6 +1396,7 @@ extension AmbientRightyoRouter {
         }
     }
 
+    @TaskLocal static var beforeAudioHandoff: (@Sendable () -> Void)?
     @TaskLocal static var beforePrivateHandoff: (@Sendable () -> Void)?
     @TaskLocal fileprivate static var gapDetail: (@Sendable (String) -> Void)?
 
@@ -1392,7 +1409,7 @@ extension AmbientRightyoRouter {
     fileprivate struct AudioAdmission: Sendable {
         let startID: UInt64
         let privacy: PrivateAdmission?
-        let clipGeneration: ClipRecordingGeneration?
+        let clipPermission: ClipCapturePermission?
     }
 
     fileprivate typealias AdmittedAudio = (event: AmbientAudioEvent, admission: AudioAdmission)
@@ -1408,6 +1425,14 @@ extension AmbientRightyoRouter.State {
     fileprivate mutating func recordingGeneration() -> ClipRecordingGeneration? {
         guard duck.isEmpty, parks.isEmpty, !parkOverflow else { return nil }
         return clipPrivacy.generation()
+    }
+
+    fileprivate mutating func segmentClipPermission(
+        _ event: AmbientAudioEvent, privateAdmission: AmbientRightyoRouter.PrivateAdmission?
+    ) -> ClipCapturePermission? {
+        guard case .segment = event, privateAdmission == nil, let active = recordingStream,
+              let generation = recordingGeneration() else { return nil }
+        return active.pipeline.ownerClipPermission(daemon: generation)
     }
 
     fileprivate func revokeClipPrivacy() {
@@ -1565,7 +1590,8 @@ extension AmbientRightyoRouter {
             return active.pipeline
         }
         guard let pipeline else { return }
-        let result = pipeline.send(audio: bytes, sequence: sequence, clipGeneration: admission.clipGeneration)
+        Self.beforeAudioHandoff?()
+        let result = pipeline.send(audio: bytes, sequence: sequence, clipPermission: admission.clipPermission)
         // Refused input means the child is gone; overload still drops oldest audio without blocking the gate.
         if !result.accepted { inputClosed(stream, pipeline: pipeline) }
     }
