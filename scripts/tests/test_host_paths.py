@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = ROOT / "scripts/check-host-paths.py"
 ZERO = "0" * 40
+LINUX_MAX_ARG_STRLEN = 131_072
 # Assemble synthetic home paths so these fixtures themselves pass the guard.
 BAD = "/" + "Users/" + "someone/x"
 LINUX_BAD = "/" + "home/" + "example/x"
@@ -37,11 +38,15 @@ class HostPathsTests(unittest.TestCase):
         self.base = self.commit("base")
 
     def run_command(self, command, *, cwd=None, stdin=None):
+        # Linux counts the terminating NUL toward the per-argument limit.
+        for index, argument in enumerate(command):
+            self.assertLessEqual(len(argument.encode("utf-8")) + 1, LINUX_MAX_ARG_STRLEN,
+                                 f"argument {index} exceeds Linux MAX_ARG_STRLEN")
         return subprocess.run(command, cwd=cwd or self.repo, env=self.env, input=stdin,
                               capture_output=True, text=True, timeout=15)
 
-    def git(self, *args):
-        result = self.run_command(["git", *args])
+    def git(self, *args, stdin=None):
+        result = self.run_command(["git", *args], stdin=stdin)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
@@ -52,7 +57,7 @@ class HostPathsTests(unittest.TestCase):
 
     def commit(self, subject):
         self.git("add", "-A")
-        self.git("commit", "-q", "-m", subject)
+        self.git("commit", "-q", "-F", "-", stdin=subject)
         return self.git("rev-parse", "HEAD")
 
     def check(self, base=None, head="HEAD", *, code=0, stdin=None, remote="origin", cwd=None):
@@ -67,6 +72,11 @@ class HostPathsTests(unittest.TestCase):
     def patterns(self, content):
         path = self.repo / ".git/info/host-path-patterns"
         path.write_text(content, encoding="utf-8")
+
+    def test_fixture_rejects_oversized_utf8_argument(self):
+        argument = "é" * (LINUX_MAX_ARG_STRLEN // 2)
+        with self.assertRaisesRegex(AssertionError, "argument 1 exceeds Linux MAX_ARG_STRLEN"):
+            self.run_command(["git", argument])
 
     def test_intermediate_commit_is_reported_after_cleanup(self):
         self.write("notes.md", "safe\n" + BAD + "\n")
