@@ -773,6 +773,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         /// Called with the connection once a start has made its child, just before the lock that admits it (#941). Nil
         /// in the daemon: tests only set it, to change privacy between the two (`admitsPrivacy`).
         var childMade: (@Sendable (UUID) -> Void)?
+        var clipVoiceEntryRecognized: (@Sendable () -> Void)?
         /// How long an owner's off waits for a restore source's pong before judging it stale (#941). Three seconds:
         /// a live peer's WebSocket stack answers a ping at once (`URLSessionWebSocketTask` does so itself), so this
         /// only absorbs a slow network; the probe runs off every lock and delays nothing else. Tests shorten it.
@@ -785,6 +786,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         public var duckTimeout: TimeInterval = AmbientRightyoRouter.defaultDuckTimeout
         /// How long a child launched start-private (#735 S-2b) has to emit `started` before it is killed.
         public var startDeadline: TimeInterval = RightyoAmbientPipeline.defaultStartDeadline
+        var ownerClipHome = FileManager.default.homeDirectoryForCurrentUser
         var gapClock: @Sendable () -> ContinuousClock.Instant = { .now }
         /// Production keeps the fixed notice bound; synthetic tests can control their wait independently.
         var sessionChangeNoticeTimeout: TimeInterval = AmbientRightyoRouter.sessionChangeNoticeDeadline
@@ -844,7 +846,14 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
 
     struct State {
         var listener: WeakListener?
-        var active: Active?
+        fileprivate let clipPrivacy = ClipDaemonPrivacy()
+        fileprivate var clipReservation: ClipReservation?
+        var ownerClip: OwnerClip? { clipReservation?.clip }
+        var ownerClipArmed: Bool { clipReservation?.armed == true }
+        var clipStreamOpen = false
+        var active: Active? {
+            willSet { if active?.run != newValue?.run { ownerClip?.discard(.streamChanged) } }
+        }
         var runs: [UUID: Run] = [:]
         var shuttingDown = false
         /// A reload is building its child (#405); a second one is refused as busy.
@@ -891,7 +900,9 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         /// pruned once no child and no start can still speak for it (`pruneClosed`).
         var closed: Set<UUID> = []
         /// Connections whose owner turned duck mode on (#735), kept like `media`. A connection is never in both.
-        var duck: [UUID: AmbientDuckTimer] = [:]
+        var duck: [UUID: AmbientDuckTimer] = [:] {
+            willSet { if !newValue.isEmpty { revokeClipPrivacy() } }
+        }
         /// #735 meeting mode restore (MM-E): the meeting or media mode a dropped connection left on, daemon-wide and
         /// in RAM only, until the next ambient start restores it or privacy, the owner's off or its expiry ends it.
         var parked: ParkedModes?
@@ -899,10 +910,14 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         /// connection's stale verdict never drops another's), daemon-wide and in RAM only: every fresh stream starts
         /// private while any is held, until the owner's own privacy-off clears them all. A stale verdict also
         /// drops the judged source's own park. At most `maxParkedPrivacy`.
-        var parks: [UUID: ParkedPrivacy] = [:]
+        var parks: [UUID: ParkedPrivacy] = [:] {
+            willSet { if !newValue.isEmpty { revokeClipPrivacy() } }
+        }
         /// A park was evicted at the bound (#961). Every fresh stream starts private while it is set, so an eviction
         /// never opens privacy; only the owner's own privacy-off clears it.
-        var parkOverflow = false
+        var parkOverflow = false {
+            willSet { if newValue { revokeClipPrivacy() } }
+        }
         /// The live connection each restored connection took its privacy from (#941), with that arming: the only one
         /// an owner's off there may end. Dropped with the connection.
         var privacySources: [UUID: PrivacySource] = [:]
@@ -1020,6 +1035,8 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
     public func ambientAudio(_ event: AmbientAudioEvent) {
         let inline = state.withLock { state -> AdmittedAudio? in
             if case .started(let stream, let connection, _) = event {
+                state.ownerClip?.discard(.streamChanged)
+                state.clipStreamOpen = true
                 state.latest[connection] = stream
                 (state.newestStart, state.newestConnection) = (stream, connection)
                 state.newestStartID += 1
@@ -1027,13 +1044,16 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
             // The gate emits each start, its segments and its end in order on one actor.
             guard event.stream == state.newestStart else { return nil }
             if case .ended(let stream, let reason) = event {
+                state.ownerClip?.discard(.streamChanged)
+                state.clipStreamOpen = false
                 // Revoke before queueing so a held notice cannot outlive a refusal or teardown.
                 if reason != .final && reason != .idle { state.revoke(stream: stream) }
             } else {
                 guard let owner = state.newestConnection else { return nil }
                 reapplyOnLife(owner, in: &state)
             }
-            let admission = AudioAdmission(startID: state.newestStartID, privacy: state.privateAdmission(event))
+            let admission = AudioAdmission(startID: state.newestStartID, privacy: state.privateAdmission(event),
+                                           clipGeneration: state.recordingGeneration())
             let admitted = (event: event, admission: admission)
             // Shutting down: nothing more is queued (starts are refused inline as stopping).
             if state.shuttingDown { return admitted }
@@ -1165,6 +1185,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
     public func shutdown() async {
         // Queued events are still handled (starts are refused now), and a forced stop in progress finishes.
         let worker = state.withLock { state in
+            state.ownerClip?.discard(.streamChanged)
             state.shuttingDown = true
             return state.worker
         }
@@ -1277,7 +1298,88 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
 }
 // swiftlint:enable type_body_length
 
+/// Voice recognition and the deadline share the generation lock before voice handling needs the router lock.
+private final class ClipDaemonPrivacy: Sendable {
+    private struct State {
+        var generation: ClipRecordingGeneration?
+        var pending: Set<UUID> = []
+
+        mutating func revoke() {
+            generation?.revoke()
+            generation = nil
+        }
+    }
+    private let state = Mutex(State())
+
+    func generation() -> ClipRecordingGeneration? {
+        state.withLock {
+            guard $0.pending.isEmpty else { return nil }
+            if $0.generation == nil { $0.generation = ClipRecordingGeneration() }
+            return $0.generation
+        }
+    }
+
+    func revoke() { state.withLock { $0.revoke() } }
+
+    func setVoiceEntry(_ pending: Bool, child: UUID) {
+        state.withLock {
+            if pending {
+                $0.pending.insert(child)
+                $0.revoke()
+            } else {
+                $0.pending.remove(child)
+            }
+        }
+    }
+}
+
 extension AmbientRightyoRouter {
+    fileprivate struct ClipReservation {
+        let clip: OwnerClip
+        let run: UUID
+        let permission: ClipCapturePermission
+        var armed = false
+    }
+
+    /// Hold the recorder slot and bind it to this run and the current child and daemon privacy generations.
+    func reserveOwnerClip(_ clip: OwnerClip) throws {
+        try state.withLock { state in
+            guard state.clipReservation == nil else { throw OwnerClip.Failure.busy }
+            guard let active = state.recordingStream, let generation = state.recordingGeneration(),
+                  let permission = active.pipeline.ownerClipPermission(daemon: generation) else {
+                throw OwnerClip.Failure.privacy
+            }
+            state.clipReservation = ClipReservation(clip: clip, run: active.run, permission: permission)
+        }
+    }
+
+    func armOwnerClip(_ clip: OwnerClip) throws {
+        try state.withLock { state in
+            guard let reservation = state.clipReservation, reservation.clip === clip, !reservation.armed,
+                  let active = state.recordingStream, active.run == reservation.run else {
+                throw OwnerClip.Failure.streamChanged
+            }
+            guard reservation.permission.isValid else { throw OwnerClip.Failure.privacy }
+            guard active.pipeline.startOwnerClip(clip, permission: reservation.permission) else {
+                throw reservation.permission.isValid ? OwnerClip.Failure.streamChanged : OwnerClip.Failure.privacy
+            }
+            state.clipReservation?.armed = true
+        }
+    }
+
+    func releaseOwnerClip(_ clip: OwnerClip) {
+        state.withLock { if $0.ownerClip === clip { $0.clipReservation = nil } }
+    }
+
+    private func clipVoicePrivacyObserver() -> @Sendable (Bool) -> Void {
+        let privacy = state.withLock(\.clipPrivacy)
+        let child = UUID()
+        return { [recognized = configuration.clipVoiceEntryRecognized] pending in
+            privacy.setVoiceEntry(pending, child: child)
+            if pending { recognized?() }
+        }
+    }
+
     @TaskLocal static var beforePrivateHandoff: (@Sendable () -> Void)?
     @TaskLocal fileprivate static var gapDetail: (@Sendable (String) -> Void)?
 
@@ -1290,12 +1392,29 @@ extension AmbientRightyoRouter {
     fileprivate struct AudioAdmission: Sendable {
         let startID: UInt64
         let privacy: PrivateAdmission?
+        let clipGeneration: ClipRecordingGeneration?
     }
 
     fileprivate typealias AdmittedAudio = (event: AmbientAudioEvent, admission: AudioAdmission)
 }
 
 extension AmbientRightyoRouter.State {
+    fileprivate var recordingStream: AmbientRightyoRouter.Active? {
+        guard !shuttingDown, clipStreamOpen, let active, active.startID == newestStartID,
+              let run = runs[active.run], !run.ending, newestConnection == run.connection else { return nil }
+        return active
+    }
+
+    fileprivate mutating func recordingGeneration() -> ClipRecordingGeneration? {
+        guard duck.isEmpty, parks.isEmpty, !parkOverflow else { return nil }
+        return clipPrivacy.generation()
+    }
+
+    fileprivate func revokeClipPrivacy() {
+        clipPrivacy.revoke()
+        ownerClip?.discard(.privacy)
+    }
+
     fileprivate mutating func revoke(stream: UUID) {
         newestConnection = nil
         latest = latest.filter { $0.value != stream }
@@ -1446,7 +1565,7 @@ extension AmbientRightyoRouter {
             return active.pipeline
         }
         guard let pipeline else { return }
-        let result = pipeline.send(audio: bytes, sequence: sequence)
+        let result = pipeline.send(audio: bytes, sequence: sequence, clipGeneration: admission.clipGeneration)
         // Refused input means the child is gone; overload still drops oldest audio without blocking the gate.
         if !result.accepted { inputClosed(stream, pipeline: pipeline) }
     }
@@ -1702,6 +1821,7 @@ extension AmbientRightyoRouter {
         // The child's privacy state, held once it exists, so its refusal is said by the state rule (round 4).
         let mark = AmbientRunMark()
         settings.onVoiceDuck = voiceDuck(on: connection, target: target, listener: listener, mark: mark)
+        settings.onClipPrivacyEntry = clipVoicePrivacyObserver()
         settings.onDuckUnsupported = duckUnsupported(on: connection)
         // Privacy on (#735 S-2b): the child is launched already private, on a spawn, a respawn or a reload alike.
         settings.startPrivate = state.withLock { $0.duck[connection] != nil }
@@ -1739,6 +1859,7 @@ extension AmbientRightyoRouter {
                       let id = state.runs.first(where: { $0.value.pipeline === pipeline })?.key,
                       state.runs[id]?.replaced == false, state.runs[id]?.ending == false,
                       state.runs[id]?.failureReported == false else { return nil }
+                if state.active?.run == id { state.ownerClip?.discard(.streamChanged) }
                 state.runs[id]?.ending = true
                 state.runs[id]?.sessionChange = notice
                 return id
@@ -2783,6 +2904,7 @@ extension AmbientRightyoRouter {
     /// Otherwise how many children took it, and the device notice's place on `mediaNotices`, done once it is sent.
     func changeDuck(_ on: Bool, connection: UUID, reason: String,
                     in state: inout State) -> (reported: Int, notice: Task<Void, Never>)? {
+        if on { state.revokeClipPrivacy() }
         if !on { state.endPrivatePeriod(connection) }
         let runs = state.runs.values.filter { $0.connection == connection }
         let reported = runs.filter { $0.pipeline.reportDuck(on) }.count

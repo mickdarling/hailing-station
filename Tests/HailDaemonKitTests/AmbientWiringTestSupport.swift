@@ -28,7 +28,7 @@ func ambientRig(
     acknowledgementHold: AcknowledgementHold? = nil, notSentQueued: NotSentQueued? = nil,
     notSentPlaying: NotSentPlaying? = nil,
     onEvent: (@Sendable (WebSocketListenerEvent) -> Void)? = nil,
-    childMade: (@Sendable (UUID) -> Void)? = nil,
+    childMade: (@Sendable (UUID) -> Void)? = nil, clipVoiceEntryRecognized: (@Sendable () -> Void)? = nil,
     gapClock: (@Sendable () -> ContinuousClock.Instant)? = nil, privacy: PrivacyOffSettings = .init(),
     ambientWired: Bool = true, admissionBinding: String? = nil,
     voiceStopClock: (@Sendable () -> ContinuousClock.Instant)? = nil,
@@ -50,9 +50,9 @@ func ambientRig(
     if let notSentQueued { configuration.notSentQueued = { notSentQueued.note($0) } }
     (configuration.notSentPlaying, configuration.childMade) = (notSentPlaying?.wait, childMade)
     (configuration.privacyProbeTimeout, configuration.offScoping) = (privacy.probeTimeout, privacy.offScoping)
-    configuration.gapClock = gapClock ?? { .now }
+    (configuration.clipVoiceEntryRecognized, configuration.gapClock) = (clipVoiceEntryRecognized, gapClock ?? { .now })
     configuration.voiceStopClock = voiceStopClock ?? { .now }
-    configuration.notes.shortcuts = shortcuts
+    (configuration.ownerClipHome, configuration.notes.shortcuts) = (fake.directory, shortcuts)
     let router = AmbientRightyoRouter(configuration: configuration, log: { events?.record($0); onEvent?($0) })
     let sink = GuardClockAmbientSink(router: router, admissionBinding: admissionBinding,
                                      admissionPolicy: rig.host.targetPolicy.snapshot(for: RecipientTestRig.target))

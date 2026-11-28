@@ -161,6 +161,7 @@ public final class RightyoAmbientPipeline: Sendable {
         /// hears no audio).
         public var startDeadline: TimeInterval = RightyoAmbientPipeline.defaultStartDeadline
         var privacyRetryClock = PrivacyRetryClock()
+        var onClipPrivacyEntry: (@Sendable (Bool) -> Void)?
         /// Monotonic gap accounting clock; tests advance it without waiting.
         var gapClock: @Sendable () -> ContinuousClock.Instant = { .now }
         var onGapFill: (@Sendable (String) -> Void)?
@@ -188,6 +189,8 @@ public final class RightyoAmbientPipeline: Sendable {
 
     /// The producer session id handed to the child and required on every event: `hail-<lowercase uuid>`.
     public let session: String
+    private enum ClipMode { case normal, media, meeting }
+    private let clipMode = Mutex(ClipMode.normal)
     private let child: RightyoChildProcess
     private struct GapProgress {
         var last: Int?
@@ -203,6 +206,7 @@ public final class RightyoAmbientPipeline: Sendable {
     private let onVoiceMute: (@Sendable (Bool) -> Void)?
     private let onVoiceMedia: (@Sendable (Bool) -> Void)?
     private let onVoiceMeeting: (@Sendable (Bool, MeetingProfile?) -> Void)?
+    private let onClipPrivacyEntry: (@Sendable (Bool) -> Void)?
     private let onVoiceDuck: (@Sendable (PrivacyCommand) -> Void)?
     private let duck: AmbientDuckControl
     /// The dedicated meeting control (#735 MM-D), told only to a child whose `started` advertised it.
@@ -249,15 +253,15 @@ public final class RightyoAmbientPipeline: Sendable {
                                             session: session, timing: configuration.timing,
                                             replyControl: configuration.replyControl,
                                             env: configuration.environment, startPrivate: configuration.startPrivate)
+        child.privacyOff.observe(duck.confirmPublic)
         (self.child, self.session) = (child, session)
         onDismiss = configuration.onDismiss
         (onVoiceMute, onVoiceMedia) = (configuration.onVoiceMute, configuration.onVoiceMedia)
         onVoiceMeeting = configuration.onVoiceMeeting
-        onVoiceDuck = configuration.onVoiceDuck
+        (onVoiceDuck, onClipPrivacyEntry) = (configuration.onVoiceDuck, configuration.onClipPrivacyEntry)
         (self.duck, onDuckUnsupported) = (duck, configuration.onDuckUnsupported)
         (startDeadline, startsPrivate) = (configuration.startDeadline, configuration.startPrivate)
-        ackDeadline = configuration.ackDeadline
-        gapClock = configuration.gapClock
+        (ackDeadline, gapClock) = (configuration.ackDeadline, configuration.gapClock)
         gapLog = AmbientGapLog(emit: configuration.onGapFill)
         onVoiceDestination = configuration.onVoiceDestination
         (onVoiceRouteRefused, onDeliveryRefused) = (configuration.onVoiceRouteRefused, configuration.onDeliveryRefused)
@@ -307,6 +311,7 @@ extension RightyoAmbientPipeline {
         defer {
             deadline?.cancel()
             duck.end()
+            onClipPrivacyEntry?(false)
             ackDeadlines.close()
             requestOutcomes.close()
         }
@@ -350,8 +355,6 @@ extension RightyoAmbientPipeline {
 extension RightyoAmbientPipeline {
     var clipOutput: ClipOutputReceipt { child.lines.base.queued.clipOutput }
 
-    func startOwnerClip(_ clip: OwnerClip) -> Bool { child.input.startClip(clip, output: clipOutput) }
-
     private func closeRunInput() {
         child.input.endClipStream()
         requestOutcomes.close()
@@ -364,7 +367,10 @@ extension RightyoAmbientPipeline {
     /// agent. A turn is at most one of them.
     private func consumeRequestOutcome(_ event: RightyoInputEvent) async throws -> Bool {
         let generation = requestOutcomes.generation
-        let admitted = try await consumer.consume(event)
+        let admitted = try await consumer.consume(event) { [duck, onClipPrivacyEntry] in
+            onClipPrivacyEntry?(true)
+            duck.revokeClipPermission()
+        }
         if admitted, event.type == "request", let generation, let producer = event.requestId,
            let receipt = await consumer.lastReceipt, let reference = receipt.request {
             requestOutcomes.register(host: reference, producer: producer, generation: generation)
@@ -404,27 +410,32 @@ extension RightyoAmbientPipeline {
 
     /// Sequence-aware ambient input only. Suppressed input advances nothing; a later gap remains bounded.
     /// Confirmed-private input keeps its existing in-memory exit recognition, without synthesizing silence.
-    func send(audio pcm: Data, sequence: Int) -> (accepted: Bool, gap: AmbientGapFill?) {
-        admit(pcm, byteCount: pcm.count, sequence: sequence)
+    func send(audio pcm: Data, sequence: Int, clipGeneration: ClipRecordingGeneration? = nil)
+        -> (accepted: Bool, gap: AmbientGapFill?) {
+        admit(pcm, byteCount: pcm.count, sequence: sequence, clipGeneration: clipGeneration)
     }
 
     /// Accounts for a withheld segment, enqueueing only the silence for a preceding gap.
     /// Returns the same acceptance and gap as forwarding the segment.
     func withhold(sequence: Int, byteCount: Int) -> (accepted: Bool, gap: AmbientGapFill?) {
-        admit(nil, byteCount: byteCount, sequence: sequence)
+        admit(nil, byteCount: byteCount, sequence: sequence, clipGeneration: nil)
     }
 
-    private func admit(_ pcm: Data?, byteCount: Int, sequence: Int) -> (accepted: Bool, gap: AmbientGapFill?) {
-        let (result, detail) = duck.withAudioAdmission { allowed, wanted ->
+    private func admit(_ pcm: Data?, byteCount: Int, sequence: Int, clipGeneration: ClipRecordingGeneration?)
+        -> (accepted: Bool, gap: AmbientGapFill?) {
+        let (result, detail) = duck.withPCMAdmission { admission ->
             ((accepted: Bool, gap: AmbientGapFill?), String?) in
-            guard allowed else { return ((true, nil), nil) }
-            return account(pcm, byteCount: byteCount, sequence: sequence, privateAudio: wanted)
+            guard admission.allowed else { return ((true, nil), nil) }
+            let permission = clipGeneration.flatMap { admission.clipPermission(daemon: $0) }
+            return account(pcm, byteCount: byteCount, sequence: sequence, privateAudio: admission.wanted,
+                           clipPermission: permission)
         }
         if let detail { gapLog.emit?(detail) }
         return result
     }
 
-    private func account(_ pcm: Data?, byteCount: Int, sequence: Int, privateAudio: Bool)
+    private func account(_ pcm: Data?, byteCount: Int, sequence: Int, privateAudio: Bool,
+                         clipPermission: ClipCapturePermission?)
         -> ((accepted: Bool, gap: AmbientGapFill?), String?) {
         lastForwardedSequence.withLock { progress in
             let now = gapClock()
@@ -435,7 +446,7 @@ extension RightyoAmbientPipeline {
                                                          budget: elapsed - progress.writtenDuration)
             let prefix = gap?.bytes ?? 0
             let accepted = if let pcm {
-                child.input.write(pcm, leadingSilenceBytes: prefix, publicPCM: !privateAudio)
+                child.input.write(pcm, leadingSilenceBytes: prefix, clipPermission: clipPermission)
             } else {
                 child.input.withhold(byteCount: byteCount, leadingSilenceBytes: prefix)
             }
@@ -464,6 +475,12 @@ extension RightyoAmbientPipeline {
     /// meeting alone). Only the gate's write is returned, as what this child took: a child that rejects, ignores or
     /// never gets the meeting line still holds the gate, and nothing here undoes it.
     @discardableResult func reportModes(media: Bool, meeting: Bool) -> Bool {
+        let mode: ClipMode = meeting ? .meeting : (media ? .media : .normal)
+        clipMode.withLock {
+            guard $0 != mode else { return }
+            $0 = mode
+            child.input.discardClip(.modeChanged)
+        }
         if meeting { reportMeeting(true) }
         let reported = reportMedia(media || meeting)
         if !meeting { reportMeeting(false) }
@@ -472,6 +489,19 @@ extension RightyoAmbientPipeline {
 
     /// Whether this child advertised the meeting control and was told `on` (#735 MM-D; a log token and tests).
     func meetingHeld(_ on: Bool) -> Bool { meeting.holds(on) }
+
+    func ownerClipPermission(daemon: ClipRecordingGeneration) -> ClipCapturePermission? {
+        duck.withPCMAdmission {
+            child.input.canStartClip && !clipOutput.ended ? $0.clipPermission(daemon: daemon) : nil
+        }
+    }
+
+    func startOwnerClip(_ clip: OwnerClip, permission: ClipCapturePermission) -> Bool {
+        duck.withPCMAdmission {
+            guard $0.clipGeneration == permission.child else { return false }
+            return child.input.startClip(clip, permission: permission, output: clipOutput)
+        }
+    }
 
     /// Whether audio now reaches the child (#735 S-2b; tests).
     var hearsAudio: Bool { duck.mayHearAudio }
@@ -486,8 +516,12 @@ extension RightyoAmbientPipeline {
     /// Asked before `started`, the wish is kept and written once a child that advertised it starts; if its start
     /// deadline already passed unwished, a fresh one is armed (#735 S-8 HS-C round 2). Never blocks.
     @discardableResult public func reportDuck(_ on: Bool) -> Bool {
-        duck.report(on, write: { [child] on in child.reportDuck(on) }, written: armAckDeadline,
-                    restart: armFreshStartDeadline)
+        if on {
+            duck.revokeClipPermission()
+            child.input.discardClip(.privacy)
+        }
+        return duck.report(on, write: { [child] on in child.reportDuck(on) }, written: armAckDeadline,
+                           restart: armFreshStartDeadline)
     }
 
     /// True once this child keeps the privacy wished for (#735 S-8: its ack came, or it started private); false when
@@ -581,7 +615,10 @@ extension RightyoAmbientPipeline {
     /// stream, and while privacy is wished for the child is killed at once and `unavailable` is said. `at_ms` is the
     /// child's own clock, unbounded: it is never compared or computed with here.
     private func observePrivacy() async throws {
-        if let command = await consumer.lastPrivacy { onVoiceDuck?(command) }
+        if let command = await consumer.lastPrivacy {
+            onVoiceDuck?(command)
+            if command == .enter { onClipPrivacyEntry?(false) }
+        }
         guard await consumer.lastPrivacyAck != nil, duck.acknowledge() == .excess else { return }
         if duck.refuseIfWished() {
             await child.stop(eofGrace: 0, termGrace: 0)
@@ -1043,6 +1080,16 @@ final class AmbientDuckControl: Sendable {
     private struct State {
         /// A private launch or a successful on-write since the last delivered off.
         var childMayBePrivate = false
+        var clipGeneration: ClipRecordingGeneration?
+        var awaitingPublicConfirmation = false
+        // The diagnostic has no correlation id. A late receipt from a superseded exit can never prove another.
+        var ambiguousPublicConfirmation = false
+
+        mutating func notePrivateEntry() {
+            clipGeneration?.revoke()
+            clipGeneration = nil
+            if awaitingPublicConfirmation { ambiguousPublicConfirmation = true }
+        }
         var positioned: PositionedOutput?
         var pendingOffSample: Int?, retry: UUID?
         var invalidatedWrites = 0
@@ -1122,32 +1169,8 @@ final class AmbientDuckControl: Sendable {
     }
 
     var active: Bool { state.withLock { $0.wanted || $0.childMayBePrivate } }
-    /// Audio may reach the child: privacy is not wished for, or the child has shown it keeps it (#735 S-2b round 3).
-    var mayHearAudio: Bool { withAudioAdmission { allowed, _ in allowed } }
-
-    /// An admission and its enqueue share the wish lock with the position snapshot.
-    func withAudioAdmission<Result: Sendable>(_ admit: (Bool, Bool) -> Result) -> Result {
-        state.withLock { admit(!$0.wanted || $0.keeps, $0.wanted) }
-    }
-
-    fileprivate var decidingGeneration: Int? { state.withLock { $0.decidingGeneration } }
-
-    /// Resolve the pending start synchronously in the privacy simulation.
-    func release() {
-        if let decidingGeneration { _ = release(generation: decidingGeneration) }
-    }
-
-    /// Resume ordinary audio admission only for the wish the router decided against.
-    func release(generation: Int) -> Bool {
-        update { state in
-            guard state.decidingGeneration == generation, state.wishGeneration == generation else { return false }
-            setWish(false, in: &state)
-            state.decidingGeneration = nil
-            return true
-        }
-    }
-
     private func setWish(_ on: Bool, in state: inout State) {
+        if on { state.notePrivateEntry() }
         state.wanted = on
         if on || !state.childMayBePrivate { setPrivate(on) }
     }
@@ -1209,6 +1232,12 @@ final class AmbientDuckControl: Sendable {
                 return .refused
             }
             state.advertised = advertised
+            if case .object(let duck) = object["duck"] {
+                let knownPublic = duck["private"] == nil || duck["private"] == .bool(false)
+                if advertised, knownPublic, !state.childMayBePrivate, !state.wanted {
+                    state.clipGeneration = ClipRecordingGeneration()
+                }
+            }
             if case .object(let capabilities) = object["capabilities"],
                capabilities["duck_after_sample"] == .integer(1) {
                 state.positioned = output
@@ -1230,6 +1259,63 @@ final class AmbientDuckControl: Sendable {
 }
 
 extension AmbientDuckControl {
+    /// Audio may reach the child: privacy is not wished for, or the child has shown it keeps it (#735 S-2b round 3).
+    var mayHearAudio: Bool { withAudioAdmission { allowed, _ in allowed } }
+
+    /// An admission and its enqueue share the wish lock with the position snapshot.
+    func withAudioAdmission<Result: Sendable>(_ admit: (Bool, Bool) -> Result) -> Result {
+        withPCMAdmission { admit($0.allowed, $0.wanted) }
+    }
+
+    fileprivate var decidingGeneration: Int? { state.withLock { $0.decidingGeneration } }
+
+    /// Resolve the pending start synchronously in the privacy simulation.
+    func release() {
+        if let decidingGeneration { _ = release(generation: decidingGeneration) }
+    }
+
+    /// Resume ordinary audio admission only for the wish the router decided against.
+    func release(generation: Int) -> Bool {
+        update { state in
+            guard state.decidingGeneration == generation, state.wishGeneration == generation else { return false }
+            setWish(false, in: &state)
+            state.decidingGeneration = nil
+            return true
+        }
+    }
+
+    struct PCMAdmission {
+        let allowed, wanted: Bool
+        let clipGeneration: ClipRecordingGeneration?
+        var publicForClip: Bool { clipGeneration != nil }
+
+        func clipPermission(daemon: ClipRecordingGeneration?) -> ClipCapturePermission? {
+            clipGeneration.map { ClipCapturePermission(child: $0, daemon: daemon) }
+        }
+    }
+
+    /// An authorized voice entry revokes synchronously inside consumer admission, before returning to the event loop.
+    func revokeClipPermission() { state.withLock { $0.notePrivateEntry() } }
+
+    /// The stderr reader calls this on receipt, sharing the admission lock that tags PCM before it enters the FIFO.
+    func confirmPublic() {
+        state.withLock { state in
+            guard state.awaitingPublicConfirmation, !state.ambiguousPublicConfirmation, !state.wanted,
+                  !state.childMayBePrivate, !state.ended, !state.refused, !state.expired else { return }
+            state.awaitingPublicConfirmation = false
+            state.clipGeneration = ClipRecordingGeneration()
+        }
+    }
+
+    /// The child's privacy state and enqueue share the wish lock with the position snapshot.
+    func withPCMAdmission<Result: Sendable>(_ admit: (PCMAdmission) -> Result) -> Result {
+        state.withLock { state in
+            let eligible = !state.wanted && !state.childMayBePrivate && !state.expired && !state.refused && !state.ended
+            return admit(PCMAdmission(allowed: !state.wanted || state.keeps, wanted: state.wanted,
+                                      clipGeneration: eligible ? state.clipGeneration : nil))
+        }
+    }
+
     private func writeOff(_ state: inout State, atStartup: Bool = false, plain: (Bool) -> Bool) -> Bool {
         guard let positioned = state.positioned else {
             guard plain(false) else { return false }
@@ -1273,7 +1359,10 @@ extension AmbientDuckControl {
         (state.pendingOffSample, state.retry) = (nil, nil)
         state.keeps = false
         state.invalidatedWrites = state.onWrites
-        if state.childMayBePrivate { setPrivate(false) }
+        if state.childMayBePrivate {
+            setPrivate(false)
+            state.awaitingPublicConfirmation = true
+        }
         state.childMayBePrivate = false
     }
 

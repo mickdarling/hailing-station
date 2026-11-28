@@ -9,6 +9,7 @@ import Synchronization
 final class RightyoStdinWriter: Sendable {
     private struct State {
         weak var clip: OwnerClip?
+        var clipPermission: ClipCapturePermission?
         var queue = RightyoPrefixedQueue(), queued = 0, counters = RightyoChildProcess.Counters()
         var streamBytesWritten = 0, inFlightRemaining = 0
         var writing = false, closing = false, closed = false, abandoned = false, failed = false
@@ -22,11 +23,13 @@ final class RightyoStdinWriter: Sendable {
     private let timing: RightyoChildProcess.Timing
     private let onFailure: @Sendable () -> Void
     private let writer: DispatchQueue
+    @TaskLocal static var executionQueue: DispatchQueue?
+
     init(input: Int32, exit: RightyoExitLatch, timing: RightyoChildProcess.Timing,
-         writer: DispatchQueue = DispatchQueue(label: "hailing.rightyo-child.stdin"),
+         writer: DispatchQueue? = nil,
          failed: @escaping @Sendable () -> Void = {}) {
         (self.input, self.exit, self.timing) = (input, exit, timing); onFailure = failed
-        self.writer = writer
+        self.writer = writer ?? Self.executionQueue ?? DispatchQueue(label: "hailing.rightyo-child.stdin")
     }
 
     var counters: RightyoChildProcess.Counters { state.withLock { $0.counters } }
@@ -39,14 +42,8 @@ final class RightyoStdinWriter: Sendable {
             return (state.streamBytesWritten + pending) / 2
         }
     }
-    func withhold(byteCount: Int, leadingSilenceBytes: Int, publicPCM: Bool = false) -> Bool {
-        enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes, publicPCM: publicPCM)
-    }
-    func write(_ pcm: Data, leadingSilenceBytes: Int = 0, publicPCM: Bool = false) -> Bool {
-        enqueue(pcm, byteCount: pcm.count, leadingSilenceBytes: leadingSilenceBytes, publicPCM: publicPCM)
-    }
-
-    private func enqueue(_ pcm: Data, byteCount: Int, leadingSilenceBytes: Int, publicPCM: Bool) -> Bool {
+    private func enqueue(_ pcm: Data, byteCount: Int, leadingSilenceBytes: Int,
+                         clipPermission: ClipCapturePermission?) -> Bool {
         guard byteCount > 0, byteCount.isMultiple(of: 2), byteCount <= timing.backlogBytes,
               (0...AmbientGapFill.maxBytes).contains(leadingSilenceBytes),
               leadingSilenceBytes.isMultiple(of: AmbientGapFill.chunkBytes) else { return false }
@@ -56,7 +53,7 @@ final class RightyoStdinWriter: Sendable {
         let (accepted, start) = state.withLock { state -> (Bool, Bool) in
             guard state.acceptsInput else { return (false, false) }
             state.queue.append(.init(data: chunk, at: DispatchTime.now().uptimeNanoseconds,
-                                     silence: leadingSilenceBytes, publicPCM: publicPCM))
+                                     silence: leadingSilenceBytes, clipPermission: clipPermission))
             state.queued += chunk.count
             // Only queued prefixes reserve space; taking or evicting the last one restores the PCM budget.
             while state.queued > timing.backlogBytes + state.queue.silenceAllowance { Self.dropOldest(&state) }
@@ -163,7 +160,7 @@ final class RightyoStdinWriter: Sendable {
             }
             // Existing public counters describe real PCM only, even for a partial prefix write.
             if count > 0 {
-                if item.publicPCM, clipStreamAlive { current.clip?.append(chunk, offset: offset, count: count) }
+                if clipStreamAlive { Self.capture(item, offset: offset, count: count, state: current) }
                 current.streamBytesWritten += count
                 current.inFlightRemaining -= count
                 current.counters.writtenBytes += max(0, offset + count - max(offset, item.silence))
@@ -177,6 +174,13 @@ final class RightyoStdinWriter: Sendable {
 }
 
 extension RightyoStdinWriter {
+    func withhold(byteCount: Int, leadingSilenceBytes: Int, clipPermission: ClipCapturePermission? = nil) -> Bool {
+        enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes, clipPermission: clipPermission)
+    }
+    func write(_ pcm: Data, leadingSilenceBytes: Int = 0, clipPermission: ClipCapturePermission? = nil) -> Bool {
+        enqueue(pcm, byteCount: pcm.count, leadingSilenceBytes: leadingSilenceBytes, clipPermission: clipPermission)
+    }
+
     func discardClip(_ reason: OwnerClip.Failure) { state.withLock { $0.clip?.discard(reason) } }
 
     func endClipStream() {
@@ -184,14 +188,54 @@ extension RightyoStdinWriter {
         discardClip(.streamChanged)
     }
 
-    func startClip(_ clip: OwnerClip, output: ClipOutputReceipt = .init()) -> Bool {
+    var canStartClip: Bool {
+        state.withLock { $0.acceptsInput && clipStreamAlive }
+    }
+
+    func startClip(_ clip: OwnerClip, permission: ClipCapturePermission, output: ClipOutputReceipt = .init()) -> Bool {
         state.withLock {
-            guard $0.acceptsInput, clipStreamAlive, output.start(clip, ineligible: { [weak self] in
-                self?.clipStreamAlive == true ? nil : .streamChanged
-            }) else { return false }
+            guard $0.acceptsInput, clipStreamAlive, permission.isValid,
+                  output.start(clip, checkPrivacy: permission.commit, ineligible: { [weak self] in
+                      self?.clipStreamAlive == true ? nil : .streamChanged
+                  }) else { return false }
             $0.clip = clip
+            $0.clipPermission = permission
             return true
         }
+    }
+
+    private static func capture(_ item: RightyoPrefixedQueue.Item, offset: Int, count: Int, state: State) {
+        guard let permission = state.clipPermission, item.clipPermission == permission else { return }
+        permission.check { valid in
+            if valid { state.clip?.append(item.data, offset: offset, count: count) }
+        }
+    }
+}
+
+/// A fresh identity after every privacy hold. Revocation remains observable by earlier queue items and deadlines.
+final class ClipRecordingGeneration: Sendable, Equatable {
+    private let valid = Mutex(true)
+    var isValid: Bool { valid.withLock { $0 } }
+    func revoke() { valid.withLock { $0 = false } }
+    func check(_ body: (Bool) -> Void) { valid.withLock { body($0) } }
+    static func == (lhs: ClipRecordingGeneration, rhs: ClipRecordingGeneration) -> Bool { lhs === rhs }
+}
+
+struct ClipCapturePermission: Sendable, Equatable {
+    let child: ClipRecordingGeneration
+    let daemon: ClipRecordingGeneration?
+    var isValid: Bool { child.isValid && (daemon?.isValid ?? true) }
+
+    // Appending and deciding a clip hold the same generation locks as revocation.
+    func check(_ body: (Bool) -> Void) {
+        child.check { childValid in
+            guard childValid else { return body(false) }
+            if let daemon { daemon.check(body) } else { body(true) }
+        }
+    }
+
+    func commit(_ decision: @Sendable (OwnerClip.Failure?) -> Void) {
+        check { decision($0 ? nil : .privacy) }
     }
 }
 
@@ -201,7 +245,7 @@ private struct RightyoPrefixedQueue {
         let data: Data
         let at: UInt64
         let silence: Int
-        let publicPCM: Bool
+        let clipPermission: ClipCapturePermission?
     }
     private var items: [Item?] = [], head = 0
     private var prefixes: [Int: Int] = [:]

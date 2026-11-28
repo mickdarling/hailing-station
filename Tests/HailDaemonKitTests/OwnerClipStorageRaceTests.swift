@@ -171,9 +171,15 @@ extension OwnerClipStorageRaceTests {
 final class ClipTestClock: Sendable {
     private let instant = AmbientGapTestClock()
     private let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    let waiting = ObservedCounter()
     var clock: OwnerClip.Clock {
-        .init(now: { self.instant.now }, waitUntil: { _ in for await _ in self.signal.stream { break } })
+        .init(now: { self.instant.now }, waitUntil: { _ in
+            self.waiting.increment()
+            for await _ in self.signal.stream { break }
+        })
     }
+
+    func advance(_ duration: Duration) { instant.advance(duration) }
 
     func expire(after duration: Duration = .seconds(1)) {
         instant.advance(duration)

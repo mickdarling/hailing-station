@@ -620,9 +620,7 @@ public actor RightyoInputConsumer {
         (self.target, self.binding, self.session) = (target, binding, session)
         self.streamBudgetMs = streamBudgetMs
     }
-    /// True means handled: guarded delivery, or validation only when initialized with no host. An admitted `dismiss`
-    /// delivers nothing and returns false; `lastDismissal` then says what it did.
-    public func consume(_ event: RightyoInputEvent) async throws -> Bool {
+    func consume(_ event: RightyoInputEvent, onPrivacyEntry: @Sendable () -> Void) async throws -> Bool {
         lastReceipt = nil
         lastDismissal = nil
         lastTaskProgressOwner = nil
@@ -632,7 +630,7 @@ public actor RightyoInputConsumer {
         do {
             guard try admit(event) else { return false }
             if event.type == "override" { return true }
-            try notePrivacy(event)
+            try notePrivacy(event, onPrivacyEntry: onPrivacyEntry)
             guard event.type == "request", let requestID = event.requestId else { return false }
             guard try claim(requestID, provenance: event.turn?.provenance) else { return false }
             guard let dispatcher else { return true }
@@ -645,7 +643,9 @@ public actor RightyoInputConsumer {
             // enrolled session only a turn both its transcript and its attention record call the owner's (`owners`)
             // counts; anyone else's is a request like any other. On an anonymous one any voice counts (see
             // `VoiceMute`): the mute is device-local and reversible.
-            if let turn = event.turn, holdsPrivacy(turn) || holdsVoiceCommand(turn) { return false }
+            if let turn = event.turn, holdsPrivacy(turn, onPrivacyEntry: onPrivacyEntry) || holdsVoiceCommand(turn) {
+                return false
+            }
             // Busy from addressing on: the route's binding lookup suspends, and no event may enter meanwhile.
             busy = true
             defer { busy = false }
@@ -718,6 +718,12 @@ public actor RightyoInputConsumer {
 }
 
 extension RightyoInputConsumer {
+    /// True means handled: guarded delivery, or validation only when initialized with no host. An admitted `dismiss`
+    /// delivers nothing and returns false; `lastDismissal` then says what it did.
+    public func consume(_ event: RightyoInputEvent) async throws -> Bool {
+        try await consume(event, onPrivacyEntry: {})
+    }
+
     /// The reply block is a shell-shaped instruction that names the target verbatim, so the id must match the
     /// allowlist `[A-Za-z0-9][A-Za-z0-9._:-]{0,95}`: every listed `kind:name` shape the adapters produce
     /// (`tmux:demo`, `tmux-reply:main.0`, `tmux:dev.2:0`) and nothing a shell could read as syntax. tmux names may
@@ -795,12 +801,12 @@ extension RightyoInputConsumer {
     /// more is done; otherwise (a transcript not from the live microphone, or one evicted from `privacyHeld`) the
     /// request carries it out, by the same owner rule. While privacy is on nothing reaches the agent at all: RightyO v2
     /// sends no request then, and one in flight when it began is dropped.
-    private func holdsPrivacy(_ turn: RightyoInputEvent.Turn) -> Bool {
+    private func holdsPrivacy(_ turn: RightyoInputEvent.Turn, onPrivacyEntry: () -> Void) -> Bool {
         guard let duckActive else { return false }
         let (owner, voiceprint) = (owners.contains(turn.utteranceId), voiceprintOwners.contains(turn.utteranceId))
         guard let match = PrivacyEntry.match(turn.text, names: voiceNames),
               let command = privacyCommand(match, owner: owner, voiceprint: voiceprint) else { return duckActive() }
-        if !privacyHeld.contains(turn.utteranceId) { lastPrivacy = command }
+        if !privacyHeld.contains(turn.utteranceId) { recognizePrivacy(command, onEntry: onPrivacyEntry) }
         return true
     }
 
@@ -809,7 +815,7 @@ extension RightyoInputConsumer {
     /// live-microphone turn counts (any turn with `allowSynthetic`, tests), as for requests; the assistant's own words
     /// heard back (`echoFilter`) never count. A `partial` command is never acted on here: a transcript is not addressed
     /// to the assistant, so only a request gets the hint (key 2, round 4).
-    func notePrivacyPhrase(_ turn: RightyoInputEvent.Turn) {
+    private func notePrivacyPhrase(_ turn: RightyoInputEvent.Turn, onPrivacyEntry: () -> Void) {
         guard duckActive != nil, allowSynthetic || turn.provenance == "live-microphone",
               echoFilter?(turn.text) != true, let match = PrivacyEntry.match(turn.text, names: voiceNames),
               match != .partial,
@@ -817,9 +823,14 @@ extension RightyoInputConsumer {
                                            voiceprint: voiceprintOwners.contains(turn.utteranceId)) else {
             return
         }
-        lastPrivacy = command
+        recognizePrivacy(command, onEntry: onPrivacyEntry)
         privacyHeld.append(turn.utteranceId)
         if privacyHeld.count > 32 { privacyHeld.removeFirst(privacyHeld.count - 32) }
+    }
+
+    private func recognizePrivacy(_ command: PrivacyCommand, onEntry: () -> Void) {
+        if command == .enter { onEntry() }
+        lastPrivacy = command
     }
 
     /// RightyO's `role_source` values that put the owner's own voice behind a turn (#735): its label live-bound to the
@@ -853,8 +864,10 @@ extension RightyoInputConsumer {
     /// words then and cannot re-check. Any speaker may ask the status. Neither ever reaches the agent. The `on` ack
     /// (#735 S-8) is admitted only from `duck` v3 and only lands in `lastPrivacyAck`: it plays no clip. A transcript
     /// goes to `notePrivacyPhrase`.
-    private func notePrivacy(_ event: RightyoInputEvent) throws {
-        if event.type == "transcript", let turn = event.turn { notePrivacyPhrase(turn) }
+    private func notePrivacy(_ event: RightyoInputEvent, onPrivacyEntry: () -> Void) throws {
+        if event.type == "transcript", let turn = event.turn {
+            notePrivacyPhrase(turn, onPrivacyEntry: onPrivacyEntry)
+        }
         guard event.type == "privacy" else { return }
         guard privacyCapable, event.action != "on" || privacyAcks else { throw RightyoInputError.invalidEvent }
         if event.action == "on" {

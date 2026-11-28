@@ -10,7 +10,8 @@ import Testing
         let home = try OwnerClipTests.Home()
         defer { home.remove() }
         let fake = try FakeRightyo("""
-            /usr/bin/sed -e '$d' -e "s/formed-demo/$7/g" events.jsonl
+            /usr/bin/sed -e '$d' -e "s/formed-demo/$7/g" events.jsonl |
+                /usr/bin/sed -e '1s/"phase": "started"/"phase": "started", "duck": {"version": 3}/'
             /bin/dd bs=2 count=1 2>/dev/null > prefix
             IFS= read -r unused < terminal-gate
             /usr/bin/sed -n -e '$p' events.jsonl |
@@ -31,8 +32,10 @@ import Testing
         let run = Task { try await pipeline.run() }
         defer { dispatcher.resume.continuation.finish(); pipeline.finishInput() }
         for await _ in dispatcher.entered.stream {}
-        try #require(pipeline.startOwnerClip(clip))
-        try #require(pipeline.send(audio: Data([23, 24]), sequence: 0).accepted)
+        let daemon = ClipRecordingGeneration()
+        let permission = try #require(pipeline.ownerClipPermission(daemon: daemon))
+        try #require(pipeline.startOwnerClip(clip, permission: permission))
+        try #require(pipeline.send(audio: Data([23, 24]), sequence: 0, clipGeneration: daemon).accepted)
         #expect(try audio.read(audio.prefix) == Data([23, 24]))
         #expect(pipeline.counters.writtenBytes == 2)
         try audio.allowTerminal.write(contentsOf: Data([10]))
