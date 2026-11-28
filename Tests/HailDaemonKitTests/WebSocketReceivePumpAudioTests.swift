@@ -98,7 +98,7 @@ extension WebSocketReceivePumpTests {
     }
 }
 
-struct PumpAudioPark: Sendable {
+final class PumpAudioPark: Sendable {
     let entered = SelectionPreflightSignal<Void>()
     let release = SelectionPreflightSignal<Void>()
     private let blockedStep = Mutex("audio dispatch release")
@@ -119,7 +119,7 @@ struct PumpAudioPark: Sendable {
         // Terminal delivery can be waiting for this worker. The timer must run independently of both.
         let timer = DispatchSource.makeTimerSource()
         timer.schedule(deadline: .now() + .seconds(15))
-        timer.setEventHandler {
+        timer.setEventHandler { [self] in
             let step = blockedStep.withLock { $0 }
             release.finish(.failure(SelectionPreflightWaitError.deadline(step)))
         }
