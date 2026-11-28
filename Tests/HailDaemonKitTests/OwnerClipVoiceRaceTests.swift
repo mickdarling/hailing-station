@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 @testable import HailDaemonKit
 
@@ -83,6 +84,50 @@ import Testing
         #expect(await clip.result() == .init(reason: "privacy", milliseconds: 1_000, bytes: 2))
         #expect(!FileManager.default.fileExists(atPath: home.output.path))
         release.signal()
+        router.releaseOwnerClip(clip)
+        await rig.finish()
+    }
+
+    @Test func recognizedVoiceEntryWinsWhileAReplacementIsAboutToArm() async throws {
+        let worker = DispatchQueue(label: "synthetic.replacement-writer")
+        let recognized = AsyncStream<Void>.makeStream()
+        let transcript = Self.privacyTranscript(source: "voiceprint").replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\"sequence\":2", with: "\"sequence\":3")
+        let rig = try await ClipRouterRig.make(worker: worker, voice: transcript,
+                                             recognized: { recognized.continuation.finish() })
+        defer { rig.fake.cleanUp() }
+        let retiree = try rig.openVoiceGate()
+        let retiringPipeline = rig.env.router.activePipeline
+        await rig.replace(worker: worker)
+        let router = rig.env.router
+        try #require(router.activePipeline !== retiringPipeline)
+
+        let home = try OwnerClipTests.Home()
+        defer { home.remove() }
+        let started = Mutex(false)
+        let deadline = ClipTestClock()
+        defer { deadline.expire() }
+        let clock = OwnerClip.Clock(now: {
+            started.withLock { $0 = true }
+            return deadline.clock.now()
+        }, waitUntil: deadline.clock.waitUntil)
+        let clip = try OwnerClip(seconds: 1, name: "example", home: home.root, clock: clock)
+        try router.reserveOwnerClip(clip)
+        let beforeArm = ObservedCounter(), resumeArm = DispatchSemaphore(value: 0)
+        defer { resumeArm.signal() }
+        let arming = Task.detached {
+            try RightyoStdinWriter.$beforeClipArm.withValue({
+                beforeArm.increment()
+                _ = resumeArm.wait(timeout: .now() + .seconds(30))
+            }, operation: { try router.armOwnerClip(clip) })
+        }
+        await beforeArm.wait()
+        try retiree.write(contentsOf: Data([10]))
+        for await _ in recognized.stream {}
+        resumeArm.signal()
+        await #expect(throws: OwnerClip.Failure.privacy) { try await arming.value }
+        #expect(!started.withLock { $0 })
+        #expect(!FileManager.default.fileExists(atPath: home.output.path))
         router.releaseOwnerClip(clip)
         await rig.finish()
     }

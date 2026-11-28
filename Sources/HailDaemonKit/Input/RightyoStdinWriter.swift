@@ -174,6 +174,8 @@ final class RightyoStdinWriter: Sendable {
 }
 
 extension RightyoStdinWriter {
+    @TaskLocal static var beforeClipArm: (@Sendable () -> Void)?
+
     func withhold(byteCount: Int, leadingSilenceBytes: Int, clipPermission: ClipCapturePermission? = nil) -> Bool {
         enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes, clipPermission: clipPermission)
     }
@@ -194,8 +196,14 @@ extension RightyoStdinWriter {
 
     func startClip(_ clip: OwnerClip, permission: ClipCapturePermission, output: ClipOutputReceipt = .init()) -> Bool {
         state.withLock {
-            guard $0.acceptsInput, clipStreamAlive, permission.isValid,
-                  output.start(clip, checkPrivacy: permission.commit, ineligible: { [weak self] in
+            guard $0.acceptsInput, clipStreamAlive,
+                  output.start(clip, checkPrivacy: permission.commit, armIfPermitted: { arm in
+                      Self.beforeClipArm?()
+                      return permission.check { valid in
+                          if valid { arm() }
+                          return valid
+                      }
+                  }, ineligible: { [weak self] in
                       self?.clipStreamAlive == true ? nil : .streamChanged
                   }) else { return false }
             $0.clip = clip
@@ -217,7 +225,7 @@ final class ClipRecordingGeneration: Sendable, Equatable {
     private let valid = Mutex(true)
     var isValid: Bool { valid.withLock { $0 } }
     func revoke() { valid.withLock { $0 = false } }
-    func check(_ body: (Bool) -> Void) { valid.withLock { body($0) } }
+    func check<T: Sendable>(_ body: (Bool) -> T) -> T { valid.withLock { body($0) } }
     static func == (lhs: ClipRecordingGeneration, rhs: ClipRecordingGeneration) -> Bool { lhs === rhs }
 }
 
@@ -226,11 +234,12 @@ struct ClipCapturePermission: Sendable, Equatable {
     let daemon: ClipRecordingGeneration?
     var isValid: Bool { child.isValid && (daemon?.isValid ?? true) }
 
-    // Appending and deciding a clip hold the same generation locks as revocation.
-    func check(_ body: (Bool) -> Void) {
+    // Arming, appending and deciding a clip hold the same generation locks as revocation.
+    func check<T: Sendable>(_ body: (Bool) -> T) -> T {
         child.check { childValid in
             guard childValid else { return body(false) }
-            if let daemon { daemon.check(body) } else { body(true) }
+            if let daemon { return daemon.check(body) }
+            return body(true)
         }
     }
 
