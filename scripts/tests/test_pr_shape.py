@@ -1,9 +1,12 @@
-"""Tests for scripts/pr-shape.py's spec-reference check (#1161)."""
+"""Tests for scripts/pr-shape.py's source limit and spec-reference check."""
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent.parent / "pr-shape.py"
 spec = importlib.util.spec_from_file_location("pr_shape", SCRIPT)
@@ -85,6 +88,31 @@ class SpecProblemsTests(unittest.TestCase):
         fetch = returning({"state": "open", "labels": [{"name": "type:epic"}]})
         pr_shape.spec_problems(REPO, "Part of #252\n\nCloses #1161", fetch)
         self.assertEqual(fetch.calls, [("api", "repos/owner/repo/issues/252")])
+
+
+class SourceLimitTests(unittest.TestCase):
+    def run_check(self, source_count):
+        files = [{"filename": f"Sources/Feature{i}.swift"} for i in range(source_count)]
+        files += [{"filename": "Tests/FeatureTests.swift"}, {"filename": "docs/feature.md"}]
+        pr = {"body": BODY + "\nRound 1: APPROVE", "labels": [], "headRefOid": "a" * 40}
+        responses = [json.dumps(pr), "[[]]", json.dumps([files])]
+        output = io.StringIO()
+        with (
+            patch.dict(pr_shape.os.environ, GITHUB_REPOSITORY=REPO, PR_NUMBER="1"),
+            patch.object(pr_shape, "gh", side_effect=responses),
+            patch.object(pr_shape, "spec_problems", return_value=[]),
+            contextlib.redirect_stdout(output),
+        ):
+            status = pr_shape.main()
+        return status, output.getvalue()
+
+    def test_twelve_production_files_are_allowed(self):
+        self.assertEqual(self.run_check(12), (0, "pr-shape: OK\n"))
+
+    def test_thirteen_production_files_are_rejected(self):
+        status, output = self.run_check(13)
+        self.assertEqual(status, 1)
+        self.assertIn("13 source files changed; the limit is 12.", output)
 
 
 if __name__ == "__main__":
