@@ -2,12 +2,10 @@ import HailCore
 import SwiftUI
 
 /// The voice dock (#1115): Tap to talk and Finish & send in one place, with Paste, Privacy and More beside it. It
-/// renders a `VoiceDockState` and emits `VoiceDockIntent`s. The talk owner keeps the capture, its suppression hooks,
-/// the pending send and its timeout; the dock never starts, finishes or discards a capture itself.
+/// renders a `VoiceDockState` and emits `VoiceDockIntent`s. The talk owner manages capture and sending.
 ///
 /// The action row is at least 44 pt tall with 8 pt insets, about 60 pt in all. The live caption adds height only
-/// while a capture is active, and at accessibility text sizes the controls stack. It has no keyboard shortcuts, so
-/// it never takes Space from text selection or an editor.
+/// during capture, and at accessibility text sizes the controls stack. The dock has no keyboard shortcuts.
 struct VoiceDockView: View {
     @Environment(\.stationPalette) private var palette
     /// The connected station supplies its window's global player for the More menu.
@@ -122,7 +120,7 @@ struct VoiceDockView: View {
         Menu {
             if let playback {
                 Button("Replay", systemImage: "arrow.counterclockwise", action: playback.replayLatest)
-                    .disabled(playback.isCaptureSuppressed || !playback.hasReplayAudio)
+                    .disabled(!playback.canReplayLatest)
                     .accessibilityIdentifier("station.voice-dock.replay")
                 Button(playback.isMuted ? "Unmute" : "Mute",
                        systemImage: playback.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill",

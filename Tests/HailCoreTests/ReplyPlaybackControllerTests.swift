@@ -53,6 +53,8 @@ import Testing
         controller.ingest(event(first, sequence: 0, final: true, byte: 10))
         player.completeNextReply()
         controller.ingest(event(second, sequence: 0, final: false, byte: 20))
+        // #1393, 2026-11-27 owner decision: the dock reflects the player's current Replay eligibility.
+        #expect(!controller.canReplayLatest)
         controller.replayLatest()
 
         #expect(player.replaced.isEmpty)
