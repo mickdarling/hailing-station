@@ -44,6 +44,7 @@ final class RegularWidthPadDetailSurfaceUITests: XCTestCase, ShellWindowUITestSu
         let app = try launchRegularWidthPad(orientation: orientation)
         let sidebar = section("station", in: app)
         let toggle = app.buttons["shell.sidebar.toggle"].firstMatch
+        let windowFrame = stationWindow(in: app).frame
         for (index, pageSection) in sections.enumerated() {
             section(pageSection.rawValue, in: app).tap()
             for shown in [true, false] {
@@ -65,6 +66,7 @@ final class RegularWidthPadDetailSurfaceUITests: XCTestCase, ShellWindowUITestSu
                 try check(PadDetailScreenshot(pixels: pixels, bar: bar, detailStart: detailStart, section: pageSection))
                 toggle.tap()
             }
+            waitForSidebarRowInWindow(sidebar, window: windowFrame)
             XCTAssertTrue(sidebar.wait(for: \.isHittable, toEqual: true, timeout: 5))
         }
         if sections.contains(.devices) { assertToolsOpen(in: app) }
