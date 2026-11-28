@@ -142,16 +142,18 @@ final class ClipOutputReceipt: Sendable {
     }
 
     func start(_ clip: OwnerClip, checkPrivacy: @escaping OwnerClip.CommitGate = { $0(nil) },
+               armIfPermitted: (() -> Void) -> Bool = { arm in arm(); return true },
                ineligible: @escaping @Sendable () -> OwnerClip.Failure?) -> Bool {
-        terminal.withLock {
-            guard !$0.ended else { return false }
-            $0.clip = clip
-            clip.start(ineligible: ineligible) { decision in
-                self.terminal.withLock {
-                    if $0.ended { decision(.streamChanged) } else { checkPrivacy(decision) }
+        terminal.withLock { current in
+            guard !current.ended else { return false }
+            return armIfPermitted {
+                current.clip = clip
+                clip.start(ineligible: ineligible) { decision in
+                    self.terminal.withLock {
+                        if $0.ended { decision(.streamChanged) } else { checkPrivacy(decision) }
+                    }
                 }
             }
-            return true
         }
     }
 

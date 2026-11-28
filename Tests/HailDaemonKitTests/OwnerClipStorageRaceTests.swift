@@ -71,7 +71,9 @@ import Testing
         #expect(try Data(contentsOf: stagePath) == sentinel)
         #expect(try FileManager.default.contentsOfDirectory(atPath: retired.path).isEmpty)
     }
+}
 
+extension OwnerClipStorageRaceTests {
     @Test func startupRemovesOnlyInterruptedDaemonPayloadsWithinRecordings() throws {
         let home = try OwnerClipTests.Home()
         defer { home.remove() }
@@ -88,9 +90,12 @@ import Testing
             try FileManager.default.moveItem(at: path, to: interrupted)
         }
         try #require(staged != nil)
-        #expect(throws: OwnerClipFile.Failure.unsafeDirectory) {
-            try OwnerClipFile.recoverInterruptedStages(home: home.root)
-        }
+        let abandoned = home.staging.appendingPathComponent(".clip-" + UUID().uuidString)
+        try pcm.write(to: abandoned)
+        try #require(chmod(abandoned.path, 0o600) == 0)
+        try OwnerClipFile.recoverInterruptedStages(home: home.root)
+        #expect(try Data(contentsOf: interrupted).dropFirst(44) == pcm)
+        #expect(!FileManager.default.fileExists(atPath: abandoned.path))
         staged = nil
         try pcm.write(to: unrelated)
         try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: unrelated)

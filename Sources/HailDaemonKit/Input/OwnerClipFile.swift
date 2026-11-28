@@ -143,10 +143,7 @@ extension OwnerClipFile {
         }
 
         private var stillOwnsStage: Bool {
-            var original = stat(), named = stat()
-            return fstat(file, &original) == 0
-                && fstatat(staging, temporary, &named, AT_SYMLINK_NOFOLLOW) == 0
-                && original.st_dev == named.st_dev && original.st_ino == named.st_ino
+            OwnerClipFile.ownsStage(temporary, file: file, in: staging)
         }
 
         func publish(beforeRename: () throws -> Void = {}) throws {
@@ -195,6 +192,13 @@ extension OwnerClipFile {
             let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
             let file = openat(staging, temporary, flags, 0o600)
             guard file >= 0 else { throw Failure.writeFailed }
+            guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+                unlinkat(staging, temporary, 0)
+                close(file)
+                throw Failure.writeFailed
+            }
+            // Keep the directory locked until the new stage has its own lock.
+            flock(staging, LOCK_UN)
             return Staged(home: home, directory: directory, staging: staging, file: file,
                           temporary: temporary, filename: filename)
         } catch {
@@ -220,7 +224,7 @@ extension OwnerClipFile {
         return staging
     }
 
-    /// A startup sweep shares the stage lock so it cannot remove another daemon's active payload.
+    /// A startup sweep shares the directory lock with stage creation and skips live payloads.
     static func recoverInterruptedStages(home: URL) throws {
         let directory = try openDirectory(home: home, create: false, allowMissing: true)
         defer { if directory >= 0 { close(directory) } }
@@ -257,12 +261,33 @@ extension OwnerClipFile {
         return name == stagePrefix + id.uuidString
     }
 
+    private static func ownsStage(_ name: String, file: Int32, in staging: Int32) -> Bool {
+        var original = stat(), named = stat()
+        return fstat(file, &original) == 0
+            && fstatat(staging, name, &named, AT_SYMLINK_NOFOLLOW) == 0
+            && original.st_dev == named.st_dev && original.st_ino == named.st_ino
+    }
+
     private static func removeInterruptedStage(_ name: String, in staging: Int32) throws {
         var info = stat()
-        guard fstatat(staging, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw Failure.writeFailed }
+        guard fstatat(staging, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw Failure.writeFailed
+        }
         guard info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o7777 == 0o600,
               info.st_nlink == 1 else { return }
-        guard unlinkat(staging, name, 0) == 0 else { throw Failure.writeFailed }
+        let file = openat(staging, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else {
+            if errno == ENOENT { return }
+            throw Failure.writeFailed
+        }
+        defer { close(file) }
+        guard flock(file, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK { return }
+            throw Failure.writeFailed
+        }
+        guard Self.ownsStage(name, file: file, in: staging) else { return }
+        guard unlinkat(staging, name, 0) == 0 || errno == ENOENT else { throw Failure.writeFailed }
     }
 
     func save(_ pcm: Data) throws { try stage(pcm).publish() }
