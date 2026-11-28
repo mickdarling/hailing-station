@@ -35,7 +35,8 @@ extension ShellWindowUITestSupport {
     }
 
     func launchStation(arguments: [String] = [],
-                       fixtureAppearance: XCUIDevice.Appearance? = nil) -> XCUIApplication {
+                       fixtureAppearance: XCUIDevice.Appearance? = nil,
+                       ipadPortrait: Bool = false) -> XCUIApplication {
         #if os(macOS)
         let app = XCUIApplication(bundleIdentifier: "com.mickdarling.Hail-macOS-shell-tests")
         #else
@@ -48,10 +49,7 @@ extension ShellWindowUITestSupport {
         }
         #endif
         let orientation = XCUIDevice.shared.orientation
-        if device == "ipad" {
-            let portrait = ProcessInfo.processInfo.environment["HAIL_UI_IPAD_PORTRAIT"] == "1"
-            XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeLeft
-        }
+        if device == "ipad" { XCUIDevice.shared.orientation = ipadPortrait ? .portrait : .landscapeLeft }
         #endif
         let reset = baseArguments + ["-reset-station-state"]
         addTeardownBlock { @MainActor in
