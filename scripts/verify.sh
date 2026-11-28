@@ -223,12 +223,13 @@ trace_tests() {
   python3 - <<'PYTHON'
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 requirements = Path("scripts/spec-trace-requirements.txt")
-venv = Path(".build/spec-trace-venv")
+venv = Path(os.environ.get("HAIL_SPEC_TRACE_VENV") or ".build/spec-trace-venv")
 venv.parent.mkdir(exist_ok=True)
 python = venv / "bin/python"
 stamp = venv / ".requirements-sha256"
@@ -272,6 +273,7 @@ audit_cli() { echo "== audit CLI"; scripts/tests/test-audit-cli.sh; }
 
 sim() {
   local mode="$1" device name udid destination result checked_at="$SECONDS" status=0
+  local smoke_expected=0
   local derived_data="${HAIL_VERIFY_DERIVED_DATA:-$PWD/.build/verify-ios}"
   local results
   local build_args=(-project HailingStation.xcodeproj -scheme Hail-iOS
@@ -279,10 +281,13 @@ sim() {
   local selection
   case "$mode" in
     full) selection=(-only-testing:Hail-iOSUITests) ;;
-    smoke) selection=(
-      -only-testing:Hail-iOSUITests/ShellWindowStationScreenTests/testOnboarding
-      -only-testing:Hail-iOSUITests/ShellWindowUITests/testRedesignedConversationHasNoTextSizeControl
-    ) ;;
+    smoke)
+      selection=(
+        -only-testing:Hail-iOSUITests/ShellWindowStationScreenTests/testOnboarding
+        -only-testing:Hail-iOSUITests/ShellWindowUITests/testRedesignedConversationHasNoTextSizeControl
+      )
+      smoke_expected="${#selection[@]}"
+      ;;
     *) echo "usage: scripts/verify.sh sim [full|smoke]" >&2; return 2 ;;
   esac
 
@@ -309,10 +314,13 @@ sim() {
       -parallel-testing-enabled NO -test-timeouts-enabled YES \
       -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 120 \
       -resultBundlePath "$result" "${selection[@]}"; then
-      # An empty or skipped selection must fail the required smoke gate.
-      if [[ $mode == smoke ]] && ! xcrun xcresulttool get test-results summary --path "$result" |
-        jq -e --argjson expected "${#selection[@]}" '.passedTests == $expected' >/dev/null; then
-        echo "$name: expected ${#selection[@]} passing smoke tests (see $result)" >&2
+      # Smoke requires both selected cases. Full allows device-specific skips but requires a passing case.
+      if ! xcrun xcresulttool get test-results summary --path "$result" |
+        jq -es --argjson expected "$smoke_expected" '
+          length == 1 and (.[0].passedTests | numbers |
+            . == floor and . > 0 and ($expected == 0 or . == $expected))
+        ' >/dev/null; then
+        echo "$name: missing required passing $mode tests (see $result)" >&2
         status=1
       fi
     else

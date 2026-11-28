@@ -1,4 +1,4 @@
-# On PRs and pushes, the required `gate` status requires path classification and all applicable checks (#24).
+# The `gate` status requires path classification and all applicable checks (#24).
 name: CI
 
 on:
@@ -63,24 +63,28 @@ jobs:
             git diff --no-renames --name-only -z "origin/$BASE_REF"...HEAD > "$paths"
             while IFS= read -r -d '' path; do
               case "$path" in
-                docs/*|*.md|.github/ISSUE_TEMPLATE/*) ;;
-                *) docs_only=false ;;
+                # The generator and packaged fixture trees are inputs regardless of file extension.
+                Sources/HailProtocol/*|Sources/HailProtocolFixtures/*|Sources/hail-protocol-gen/*|fixtures/*) ;;
+                docs/*|*.md|.github/ISSUE_TEMPLATE/*) continue ;;
               esac
+              docs_only=false
               case "$path" in
-                Sources/HailProtocol/*|fixtures/*|scripts/check_schema.py|scripts/tests/test_check_schema.py)
-                  protocol_changed=true ;;
+                Apps/*) app_changed=true; continue ;;
+                Tests/Hail-iOSUITests/*|Tests/StationUIFixtures/*)
+                  ui_tests_changed=true; swift_core_changed=true; continue ;;
               esac
+              ui_only=false
               case "$path" in
-                Sources/*|Tests/*|Package.swift|Package.resolved|scripts/*|.github/workflows/ci.yml)
+                Package.swift|Package.resolved|.github/workflows/ci.yml|Sources/HailProtocol/*|Sources/HailProtocolFixtures/*|Sources/hail-protocol-gen/*)
+                  swift_core_changed=true; app_changed=true; protocol_changed=true ;;
+                fixtures/*|scripts/check_schema.py|scripts/tests/test_check_schema.py)
+                  swift_core_changed=true; protocol_changed=true ;;
+                Sources/*|Brewfile|project.yml|scripts/verify.sh)
+                  swift_core_changed=true; app_changed=true ;;
+                Tests/*|scripts/*|.github/workflows/*|.swiftlint.yml|*/.swiftlint.yml)
                   swift_core_changed=true ;;
-              esac
-              case "$path" in
-                Apps/*|Sources/*|project.yml|scripts/verify.sh|.github/workflows/ci.yml) app_changed=true ;;
-              esac
-              case "$path" in
-                Tests/Hail-iOSUITests/*|Tests/StationUIFixtures/*) ui_tests_changed=true ;;
-                Apps/*) ;;
-                *) ui_only=false ;;
+                # Unclassified inputs may be dependencies of any lane.
+                *) swift_core_changed=true; app_changed=true; protocol_changed=true ;;
               esac
             done < "$paths"
           fi
@@ -120,8 +124,14 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .build
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
-          restore-keys: spm-${{ runner.os }}-
+          key: spm-build-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: spm-build-${{ runner.os }}-
+      - name: Cache trace test environment
+        if: needs.changes.outputs.ui_only != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/spec-trace-venv
+          key: spec-trace-venv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/spec-trace-requirements.txt') }}
       - name: Verify app-only changes
         if: needs.changes.outputs.ui_only == 'true'
         run: |
@@ -136,6 +146,7 @@ jobs:
         timeout-minutes: 40
         env:
           HAIL_TEST_CAPTURE_DIR: ${{ runner.temp }}/test-captures
+          HAIL_SPEC_TRACE_VENV: ${{ runner.temp }}/spec-trace-venv
         run: scripts/verify.sh all
       - name: Upload test captures
         if: always()
@@ -161,14 +172,16 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)"
       - name: Install tools
+        id: tools
         run: brew bundle --check --file=Brewfile || brew bundle --file=Brewfile
+      # Run the build before the full UI suite, which can use the rest of the nightly job's time budget.
+      - name: macOS build
+        run: scripts/verify.sh mac
       - name: Simulator UI tests
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         env:
           UI_MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || 'smoke' }}
         run: scripts/verify.sh sim "$UI_MODE"
-      - name: macOS build
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
-        run: scripts/verify.sh mac
 
   protocol:
     # Conformance (#28): fixtures and schema must not drift and negatives must fail.
@@ -186,8 +199,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .build
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
-          restore-keys: spm-${{ runner.os }}-
+          key: spm-build-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: spm-build-${{ runner.os }}-
       - name: Regenerate fixtures and schema
         run: swift run hail-protocol-gen
       - name: Fail on drift
@@ -205,7 +218,7 @@ jobs:
     name: gate
     runs-on: ubuntu-latest
     needs: [changes, verify, simulator, protocol]
-    if: ${{ always() && github.event_name != 'schedule' }}
+    if: ${{ always() }}
     permissions: {}
     steps:
       - name: Require successful path classification and applicable checks
@@ -218,5 +231,6 @@ jobs:
           echo "changes=$CHANGES verify=$VERIFY simulator=$SIMULATOR protocol=$PROTOCOL"
           test "$CHANGES" = success || exit 1
           for r in "$VERIFY" "$SIMULATOR" "$PROTOCOL"; do
-            test "$r" = success || test "$r" = skipped || exit 1
+            if [[ "$GITHUB_EVENT_NAME" == pull_request && "$r" == skipped ]]; then continue; fi
+            test "$r" = success || exit 1
           done
