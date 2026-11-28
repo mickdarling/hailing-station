@@ -1,4 +1,4 @@
-# One required status, `gate`, needs every job below (#24). Both lanes run scripts/verify.sh.
+# On PRs and pushes, the required `gate` status needs verify, simulator and protocol (#24).
 name: CI
 
 on:
@@ -7,18 +7,21 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
+  schedule:
+    - cron: '23 7 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
   # Cancel superseded PR runs only; every push to main keeps its own gate result.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
     name: verify
+    if: github.event_name != 'schedule'
     runs-on: macos-26
     timeout-minutes: 50
     steps:
@@ -54,22 +57,26 @@ jobs:
   simulator:
     name: simulator
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Select Xcode
         run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)"
       - name: Install tools
         run: brew bundle --file=Brewfile
-      - name: Simulator build
-        run: scripts/verify.sh sim
+      - name: Simulator UI tests
+        env:
+          UI_MODE: ${{ github.event_name == 'schedule' && 'full' || 'smoke' }}
+        run: scripts/verify.sh sim "$UI_MODE"
       - name: macOS build
+        if: github.event_name != 'schedule'
         run: scripts/verify.sh mac
 
   protocol:
     # Conformance (#28): fixtures and schema must not drift, negatives must fail, and a HailProtocol type
     # change needs a ProtocolVersion bump or the protocol:compatible label. Required through gate.
     name: protocol
+    if: github.event_name != 'schedule'
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -122,7 +129,7 @@ jobs:
     name: gate
     runs-on: ubuntu-latest
     needs: [verify, simulator, protocol]
-    if: always()
+    if: ${{ always() && github.event_name != 'schedule' }}
     permissions: {}
     steps:
       - name: Require every need to have succeeded

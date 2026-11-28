@@ -253,10 +253,51 @@ scripts_() {
 audit_cli() { echo "== audit CLI"; scripts/tests/test-audit-cli.sh; }
 
 sim() {
+  local mode="$1" device name result checked_at="$SECONDS" status=0
+  local derived_data="$PWD/.build/verify-ios"
+  local results
+  local build_args=(-project HailingStation.xcodeproj -scheme Hail-iOS
+    -configuration Debug-iOSUITests -derivedDataPath "$derived_data" CODE_SIGNING_ALLOWED=NO)
+  local selection
+  case "$mode" in
+    full) selection=(-only-testing:Hail-iOSUITests) ;;
+    smoke) selection=(
+      -only-testing:Hail-iOSUITests/ShellWindowStationScreenTests/testOnboarding
+      -only-testing:Hail-iOSUITests/ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices
+    ) ;;
+    *) echo "usage: scripts/verify.sh sim [full|smoke]" >&2; return 2 ;;
+  esac
+
   echo "== simulator build-for-testing (Hail-iOS)"
   xcodegen generate --quiet
-  xcodebuild build-for-testing -project HailingStation.xcodeproj -scheme Hail-iOS \
-    -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO 2>&1 | pretty
+  xcodebuild build-for-testing "${build_args[@]}" -destination 'generic/platform=iOS Simulator' 2>&1 | pretty
+
+  results="$(mktemp -d "$derived_data/ui-results.XXXXXX")"
+  for device in iphone ipad; do
+    case "$device" in
+      iphone) name="${HAIL_UI_IPHONE_SIMULATOR:-iPhone 17}" ;;
+      ipad) name="${HAIL_UI_IPAD_SIMULATOR:-iPad (A16)}" ;;
+    esac
+    result="$results/$device.xcresult"
+    echo "== simulator UI tests ($mode, $name)"
+    # Stream XCTest case starts and verdicts. XCTest reports a named timeout before the Swift lane's 300 s budget.
+    if NSUnbufferedIO=YES xcodebuild test-without-building "${build_args[@]}" \
+      -destination "platform=iOS Simulator,name=$name,OS=latest" -destination-timeout 60 \
+      -parallel-testing-enabled NO -test-timeouts-enabled YES \
+      -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 120 \
+      -resultBundlePath "$result" "${selection[@]}"; then
+      # An empty or skipped selection must fail the required smoke gate.
+      if [[ $mode == smoke ]] && ! xcrun xcresulttool get test-results summary --path "$result" |
+        jq -e --argjson expected "${#selection[@]}" '.passedTests == $expected' >/dev/null; then
+        echo "$name: expected ${#selection[@]} passing smoke tests (see $result)" >&2
+        status=1
+      fi
+    else
+      status=$?
+    fi
+  done
+  printf '== simulator UI verification took %s s; results in %s\n' "$((SECONDS - checked_at))" "$results"
+  return "$status"
 }
 
 mac() {
@@ -288,8 +329,8 @@ case "$cmd" in
   test) test_ ;;
   lint) lint ;;
   scripts) scripts_ ;;
-  sim) sim ;;
+  sim) sim "${2:-full}" ;;
   mac) mac ;;
   all) all ;;
-  *) echo "usage: scripts/verify.sh {tools|build|test|lint|scripts|sim|mac|all}"; exit 2 ;;
+  *) echo "usage: scripts/verify.sh {tools|build|test|lint|scripts|sim [full|smoke]|mac|all}"; exit 2 ;;
 esac

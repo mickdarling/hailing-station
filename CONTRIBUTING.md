@@ -37,11 +37,24 @@ Run before pushing:
 scripts/verify.sh all
 ```
 
-Simulator verification additionally requires the full Xcode toolchain:
+On pull requests and pushes to main, the required CI `gate` includes the `simulator` job.
+It runs `scripts/verify.sh sim smoke` followed by `scripts/verify.sh mac`.
+The smoke gate requires both of these existing `Hail-iOSUITests` cases to pass on each simulator:
+
+- `ShellWindowStationScreenTests/testOnboarding`
+- `ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices`
+
+The nightly CI schedule and the local command below run the full UI suite. Use the full Xcode
+toolchain and unconfigured iOS 26 simulators. The defaults are iPhone 17 and iPad (A16).
+Set `HAIL_UI_IPHONE_SIMULATOR` and `HAIL_UI_IPAD_SIMULATOR` to use other simulator names.
 
 ```sh
 scripts/verify.sh sim
 ```
+
+Each invocation builds once and runs the UI tests serially on the two simulators. XCTest streams
+case starts and results and gives each case a 120-second execution allowance. Xcode saves separate
+`.xcresult` bundles under `.build/verify-ios` and prints their directory at the end.
 
 Never commit credentials, Apple signing material, device identifiers, private network information, captured media, transcripts, generated Xcode projects, or local configuration.
 
