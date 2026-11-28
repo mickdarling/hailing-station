@@ -1,4 +1,3 @@
-import CoreImage
 import HailCore
 import XCTest
 
@@ -37,7 +36,7 @@ final class RegularWidthPadDetailSurfaceUITests: XCTestCase, ShellWindowUITestSu
     @MainActor
     private func checkPages(
         in orientation: UIDeviceOrientation, sections: [StationSection] = StationSection.allCases + [.station],
-        check: (DetailScreenshot) throws -> Void
+        check: (PadDetailScreenshot) throws -> Void
     ) throws {
         let previousAppearance = XCUIDevice.shared.appearance
         XCUIDevice.shared.appearance = .dark
@@ -62,7 +61,8 @@ final class RegularWidthPadDetailSurfaceUITests: XCTestCase, ShellWindowUITestSu
                 attachment.name = "ipad-\(name)"
                 attachment.lifetime = .keepAlways
                 add(attachment)
-                try check(DetailScreenshot(screenshot, window: window, bar: bar, detailStart: detailStart, name: name))
+                let pixels = try StationSurfaceScreenshot(screenshot, window: window, appearance: .dark, name: name)
+                try check(PadDetailScreenshot(pixels: pixels, bar: bar, detailStart: detailStart, section: pageSection))
                 toggle.tap()
             }
             XCTAssertTrue(sidebar.wait(for: \.isHittable, toEqual: true, timeout: 5))
@@ -93,90 +93,48 @@ final class RegularWidthPadDetailSurfaceUITests: XCTestCase, ShellWindowUITestSu
         activateButton("Done", in: app.buttons)
 
         choose("devices", in: app)
-        let setup = app.buttons["station.devices.mac-setup"].staticTexts["Mac Setup"].firstMatch
+        let setup = app.staticTexts["station.devices.mac-setup.title"].firstMatch
         setup.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(element("station.devices.setup-page", in: app).waitForExistence(timeout: 5))
     }
 }
 
 @MainActor
-private struct DetailScreenshot {
-    let image: CIImage
-    let window: CGRect
+private struct PadDetailScreenshot {
+    let pixels: StationSurfaceScreenshot
     let bar: CGRect
     let detailStart: CGFloat
-    let name: String
+    let section: StationSection
 
-    private static let renderer = CIContext()
-    private var scale: CGFloat { image.extent.width / window.width }
-    private var detailWidth: CGFloat { window.maxX - detailStart }
-
-    init(_ screenshot: XCUIScreenshot, window: CGRect, bar: CGRect, detailStart: CGFloat, name: String) throws {
-        // iPad landscape screenshots store portrait pixels with an orientation tag.
-        image = try XCTUnwrap(CIImage(data: screenshot.pngRepresentation, options: [.applyOrientationProperty: true]))
-        self.window = window
-        self.bar = bar
-        self.detailStart = detailStart
-        self.name = name
-        XCTAssertEqual(image.extent.height / window.height, scale, accuracy: 0.01, name)
-        XCTAssertGreaterThan(detailWidth, 0, name)
-        XCTAssertGreaterThan(bar.height, 0, name)
-    }
+    private var detailWidth: CGFloat { pixels.window.maxX - detailStart }
 
     private var edges: [(String, CGRect)] {
+        let window = pixels.window
         let x = detailStart + detailWidth * 0.72
         let width = detailWidth * 0.12
         return [
-            ("top edge", CGRect(x: x, y: window.minY, width: width, height: 18)),
+            ("top edge", CGRect(x: x, y: window.minY, width: width, height: max(18, bar.minY - window.minY))),
             ("bottom edge", CGRect(x: x, y: window.maxY - 20, width: width, height: 20))
         ]
     }
 
     func assertPaintedEdges() throws {
+        XCTAssertGreaterThan(detailWidth, 0, pixels.name)
+        XCTAssertGreaterThan(bar.height, 0, pixels.name)
         for (edge, region) in edges {
-            let rows = try matchingFractions(in: region) { max($0, $1, $2) <= 16 }
-            XCTAssertLessThan(rows.max() ?? 1, 0.5, "\(name) has a near-black row at the \(edge)")
+            let rows = try pixels.matchingFractions(in: region) { max($0, $1, $2) <= 16 }
+            XCTAssertLessThan(rows.max() ?? 1, 0.5, "\(pixels.name) has a near-black row at the \(edge)")
         }
     }
 
     func assertSurface() throws {
-        let regions = edges + [
-            ("title bar", CGRect(x: detailStart + detailWidth * 0.35, y: bar.minY + 4,
-                                 width: detailWidth * 0.45, height: bar.height - 8)),
-            ("page body", CGRect(x: window.maxX - 12, y: window.minY + window.height * 0.4,
-                                 width: 6, height: window.height * 0.2))
-        ]
-        let swatch = StationTheme.astra[.surface].dark
-        let expected = (Int(swatch >> 16), Int((swatch >> 8) & 255), Int(swatch & 255))
-        for (label, region) in regions {
-            let rows = try matchingFractions(in: region) { red, green, blue in
-                abs(Int(red) - expected.0) <= 2 && abs(Int(green) - expected.1) <= 2
-                    && abs(Int(blue) - expected.2) <= 2
-            }
-            XCTAssertGreaterThan(rows.reduce(0, +) / Double(rows.count), 0.9,
-                                 "\(name) \(label) must match Astra's page surface")
+        try assertPaintedEdges()
+        let role: StationTheme.Role = section == .station ? StationSurfaceScreenshot.stationReferenceRole : .surface
+        let title = CGRect(x: detailStart + detailWidth * 0.35, y: bar.minY + 4,
+                           width: detailWidth * 0.45, height: bar.height - 8)
+        for (label, region) in edges + [("title bar", title)] {
+            try pixels.assertSurface(in: region, role: role, label: label, continuous: true)
         }
-    }
-
-    // XCTest frames use points measured from the top. Core Image uses pixels measured from the bottom.
-    private func matchingFractions(in region: CGRect, pixelMatches: (UInt8, UInt8, UInt8) -> Bool)
-        throws -> [Double] {
-        let bounds = CGRect(x: (region.minX - window.minX) * scale, y: (window.maxY - region.maxY) * scale,
-                            width: region.width * scale, height: region.height * scale).integral
-        let width = Int(bounds.width)
-        let height = Int(bounds.height)
-        XCTAssertTrue(image.extent.contains(bounds), "\(name) has an off-screen sample \(bounds)")
-        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
-        var rgba = [UInt8](repeating: 0, count: width * height * 4)
-        Self.renderer.render(image, toBitmap: &rgba, rowBytes: width * 4,
-                             bounds: bounds, format: .RGBA8, colorSpace: colorSpace)
-        return (0..<height).map { row in
-            var matches = 0
-            for column in 0..<width {
-                let index = (row * width + column) * 4
-                if pixelMatches(rgba[index], rgba[index + 1], rgba[index + 2]) { matches += 1 }
-            }
-            return Double(matches) / Double(width)
-        }
+        try pixels.assertSurface(in: pixels.bodyRegion, role: role, label: "page body")
     }
 }

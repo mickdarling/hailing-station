@@ -23,10 +23,6 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.stationAccessibilityHidden) private var stationHidden
 
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var sizeClass
-    #endif
-
     private enum Sheet: String, Identifiable {
         case recovery, routes
         var id: Self { self }
@@ -60,11 +56,6 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
                 .scrollBounceBehavior(.basedOnSize)
                 .frame(height: min(dockHeight, max(90, viewport.size.height * 0.5)))
             }
-            #if os(iOS)
-            .background {
-                if StationPlatform.supportsWideLayout, sizeClass == .regular { palette[.surface] }
-            }
-            #endif
         }
         .scrollDisabled(stationHidden)
         .background(palette[.elevatedSurface])
@@ -117,18 +108,28 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
 }
 
 #if os(iOS)
-/// Paints the navigation and safe-area regions owned by the regular-width split detail.
+/// The split detail owns the safe areas and the active navigation stack owns the native title bar.
 struct StationSplitDetailSurface: ViewModifier {
+    enum Layer { case canvas, titleBar }
+
     @Environment(\.stationPalette) private var palette
+    let section: StationSection
     let regularWidth: Bool
+    let layer: Layer
 
     func body(content: Content) -> some View {
         if regularWidth {
-            content
-                .background(palette[.surface], ignoresSafeAreaEdges: .vertical)
-                .containerBackground(palette[.surface], for: .navigation)
-                .toolbarBackground(palette[.surface], for: .navigationBar)
-                .toolbarBackgroundVisibility(.visible, for: .navigationBar)
+            let color = palette[section == .station ? .elevatedSurface : .surface]
+            switch layer {
+            case .canvas:
+                content
+                    .background(color, ignoresSafeAreaEdges: .vertical)
+                    .containerBackground(color, for: .navigation)
+            case .titleBar:
+                content
+                    .toolbarBackground(color, for: .navigationBar)
+                    .toolbarBackgroundVisibility(.visible, for: .navigationBar)
+            }
         } else {
             content
         }
