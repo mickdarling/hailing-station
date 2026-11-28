@@ -47,10 +47,11 @@ struct PastedBlockView: View {
     /// Pending until a reply for the destination arrives. A refusal is not shown here: the conversation's
     /// request-refusal line (Part 11) shows and announces the Mac's reason once, and the paste goes back on its card.
     var state: ConversationEntry.PasteState?
+    var redesigned = false
     @Environment(\.classicPasteFont) private var pasteFont
 
     var body: some View {
-        TranscriptPasteBlock(text: text, state: state, font: pasteFont)
+        TranscriptPasteBlock(text: text, state: state, font: pasteFont, redesigned: redesigned)
     }
 }
 
@@ -58,6 +59,7 @@ struct TranscriptPasteBlock: View {
     let text: String
     let state: ConversationEntry.PasteState?
     let font: Font
+    let redesigned: Bool
     @Environment(\.activeStationPalette) private var palette
     @State private var expanded = false
 
@@ -71,7 +73,8 @@ struct TranscriptPasteBlock: View {
                 PastedDraft.lineCount(text) == 1 ? "Pasted" : "Pasted · \(PastedDraft.lineCount(text)) lines",
                 systemImage: "doc.on.clipboard"
             )
-            .font(.caption2.weight(.semibold))
+            .stationTranscriptFont(.caption2, style: .caption2, scaleWithAppearance: redesigned)
+            .fontWeight(.semibold)
             .foregroundStyle(palette.map { AnyShapeStyle($0[.textSecondary]) } ?? AnyShapeStyle(.secondary))
             Text(verbatim: expanded || !isLong ? text : PastedDraft.preview(text))
                 .font(font)
@@ -82,7 +85,7 @@ struct TranscriptPasteBlock: View {
                 .accessibilityValue(text)
             if let stateLine {
                 Text(stateLine)
-                    .font(.caption)
+                    .stationTranscriptFont(.caption, style: .caption1, scaleWithAppearance: redesigned)
                     .foregroundStyle(palette.map { AnyShapeStyle($0[.textSecondary]) } ?? AnyShapeStyle(.secondary))
                     .accessibilityIdentifier("station.chat.paste.state")
             }
@@ -90,7 +93,8 @@ struct TranscriptPasteBlock: View {
                 Button(expanded ? "Show Less" : "Show All") {
                     withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
                 }
-                .font(.caption.weight(.semibold))
+                .stationTranscriptFont(.caption, style: .caption1, scaleWithAppearance: redesigned)
+                .fontWeight(.semibold)
                 .buttonStyle(.borderless)
                 .accessibilityIdentifier("station.chat.paste.toggle")
             }

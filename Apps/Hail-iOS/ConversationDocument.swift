@@ -3,7 +3,6 @@ import SwiftUI
 
 /// S3c Astra deviations (#1340).
 /// Audio played strip omitted: per-row replay cannot be truthful until #1351 is fixed; playback stays in the dock. Tracked in #1340.
-/// Text size control (Aa) omitted: the redesigned transcript uses base text styles; tracked in #1356.
 struct ConversationDocument: View {
     let allEntries: [ConversationEntry]
     let hostName: String?
@@ -20,6 +19,7 @@ struct ConversationDocument: View {
                 heading(allEntries, showReply: showReply)
                 if allEntries.isEmpty {
                     Text("Tap to talk. What you say and Haili’s replies appear here.")
+                        .stationTranscriptFont(.body, style: .body)
                         .foregroundStyle(palette[.textSecondary])
                 }
                 turns(allEntries)
@@ -38,8 +38,10 @@ struct ConversationDocument: View {
     private func heading(_ entries: [ConversationEntry], showReply: @escaping (String) -> Void) -> some View {
         HStack(alignment: .center) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Conversation").font(.title3.bold()).accessibilityAddTraits(.isHeader)
-                Text("Speak naturally. Keep the details here.").font(.caption).foregroundStyle(palette[.textSecondary])
+                Text("Conversation").stationTranscriptFont(.title3, style: .title3).bold()
+                    .accessibilityAddTraits(.isHeader)
+                Text("Speak naturally. Keep the details here.").stationTranscriptFont(.caption, style: .caption1)
+                    .foregroundStyle(palette[.textSecondary])
             }
             Spacer()
             let replies = entries.filter { $0.speaker == .haili && !$0.notice }
@@ -80,7 +82,7 @@ struct ConversationDocument: View {
         HStack(spacing: 12) {
             Rectangle().fill(palette[.separator]).frame(height: 1)
             Text(ChatTimestamps.header(for: date, separator: " · "))
-                .font(.caption2).foregroundStyle(palette[.textSecondary]).fixedSize()
+                .stationTranscriptFont(.caption2, style: .caption2).foregroundStyle(palette[.textSecondary]).fixedSize()
             Rectangle().fill(palette[.separator]).frame(height: 1)
         }.accessibilityAddTraits(.isHeader)
     }

@@ -73,7 +73,8 @@ final class RedesignShellUITests: XCTestCase {
         let appearanceScreen = app.descendants(matching: .any)
             .matching(identifier: "appearance.settings").firstMatch
         XCTAssertTrue(appearanceScreen.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Preview preference. Live conversation text sizing is not available yet."].exists)
+        // #1463, owner decision 2026-11-27: Appearance applies the saved size to the live Station conversation.
+        XCTAssertTrue(app.staticTexts["This size applies to your conversation in Station."].exists)
         XCTAssertTrue(app.descendants(matching: .any)
             .matching(identifier: "appearance.text-size.value").firstMatch.exists)
         app.buttons["Done"].tap()
