@@ -1,4 +1,4 @@
-import Foundation
+public import Foundation
 
 /// Who acted: the device's name as it calls itself (external, cleaned, marked untrusted) and, once #39
 /// pairs devices by key, the id of the key that signed (the daemon's own, what repudiation rests on).
@@ -35,7 +35,7 @@ public enum AuditEvent: Sendable, Equatable {
                    stripped: Int)
     case deliveryRefused(target: String, device: AuditDevice, reason: String)
     public enum ClipPhase: String, Codable, Sendable { case started, publishing, ended, refused, discarded }
-    case ownerClip(ClipPhase, durationMS: Int, bytes: Int, reason: String)
+    case ownerClip(ClipPhase, durationMS: Int, bytes: Int, reason: String, id: UUID? = nil)
     case captured(target: String, device: AuditDevice)
     case pushed(tool: String, target: String, bytes: Int)
     case lockdown(on: Bool, reason: String)
@@ -57,7 +57,7 @@ public enum AuditEvent: Sendable, Equatable {
         case .tierChanged: return "tier_changed"
         case .delivered: return "delivered"
         case .deliveryRefused: return "delivery_refused"
-        case .ownerClip(let phase, _, _, _): return "clip_" + phase.rawValue
+        case .ownerClip(let phase, _, _, _, _): return "clip_" + phase.rawValue
         case .captured: return "captured"
         case .pushed: return "pushed"
         case .lockdown: return "lockdown"

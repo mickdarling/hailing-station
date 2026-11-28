@@ -64,9 +64,10 @@ extension AuditChain {
             builder.external("target", target)
             builder.device(device)
             builder.external("reason", reason)
-        case .ownerClip(_, let duration, let bytes, let reason):
+        case .ownerClip(_, let duration, let bytes, let reason, let id):
             builder.own("duration_ms", .int(duration))
             builder.own("bytes", .int(bytes))
+            if let id { builder.own("clip_id", .string(id.uuidString)) }
             builder.own("reason", .string(AuditField.clean(reason)))
         case .captured(let target, let device):
             builder.external("target", target)
@@ -101,13 +102,14 @@ extension AuditChain {
 }
 
 extension AuditLog {
-    /// A clip outcome has only a bounded reason, two counts and the standard chain fields.
+    /// A clip outcome has only an opaque id, a bounded reason, two counts and the standard chain fields.
     private static let clipAuditRecordBytes = 1_024
 
     var clipAuditReservedBytes: Int { clipAuditReservations.values.reduce(0, +) * Self.clipAuditRecordBytes }
 
     @discardableResult
-    func append(_ event: AuditEvent, keeping reserve: Int, recordLimit: Int = Int.max) throws -> AuditRecord {
+    func append(_ event: AuditEvent, keeping reserve: Int, recordLimit: Int = Int.max,
+                recoverableClip: Bool = false) throws -> AuditRecord {
         let date = now()
         guard date >= Self.earliestDate else { throw AuditLogError.clockBeforeBuild }
         let today = AuditChain.day(of: date)
@@ -116,7 +118,7 @@ extension AuditLog {
         let record = try chain.append(event, at: date)
         let line = try AuditChain.encodeLine(record) + "\n"
         guard line.utf8.count <= recordLimit else { throw AuditLogError.unwritable(directory.path) }
-        try write(line, to: descriptor, keeping: reserve)
+        try write(line, to: descriptor, keeping: reserve, recoverableClip: recoverableClip)
         self.chain = chain
         written[day] = Written(salt: chain.salt, hash: chain.lastHash, count: Int(clamping: chain.nextSeq))
         return record
@@ -124,26 +126,39 @@ extension AuditLog {
 
     func beginOwnerClip(_ event: AuditEvent) throws -> UUID {
         let reservation = UUID()
-        try append(event, keeping: clipAuditReservedBytes + 2 * Self.clipAuditRecordBytes)
+        let start = try identifiedClip(event, as: reservation)
+        try append(start, keeping: clipAuditReservedBytes + 2 * Self.clipAuditRecordBytes)
         clipAuditReservations[reservation] = 2
         return reservation
     }
 
-    func recordClipPublishing(_ event: AuditEvent, reservation: UUID) throws {
+    @discardableResult
+    func recordClipPublishing(_ event: AuditEvent, reservation: UUID) throws -> AuditRecord {
         guard clipAuditReservations[reservation] == 2 else { throw AuditLogError.unwritable(directory.path) }
-        try appendReservedClipRecord(event)
+        let record = try appendReservedClipRecord(identifiedClip(event, as: reservation))
         clipAuditReservations[reservation] = 1
+        return record
     }
 
     func recordClipTerminal(_ event: AuditEvent, reservation: UUID) throws {
         guard clipAuditReservations[reservation] != nil else { throw AuditLogError.unwritable(directory.path) }
-        defer { clipAuditReservations.removeValue(forKey: reservation) }
-        try appendReservedClipRecord(event)
+        try appendReservedClipRecord(identifiedClip(event, as: reservation), recoverableClip: true)
+        releaseClipReservation(reservation)
     }
 
-    private func appendReservedClipRecord(_ event: AuditEvent) throws {
+    func releaseClipReservation(_ reservation: UUID) { clipAuditReservations.removeValue(forKey: reservation) }
+
+    private func identifiedClip(_ event: AuditEvent, as id: UUID) throws -> AuditEvent {
+        guard case .ownerClip(let phase, let duration, let bytes, let reason, _) = event else {
+            throw AuditLogError.unwritable(directory.path)
+        }
+        return .ownerClip(phase, durationMS: duration, bytes: bytes, reason: reason, id: id)
+    }
+
+    @discardableResult
+    private func appendReservedClipRecord(_ event: AuditEvent, recoverableClip: Bool = false) throws -> AuditRecord {
         try append(event, keeping: clipAuditReservedBytes - Self.clipAuditRecordBytes,
-                   recordLimit: Self.clipAuditRecordBytes)
+                   recordLimit: Self.clipAuditRecordBytes, recoverableClip: recoverableClip)
     }
 
     func setByteLimitForTesting(_ limit: Int) { byteLimit = limit }

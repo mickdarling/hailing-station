@@ -1,3 +1,5 @@
+// Keep recovery with the verified audit writer.
+// swiftlint:disable file_length
 public import Foundation
 
 public enum AuditLogError: Error, Equatable, Sendable {
@@ -24,6 +26,9 @@ public actor AuditLog {
     let now: @Sendable () -> Date
     var byteLimit = AuditLog.maxBytes
     var clipAuditReservations: [UUID: Int] = [:]
+    var writeClipOutcome: @Sendable (Int32, UnsafeBufferPointer<UInt8>) -> Int = {
+        Darwin.write($0, $1.baseAddress, $1.count)
+    }
     var synchronize: @Sendable (Int32) -> Int32 = { fsync($0) }
     var chain: AuditChain?
     var day = ""
@@ -98,7 +103,7 @@ public actor AuditLog {
         return try lines(of: data, path: url.path)
     }
 
-    func write(_ line: String, to fd: Int32, keeping reserve: Int = 0) throws {
+    func write(_ line: String, to fd: Int32, keeping reserve: Int = 0, recoverableClip: Bool = false) throws {
         let bytes = Array(line.utf8)
         let end = lseek(fd, 0, SEEK_END)
         guard end >= 0 else {
@@ -111,9 +116,14 @@ public actor AuditLog {
             if reserve == 0 { reset() }
             throw AuditLogError.fileRefused(path: full, reason: "day file at capacity")
         }
-        let count = bytes.withUnsafeBufferPointer { Darwin.write(fd, $0.baseAddress, $0.count) }
+        let count = bytes.withUnsafeBufferPointer {
+            recoverableClip ? writeClipOutcome(fd, $0) : Darwin.write(fd, $0.baseAddress, $0.count)
+        }
         guard count == bytes.count, synchronize(fd) == 0 else {
-            let failed = path(day: day).path  // before reset clears the day; this file may be torn
+            // Keep a fully written line for reconciliation after a sync failure. A short clip write
+            // owns only its uncommitted suffix, which can be rolled back on this locked descriptor.
+            if recoverableClip, count > 0, count < bytes.count, ftruncate(fd, end) == 0 { _ = fsync(fd) }
+            let failed = path(day: day).path
             reset()
             throw AuditLogError.unwritable(failed)
         }
@@ -121,6 +131,65 @@ public actor AuditLog {
 
     func setSynchronizeForTesting(_ body: @escaping @Sendable (Int32) -> Int32) { synchronize = body }
 }
+extension AuditLog {
+    /// Reconcile only tagged WAVs. The publication day on each tag bounds the history lookup.
+    func reconcilePublishedClips(_ publications: [UUID: String]) throws {
+        guard let firstDay = publications.values.min() else { return }
+        let date = now(), today = AuditChain.day(of: date)
+        guard date >= Self.earliestDate else { throw AuditLogError.clockBeforeBuild }
+        let ownsStartupWriter = chain == nil
+        defer { if ownsStartupWriter { reset() } }
+        if chain == nil || today != day { try open(day: today, at: date) }
+        let intents = try findClipPublications(publications, since: firstDay)
+        for id in publications.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard let intent = intents[id], case .int(let duration)? = intent.fields["duration_ms"],
+                  case .int(let bytes)? = intent.fields["bytes"] else {
+                throw AuditLogError.fileRefused(path: directory.path, reason: "missing clip publication")
+            }
+            guard intent.kind == "clip_publishing" else { continue }
+            let event = AuditEvent.ownerClip(.ended, durationMS: duration, bytes: bytes, reason: "saved", id: id)
+            try append(event, keeping: clipAuditReservedBytes, recoverableClip: true)
+        }
+        // A previous writer may have appended the complete terminal line before a failed sync.
+        guard synchronize(descriptor) == 0 else { throw AuditLogError.unwritable(directory.path) }
+    }
+
+    private func findClipPublications(_ wanted: [UUID: String], since firstDay: String) throws -> [UUID: AuditRecord] {
+        guard let dir = try PolicyFile(directory: directory).openDirectory() else {
+            throw AuditLogError.unwritable(directory.path)
+        }
+        defer { close(dir) }
+        var found: [UUID: AuditRecord] = [:]
+        for name in try Self.directoryNames(in: dir, at: directory).sorted() {
+            let day = String(name.dropLast(6))
+            guard name.hasSuffix(".jsonl"), AuditChain.dayHasShape(day), day >= firstDay else { continue }
+            for line in try verifiedClipLines(day: day, in: dir) {
+                let record = try JSONDecoder().decode(AuditRecord.self, from: Data(line.utf8))
+                guard case .string(let token)? = record.fields["clip_id"], let id = UUID(uuidString: token),
+                      let publicationDay = wanted[id] else { continue }
+                if record.kind == "clip_publishing", day == publicationDay { found[id] = record }
+                if record.kind == "clip_ended", found[id] != nil { found[id] = record }
+            }
+        }
+        return found
+    }
+
+    private func verifiedClipLines(day: String, in directory: Int32) throws -> [String] {
+        let url = path(day: day)
+        let fd = openat(directory, url.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw AuditLogError.unwritable(url.path) }
+        defer { close(fd) }
+        let lines = try Self.read(fd, at: url)
+        _ = try Self.verify(lines: lines, path: url.path, day: day)
+        guard synchronize(fd) == 0 else { throw AuditLogError.unwritable(url.path) }
+        return lines.filter { $0.contains("\"kind\":\"clip_") }
+    }
+
+    func setClipOutcomeWriteForTesting(
+        _ body: @escaping @Sendable (Int32, UnsafeBufferPointer<UInt8>) -> Int
+    ) { writeClipOutcome = body }
+}
+
 extension AuditLog {
     /// One descriptor, checked and locked, read through and appended through; any failure closes the writer.
     func open(day: String, at date: Date) throws {

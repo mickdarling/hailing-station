@@ -20,6 +20,10 @@ extension AuditChain {
     ]
 
     static func schemaProblem(_ record: AuditRecord) -> String? {
+        if record.kind.hasPrefix("clip_"), let id = record.fields["clip_id"] {
+            guard case .string(let string) = id, UUID(uuidString: string)?.uuidString == string,
+                  !record.untrusted.contains("clip_id") else { return "invalid clip id" }
+        }
         guard let required = requiredKeys[record.kind] else { return "unknown kind" }
         guard required.isSubset(of: record.fields.keys) else {
             return "\(record.kind) is missing a required field"

@@ -31,7 +31,7 @@ import Testing
         for event in Self.everyEvent {
             let record = try chain.append(event, at: date)
             #expect(!record.fields.isEmpty, "\(event.kind) stores something")
-            if case .ownerClip(_, let duration, let bytes, let reason) = event {
+            if case .ownerClip(_, let duration, let bytes, let reason, _) = event {
                 #expect(record.fields == ["duration_ms": .int(duration), "bytes": .int(bytes),
                                           "reason": .string(reason)])
                 #expect(record.untrusted.isEmpty)
