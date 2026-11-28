@@ -15,7 +15,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
-  # Cancel superseded PR runs only; every push to main keeps its own gate result.
+  # Cancel superseded running PR checks. A later push to main can replace a pending run.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -63,9 +63,15 @@ jobs:
             git diff --no-renames --name-only -z "origin/$BASE_REF"...HEAD > "$paths"
             while IFS= read -r -d '' path; do
               case "$path" in
+                # Keep verification inputs ahead of the Markdown exclusion.
+                docs/testing/*)
+                  docs_only=false
+                  swift_core_changed=true
+                  ui_only=false
+                  continue ;;
                 # Target resources and verification inputs can also have a Markdown extension.
                 Apps/*|Sources/*|Tests/*|fixtures/*|scripts/*|.github/workflows/*) ;;
-                docs/*|*.md|.github/ISSUE_TEMPLATE/*) continue ;;
+                *.md|.github/ISSUE_TEMPLATE/*) continue ;;
               esac
               docs_only=false
               case "$path" in
