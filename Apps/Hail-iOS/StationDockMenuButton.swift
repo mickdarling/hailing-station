@@ -84,8 +84,8 @@ struct StationDockMenuButton: UIViewRepresentable {
         var actions: [UIAction] = []
         if let playback {
             actions.append(button.item("Replay", "arrow.counterclockwise", "replay",
-                                       attributes: !playback.canReplayLatest
-                                           ? .disabled : [], perform: playback.replayLatest))
+                                       attributes: playback.canReplayLatest ? [] : .disabled,
+                                       perform: playback.replayLatest))
             let muted = playback.isMuted
             actions.append(button.item(muted ? "Unmute" : "Mute",
                                        muted ? "speaker.wave.2.fill" : "speaker.slash.fill", "mute") {
@@ -101,6 +101,7 @@ struct StationDockMenuButton: UIViewRepresentable {
                 guard isCurrent(), button?.canInterrupt == true else { return }
                 onIntent(.escape)
             }
+            interrupt.accessibilityHint = "Discards any active recording and sends Escape immediately to the target."
             actions.append(interrupt)
         }
         return actions
