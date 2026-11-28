@@ -1,4 +1,4 @@
-# PR contract (#25, #48): size limit, spec link, review records. Re-runs when the body or labels change.
+# PR contract (#25, #48) and protocol version rule (#28). Re-runs when the body or labels change.
 name: pr-shape
 
 # Runs on pull_request with checkers from the base branch checkout. The workflow file comes
@@ -6,7 +6,7 @@ name: pr-shape
 # gate check in ci.yml: changes under .github/ or scripts/ are security-critical under
 # pr-shape's SECURITY_PATHS, need an independent second key, and the maintainer diffs those
 # changes at the exact head before merging. #1177 tracks an optional default-branch verifier.
-# Nothing else from the PR head is checked out or executed.
+# The version rule reads PR Git objects without checking out or executing PR files.
 on:
   pull_request:
     types: [opened, edited, synchronize, labeled, unlabeled, reopened]
@@ -27,6 +27,37 @@ jobs:
           # base.ref, not base.sha: the sha is frozen at the PR's last sync and predates later gate changes on main
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
+      - name: Fetch trees for the version rule
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_MERGE_SHA: ${{ github.sha }}
+        run: |
+          version_repo="$RUNNER_TEMP/protocol-version.git"
+          git init --bare "$version_repo"
+          git -C "$version_repo" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git -C "$version_repo" fetch --no-tags --filter=blob:none origin \
+            "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" "$PR_MERGE_SHA"
+          git -C "$version_repo" update-ref --no-deref HEAD "$PR_MERGE_SHA"
+      - name: Version bump rule
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ runner.temp }}/protocol-version.git
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          base="origin/$BASE_REF"
+          types_changed=$(git diff --name-only "$base"...HEAD -- Sources/HailProtocol | grep -v -E 'Schema.swift' || true)
+          extract() { git show "$1:Sources/HailProtocol/ProtocolVersion.swift" 2>/dev/null | sed -nE 's/.*static let current = ([0-9]+).*/\1/p' | head -1; }
+          before=$(extract "$base"); after=$(extract HEAD)
+          if ! [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
+            echo "::error::ProtocolVersion.current not found as an integer on base ('$before') or head ('$after')"; exit 1
+          fi
+          compatible=false; echo ",$LABELS," | grep -q ',protocol:compatible,' && compatible=true
+          if [ -n "$types_changed" ] && [ "$after" -le "$before" ] && [ "$compatible" = false ]; then
+            echo "::error::HailProtocol types changed without a ProtocolVersion bump ($before -> $after); bump it or label the PR protocol:compatible with a reviewer note"; exit 1
+          fi
+          if [ "$after" -lt "$before" ]; then echo "::error::ProtocolVersion went backwards ($before -> $after)"; exit 1; fi
+          echo "version rule: ok ($before -> $after, compatible=$compatible)"
       - name: Check PR shape
         env:
           GH_TOKEN: ${{ github.token }}

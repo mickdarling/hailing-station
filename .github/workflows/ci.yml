@@ -1,14 +1,14 @@
-# On PRs and pushes, the required `gate` status needs verify, simulator and protocol (#24).
+# On PRs and pushes, the required `gate` status requires path classification and all applicable checks (#24).
 name: CI
 
 on:
   pull_request:
-    # labeled/unlabeled so applying protocol:compatible re-runs the version rule (a full CI re-run, accepted)
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   schedule:
     - cron: '23 7 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,9 +19,95 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      protocol_changed: ${{ steps.paths.outputs.protocol_changed }}
+      swift_core_changed: ${{ steps.paths.outputs.swift_core_changed }}
+      app_changed: ${{ steps.paths.outputs.app_changed }}
+      ui_tests_changed: ${{ steps.paths.outputs.ui_tests_changed }}
+      ui_only: ${{ steps.paths.outputs.ui_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Fetch PR history
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          # The classifier needs a merge base, and the host-path guard needs every PR commit.
+          git fetch --no-tags --unshallow origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" "$GITHUB_SHA"
+      - name: Classify changed paths
+        id: paths
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          docs_only=false
+          protocol_changed=true
+          swift_core_changed=true
+          app_changed=true
+          ui_tests_changed=false
+          ui_only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            docs_only=true
+            protocol_changed=false
+            swift_core_changed=false
+            app_changed=false
+            ui_only=true
+            # Count both names of renames, and keep diff failures fatal.
+            paths="$RUNNER_TEMP/ci-changed-paths"
+            git diff --no-renames --name-only -z "origin/$BASE_REF"...HEAD > "$paths"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                docs/*|*.md|.github/ISSUE_TEMPLATE/*) ;;
+                *) docs_only=false ;;
+              esac
+              case "$path" in
+                Sources/HailProtocol/*|fixtures/*|scripts/check_schema.py|scripts/tests/test_check_schema.py)
+                  protocol_changed=true ;;
+              esac
+              case "$path" in
+                Sources/*|Tests/*|Package.swift|Package.resolved|scripts/*|.github/workflows/ci.yml)
+                  swift_core_changed=true ;;
+              esac
+              case "$path" in
+                Apps/*|Sources/*|project.yml|scripts/verify.sh|.github/workflows/ci.yml) app_changed=true ;;
+              esac
+              case "$path" in
+                Tests/Hail-iOSUITests/*|Tests/StationUIFixtures/*) ui_tests_changed=true ;;
+                Apps/*) ;;
+                *) ui_only=false ;;
+              esac
+            done < "$paths"
+          fi
+          {
+            echo "docs_only=$docs_only"
+            echo "protocol_changed=$protocol_changed"
+            echo "swift_core_changed=$swift_core_changed"
+            echo "app_changed=$app_changed"
+            echo "ui_tests_changed=$ui_tests_changed"
+            echo "ui_only=$ui_only"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check every PR commit for host paths
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check-host-paths.py "$BASE_SHA..$HEAD_SHA"
+      - name: Host-path guard tests
+        run: python3 -m unittest scripts/tests/test_host_paths.py
+
   verify:
     name: verify
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: >-
+      github.event_name != 'pull_request' ||
+      (needs.changes.outputs.docs_only != 'true' &&
+      (needs.changes.outputs.swift_core_changed == 'true' || needs.changes.outputs.ui_only == 'true'))
     runs-on: macos-26
     timeout-minutes: 50
     steps:
@@ -29,14 +115,20 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)"
       - name: Install tools
-        run: brew bundle --file=Brewfile
+        run: brew bundle --check --file=Brewfile || brew bundle --file=Brewfile
       - name: Cache SwiftPM
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .build
           key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: spm-${{ runner.os }}-
+      - name: Verify app-only changes
+        if: needs.changes.outputs.ui_only == 'true'
+        run: |
+          scripts/verify.sh lint
+          swift test -Xswiftc -warnings-as-errors --filter '^HailCoreTests\.'
       - name: Verify
+        if: needs.changes.outputs.ui_only != 'true'
         # Test output is captured until each lane ends (#185). The step times out before the job, so the upload
         # below still runs and a hung lane's capture shows the last test that started (#264). The full lanes take
         # about 24-26 minutes on the hosted runner (2026-11), so the step has headroom (#1272); a genuinely hung
@@ -56,36 +148,46 @@ jobs:
 
   simulator:
     name: simulator
+    needs: [changes]
+    if: >-
+      github.event_name != 'pull_request' ||
+      (needs.changes.outputs.docs_only != 'true' &&
+      (needs.changes.outputs.app_changed == 'true' || needs.changes.outputs.ui_tests_changed == 'true'))
     runs-on: macos-26
     # The full simulator matrix exceeded 90 minutes on the shared validation Mac (#1492).
-    timeout-minutes: ${{ github.event_name == 'schedule' && 150 || 30 }}
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 150 || 30 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Select Xcode
         run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)"
       - name: Install tools
-        run: brew bundle --file=Brewfile
+        run: brew bundle --check --file=Brewfile || brew bundle --file=Brewfile
       - name: Simulator UI tests
         env:
-          UI_MODE: ${{ github.event_name == 'schedule' && 'full' || 'smoke' }}
+          UI_MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || 'smoke' }}
         run: scripts/verify.sh sim "$UI_MODE"
       - name: macOS build
-        if: github.event_name != 'schedule'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         run: scripts/verify.sh mac
 
   protocol:
-    # Conformance (#28): fixtures and schema must not drift, negatives must fail, and a HailProtocol type
-    # change needs a ProtocolVersion bump or the protocol:compatible label. Required through gate.
+    # Conformance (#28): fixtures and schema must not drift and negatives must fail.
     name: protocol
-    if: github.event_name != 'schedule'
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.protocol_changed == 'true'
     runs-on: macos-26
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
       - name: Select Xcode
         run: sudo xcode-select -s "$(find /Applications -maxdepth 1 -name 'Xcode_26*.app' | sort -V | tail -1)"
+      - name: Restore SwiftPM cache
+        # Verify saves this key, so a faster protocol run cannot claim it with an incomplete build.
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: .build
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: spm-${{ runner.os }}-
       - name: Regenerate fixtures and schema
         run: swift run hail-protocol-gen
       - name: Fail on drift
@@ -98,46 +200,23 @@ jobs:
         run: python3 -m unittest scripts/tests/test_check_schema.py
       - name: Validate fixtures against the schema
         run: python3 scripts/check_schema.py
-      - name: Version bump rule
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.event.pull_request.base.ref }}
-          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: |
-          base="origin/$BASE_REF"
-          types_changed=$(git diff --name-only "$base"...HEAD -- Sources/HailProtocol | grep -v -E 'Schema.swift' || true)
-          extract() { git show "$1:Sources/HailProtocol/ProtocolVersion.swift" 2>/dev/null | sed -nE 's/.*static let current = ([0-9]+).*/\1/p' | head -1; }
-          before=$(extract "$base"); after=$(extract HEAD)
-          if ! [[ "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ ]]; then
-            echo "::error::ProtocolVersion.current not found as an integer on base ('$before') or head ('$after')"; exit 1
-          fi
-          compatible=false; echo ",$LABELS," | grep -q ',protocol:compatible,' && compatible=true
-          if [ -n "$types_changed" ] && [ "$after" -le "$before" ] && [ "$compatible" = false ]; then
-            echo "::error::HailProtocol types changed without a ProtocolVersion bump ($before -> $after); bump it or label the PR protocol:compatible with a reviewer note"; exit 1
-          fi
-          if [ "$after" -lt "$before" ]; then echo "::error::ProtocolVersion went backwards ($before -> $after)"; exit 1; fi
-          echo "version rule: ok ($before -> $after, compatible=$compatible)"
-      - name: Host-path guard tests
-        run: python3 -m unittest scripts/tests/test_host_paths.py
-      - name: Check every PR commit for host paths
-        if: github.event_name == 'pull_request'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/check-host-paths.py "$BASE_SHA..$HEAD_SHA"
 
   gate:
     name: gate
     runs-on: ubuntu-latest
-    needs: [verify, simulator, protocol]
+    needs: [changes, verify, simulator, protocol]
     if: ${{ always() && github.event_name != 'schedule' }}
     permissions: {}
     steps:
-      - name: Require every need to have succeeded
+      - name: Require successful path classification and applicable checks
         env:
+          CHANGES: ${{ needs.changes.result }}
           VERIFY: ${{ needs.verify.result }}
           SIMULATOR: ${{ needs.simulator.result }}
           PROTOCOL: ${{ needs.protocol.result }}
         run: |
-          echo "verify=$VERIFY simulator=$SIMULATOR protocol=$PROTOCOL"
-          test "$VERIFY" = success && test "$SIMULATOR" = success && test "$PROTOCOL" = success
+          echo "changes=$CHANGES verify=$VERIFY simulator=$SIMULATOR protocol=$PROTOCOL"
+          test "$CHANGES" = success || exit 1
+          for r in "$VERIFY" "$SIMULATOR" "$PROTOCOL"; do
+            test "$r" = success || test "$r" = skipped || exit 1
+          done
