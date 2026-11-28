@@ -53,7 +53,7 @@ let usageText = """
       [--reply-to <connection-UUID>] [--socket <path>]
            haild rightyo --session <producer-session-id> --dry-run  (JSONL on stdin)
            haild status [--json]
-           haild record-clip --seconds <1..15> --name <name>
+           haild record-clip --seconds <1..15> --name <name> [--socket <path>]
            haild ambient reload|status [--socket <path>]
       (reload restarts the active ambient stream's RightyO child; never starts listening)
     \(NotifyText.usage)

@@ -684,22 +684,26 @@ enum ReplyClientError: Error, CustomStringConvertible {
     }
 }
 
-func clipRequest(_ arguments: ArraySlice<String>) throws -> LocalOwnerClipRequest {
-    let args = Array(arguments)
-    guard args.count == 4 else { throw ReplyCommandError.usage }
-    let duration: String, name: String
-    switch (args[0], args[2]) {
-    case ("--seconds", "--name"): (duration, name) = (args[1], args[3])
-    case ("--name", "--seconds"): (duration, name) = (args[3], args[1])
-    default: throw ReplyCommandError.usage
+func clipOptions(_ arguments: ArraySlice<String>) throws -> (request: LocalOwnerClipRequest, socket: URL) {
+    var rest = arguments
+    var seen: Set<String> = []
+    var seconds: Int?, name: String?
+    var socket = LocalReplyEndpoint.standardSocket()
+    while let flag = rest.popFirst() {
+        guard seen.insert(flag).inserted, let value = rest.popFirst() else { throw ReplyCommandError.usage }
+        switch flag {
+        case "--seconds": seconds = Int(value)
+        case "--name": name = value
+        case "--socket" where !value.isEmpty: socket = URL(fileURLWithPath: value)
+        default: throw ReplyCommandError.usage
+        }
     }
-    guard let seconds = Int(duration) else { throw ReplyCommandError.usage }
-    return LocalOwnerClipRequest(seconds: seconds, name: name)
+    guard let seconds, let name else { throw ReplyCommandError.usage }
+    return (LocalOwnerClipRequest(seconds: seconds, name: name), socket)
 }
 
-func recordClip(_ arguments: ArraySlice<String>, socket: URL = LocalReplyEndpoint.standardSocket(),
-                notice: @escaping @Sendable (String) -> Void = note) async throws {
-    let request = try clipRequest(arguments)
+func recordClip(_ arguments: ArraySlice<String>, notice: @escaping @Sendable (String) -> Void = note) async throws {
+    let (request, socket) = try clipOptions(arguments)
     let line = try JSONEncoder().encode(request) + Data([10])
     notice("Recording requested (limit \(request.seconds) s).")
     let response: LocalReplyResponse
