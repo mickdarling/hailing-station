@@ -129,7 +129,9 @@ struct VoiceGuardsCLIRig: Sendable {
     private static let processQueue = DispatchQueue(label: "hail.voice-cli-test", qos: .utility)
 
     init(setting: VoiceGuards) throws {
-        directory = FileManager.default.temporaryDirectory
+        let temporary = ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.temporaryDirectory
+        directory = temporary
             .appendingPathComponent("hail-voice-cli-\(UUID().uuidString.prefix(8))")
         file = PolicyFile(directory: directory)
         var policy = Policy(

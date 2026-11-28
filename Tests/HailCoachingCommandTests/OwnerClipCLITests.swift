@@ -1,0 +1,62 @@
+import Foundation
+import Synchronization
+import Testing
+@testable import HailDaemonKit
+@testable import haild
+
+@Suite struct OwnerClipCLITests {
+    @Test func onlyDurationAndNameAreAccepted() throws {
+        let request = try clipRequest(["--name", "sample", "--seconds", "15"])
+        #expect(request.name == "sample" && request.seconds == 15)
+        for args in [["--seconds", "2", "--out", "other"], ["--name", "a", "--name", "b"],
+                     ["--seconds", "1", "--name", "ok", "--path", "elsewhere"]] {
+            #expect(throws: ReplyCommandError.self) { try clipRequest(args[...]) }
+        }
+    }
+
+    @Test func noticesSurviveTwoRepliesInOneSocketRead() async throws {
+        let rig = try VoiceGuardsCLIRig(setting: .on)
+        defer { rig.cleanUp() }
+        let socket = rig.directory.appendingPathComponent("replies.sock")
+        let notices = """
+        {"delivered":0,"ownerClip":{"phase":"started","reason":"owner","durationMS":1000,"bytes":0}}
+        {"delivered":0,"ownerClip":{"phase":"ended","reason":"saved","durationMS":1000,"bytes":320}}
+
+        """
+        let stub = try VoiceGuardsReplyStub(socket: socket, reply: notices)
+        try await stub.start()
+        let output = Mutex<[String]>([])
+        try await recordClip(["--seconds", "1", "--name", "test"], socket: socket) { message in
+            output.withLock { $0.append(message) }
+        }
+        #expect(output.withLock { $0 } == ["Recording started (limit 1 s).",
+                                           "Recording ended. Saved 320 bytes of PCM."])
+        #expect(await stub.requestCount == 1)
+        await stub.stop()
+    }
+
+    @Test func aFailedTerminalAuditReportsTheKnownDiscard() async throws {
+        let rig = try VoiceGuardsCLIRig(setting: .on)
+        defer { rig.cleanUp() }
+        let socket = rig.directory.appendingPathComponent("replies.sock")
+        let notices = """
+        {"delivered":0,"ownerClip":{"phase":"started","reason":"owner","durationMS":1000,"bytes":0}}
+        {"delivered":0,"ownerClip":{"phase":"discarded","reason":"auditFailure","durationMS":1000,"bytes":2}}
+
+        """
+        let stub = try VoiceGuardsReplyStub(socket: socket, reply: notices)
+        try await stub.start()
+        let output = Mutex<[String]>([])
+        do {
+            try await recordClip(["--seconds", "1", "--name", "test"], socket: socket) { message in
+                output.withLock { $0.append(message) }
+            }
+            Issue.record("the recording should be reported as discarded")
+        } catch {
+            let message = "Recording ended and was discarded because the audit could not be written."
+            #expect(String(describing: error) == message)
+        }
+        #expect(output.withLock { $0 } == ["Recording started (limit 1 s)."])
+        await stub.stop()
+    }
+}

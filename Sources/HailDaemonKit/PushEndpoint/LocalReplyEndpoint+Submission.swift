@@ -140,6 +140,7 @@ public struct LocalReplyResponse: Codable, Equatable, Sendable {
     public var ambient: LocalAmbientReport?
     /// Session update answers (#609) only; every other response omits the key.
     public var update: LocalSessionUpdateReport?
+    public var ownerClip: LocalOwnerClipReport?
     public var progress: LocalTaskProgressReport?
     public var voiceGuards: LocalVoiceGuardsReport?
     public var replyAudio: LocalReplyAudioReport?
@@ -157,6 +158,12 @@ public struct LocalReplyResponse: Codable, Equatable, Sendable {
     ) -> Self {
         var response = Self(delivered: delivered, error: error, code: code)
         (response.request, response.isDispatch) = (request, true)
+        return response
+    }
+
+    static func clip(_ report: LocalOwnerClipReport) -> Self {
+        var response = Self(delivered: 0)
+        response.ownerClip = report
         return response
     }
 
@@ -182,11 +189,11 @@ public struct LocalReplyResponse: Codable, Equatable, Sendable {
         lhs.delivered == rhs.delivered && lhs.error == rhs.error && lhs.code == rhs.code
             && lhs.request == rhs.request && lhs.isDispatch == rhs.isDispatch && lhs.ambient == rhs.ambient
             && lhs.update == rhs.update && lhs.progress == rhs.progress && lhs.voiceGuards == rhs.voiceGuards
-            && lhs.replyAudio == rhs.replyAudio
+            && lhs.replyAudio == rhs.replyAudio && lhs.ownerClip == rhs.ownerClip
     }
 
     private enum CodingKeys: String, CodingKey {
-        case delivered, error, code, request, ambient, update, progress, voiceGuards, replyAudio
+        case delivered, error, code, request, ambient, update, progress, voiceGuards, replyAudio, ownerClip
     }
 
     public init(from decoder: any Decoder) throws {
@@ -198,6 +205,7 @@ public struct LocalReplyResponse: Codable, Equatable, Sendable {
         request = try container.decodeIfPresent(UUID.self, forKey: .request)
         ambient = try container.decodeIfPresent(LocalAmbientReport.self, forKey: .ambient)
         update = try container.decodeIfPresent(LocalSessionUpdateReport.self, forKey: .update)
+        ownerClip = try container.decodeIfPresent(LocalOwnerClipReport.self, forKey: .ownerClip)
         progress = try container.decodeIfPresent(LocalTaskProgressReport.self, forKey: .progress)
         voiceGuards = try container.decodeIfPresent(LocalVoiceGuardsReport.self, forKey: .voiceGuards)
         isReplyAudio = container.contains(.replyAudio)
@@ -212,6 +220,7 @@ public struct LocalReplyResponse: Codable, Equatable, Sendable {
         if isDispatch { try container.encode(request, forKey: .request) }
         try container.encodeIfPresent(ambient, forKey: .ambient)
         try container.encodeIfPresent(update, forKey: .update)
+        try container.encodeIfPresent(ownerClip, forKey: .ownerClip)
         try container.encodeIfPresent(progress, forKey: .progress)
         try container.encodeIfPresent(voiceGuards, forKey: .voiceGuards)
         try container.encodeIfPresent(replyAudio, forKey: .replyAudio)
@@ -304,12 +313,14 @@ extension LocalReplyEndpoint {
     }
 
     func startSubmission(_ data: Data, from client: LocalReplyConnection) {
+        let kind = (try? JSONDecoder().decode(LocalRequestKind.self, from: data))?.kind
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.submit(data, from: client)
+            await self.submit(data, kind: kind, from: client)
         }
         submissionTasks[client.id] = task
-        let timeout = submissionTimeout
+        let clip = kind == LocalOwnerClipRequest.kind
+        let timeout = clip ? submissionTimeout + .seconds(15) : submissionTimeout
         Task { [weak self] in
             try? await Task.sleep(for: timeout)
             await self?.expireSubmission(client.id)
@@ -332,9 +343,8 @@ extension LocalReplyEndpoint {
         }
     }
 
-    func submit(_ data: Data, from client: LocalReplyConnection) async {
+    func submit(_ data: Data, kind: String?, from client: LocalReplyConnection) async {
         // Only recognized local control kinds leave the reply path; anything else is a reply.
-        let kind = (try? JSONDecoder().decode(LocalRequestKind.self, from: data))?.kind
         let isDispatch = kind == LocalDispatchRequest.kind
         // A reply frame keeps the pre-#200 line cap and answer; only a dispatch may use the larger line.
         guard isDispatch || data.count <= PayloadLimits.defaultMaxFrameBytes else {
@@ -356,13 +366,23 @@ extension LocalReplyEndpoint {
             : terminal ? ("local-reply-terminal", Self.maxTerminalFramesPerMinute)
             : ("local-reply", Self.maxFramesPerMinute)
         guard limiter.retryAfter(for: bucket, now: now, limitPerMinute: limit) == nil else {
+            #if os(macOS)
+            if kind == LocalOwnerClipRequest.kind { return await refuseOwnerClip("rateLimited", client: client) }
+            #endif
             await respond(.init(delivered: 0, error: "rate limited"), to: client)
             return
         }
         limiter.record(bucket, at: now)
-        if ended { return await submitJobEnd(data, from: client) }
+        await submitAdmitted(data, kind: kind, from: client)
+    }
+
+    private func submitAdmitted(_ data: Data, kind: String?, from client: LocalReplyConnection) async {
+        #if os(macOS)
+        if kind == LocalOwnerClipRequest.kind { return await submitOwnerClip(data, from: client) }
+        #endif
+        if kind == LocalReplyJobEnd.kind { return await submitJobEnd(data, from: client) }
         if kind == "voice-guards" { return await submitVoiceGuards(data, from: client) }
-        if isDispatch { return await submitDispatch(data, from: client) }
+        if kind == LocalDispatchRequest.kind { return await submitDispatch(data, from: client) }
         if kind == LocalAmbientRequest.kind { return await submitAmbient(data, from: client) }
         if kind == LocalTaskProgressRequest.kind { return await submitTaskProgress(data, from: client) }
         if kind == "reply-audio" { return await submitReplyAudio(data, from: client) }

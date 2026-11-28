@@ -684,6 +684,42 @@ enum ReplyClientError: Error, CustomStringConvertible {
     }
 }
 
+func clipRequest(_ arguments: ArraySlice<String>) throws -> LocalOwnerClipRequest {
+    let args = Array(arguments)
+    guard args.count == 4 else { throw ReplyCommandError.usage }
+    let duration: String, name: String
+    switch (args[0], args[2]) {
+    case ("--seconds", "--name"): (duration, name) = (args[1], args[3])
+    case ("--name", "--seconds"): (duration, name) = (args[3], args[1])
+    default: throw ReplyCommandError.usage
+    }
+    guard let seconds = Int(duration) else { throw ReplyCommandError.usage }
+    return LocalOwnerClipRequest(seconds: seconds, name: name)
+}
+
+func recordClip(_ arguments: ArraySlice<String>, socket: URL = LocalReplyEndpoint.standardSocket(),
+                notice: @escaping @Sendable (String) -> Void = note) async throws {
+    let request = try clipRequest(arguments)
+    let line = try JSONEncoder().encode(request) + Data([10])
+    let response: LocalReplyResponse
+    do {
+        response = try await ReplyClient.transact(line, socketURL: socket) {
+            notice("Recording started (limit \(request.seconds) s).")
+        }
+    } catch { throw ReplyClientError.failed("Recording outcome unknown. Check the daemon's audit log.") }
+    guard let report = response.ownerClip else {
+        throw ReplyClientError.failed("Recording was not confirmed. Check the daemon's audit log.")
+    }
+    switch report.phase {
+    case .ended: notice("Recording ended. Saved " + String(report.bytes) + " bytes of PCM.")
+    case .discarded where report.reason == "auditFailure":
+        throw ReplyClientError.refused("Recording ended and was discarded because the audit could not be written.")
+    case .discarded: throw ReplyClientError.refused("Recording ended and was discarded (" + report.reason + ").")
+    case .refused: throw ReplyClientError.refused("Recording refused (" + report.reason + ").")
+    case .started: throw ReplyClientError.failed("Recording outcome unknown. Check the daemon's audit log.")
+    }
+}
+
 enum ReplyClient {
     /// The owner-only socket boundary every local request shares: a socket file this user owns, 0600.
     static func requireOwnerSocket(_ socketURL: URL) throws {
@@ -697,13 +733,16 @@ enum ReplyClient {
 
     /// One newline-terminated request, one answer, no retry. `haild rightyo --reply-to` dispatches through
     /// this; `submit` adds the reply-only pending retry window around the same transaction.
-    static func transact(_ line: Data, socketURL: URL) async throws -> LocalReplyResponse {
+    static func transact(_ line: Data, socketURL: URL, clipStarted: (@Sendable () -> Void)? = nil)
+        async throws -> LocalReplyResponse {
         try requireOwnerSocket(socketURL)
         // The daemon's socket line cap (#200): a dispatch line may exceed the reply frame cap.
         guard line.count <= max(PayloadLimits.defaultMaxFrameBytes, LocalDispatchRequest.maxLineBytes) + 1 else {
             throw ReplyClientError.failed("frame too large")
         }
-        do { return try await ReplyTransaction.perform(line, socketURL: socketURL) } catch let failure {
+        do {
+            return try await ReplyTransaction.perform(line, socketURL: socketURL, clipStarted: clipStarted)
+        } catch let failure {
             // Once written, a lost answer is not a refusal: the daemon may have delivered (#204).
             guard failure.didSend else { throw failure.error }
             throw ReplyClientError.unanswered("\(failure.error)")
@@ -860,10 +899,10 @@ private final class ReplyTransaction: Sendable {
     static let responseLimit = 4 * 1_024
 
     static func perform(
-        _ request: Data, socketURL: URL
+        _ request: Data, socketURL: URL, clipStarted: (@Sendable () -> Void)? = nil
     ) async throws(ReplyTransactionFailure) -> LocalReplyResponse {
         for wait in connectBackoff + [nil] {
-            let transaction = ReplyTransaction(socketURL: socketURL)
+            let transaction = ReplyTransaction(socketURL: socketURL, clipStarted: clipStarted)
             do { return try await transaction.perform(request) } catch let refused as ReplyConnectFailure {
                 guard let wait else {
                     throw ReplyTransactionFailure(error: ReplyClientError.failed(refused.description), didSend: false)
@@ -884,7 +923,9 @@ private final class ReplyTransaction: Sendable {
     /// Whether the request was handed to the socket; a failure after that has an unknown outcome.
     var didSend: Bool { state.withLock { $0.sent } }
 
-    init(socketURL: URL) {
+    private let clipStarted: (@Sendable () -> Void)?
+    init(socketURL: URL, clipStarted: (@Sendable () -> Void)?) {
+        self.clipStarted = clipStarted
         path = socketURL.path
     }
 
@@ -899,7 +940,7 @@ private final class ReplyTransaction: Sendable {
     }
 
     private func exchange(_ request: Data) throws -> LocalReplyResponse {
-        let deadline = ContinuousClock.now.advanced(by: Self.timeout)
+        let deadline = ContinuousClock.now.advanced(by: clipStarted == nil ? Self.timeout : Self.timeout + .seconds(15))
         let socket = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard socket >= 0 else { throw ReplyConnectFailure(error: ReplySocketError(code: errno)) }
         defer { close(socket) }
@@ -956,13 +997,20 @@ private final class ReplyTransaction: Sendable {
 
     /// Reads the one-line answer: at most `responseLimit` bytes, ending in a newline.
     private func receive(on socket: Int32, deadline: ContinuousClock.Instant) throws -> LocalReplyResponse {
-        var response = Data()
+        var response = Data(), started = false
         var buffer = [UInt8](repeating: 0, count: 1_024)
         while true {
             if let newline = response.firstIndex(of: UInt8(ascii: "\n")) {
-                do { return try JSONDecoder().decode(LocalReplyResponse.self, from: response[..<newline]) } catch {
+                guard let report = try? JSONDecoder().decode(LocalReplyResponse.self, from: response[..<newline]) else {
                     throw ReplyClientError.failed("malformed response")
                 }
+                if let clipStarted, !started, report.ownerClip?.phase == .started {
+                    started = true
+                    clipStarted()
+                    response.removeSubrange(...newline)
+                    continue
+                }
+                return report
             }
             let count = buffer.withUnsafeMutableBytes { Darwin.recv(socket, $0.baseAddress, $0.count, 0) }
             if count > 0 {

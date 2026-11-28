@@ -53,6 +53,7 @@ let usageText = """
       [--reply-to <connection-UUID>] [--socket <path>]
            haild rightyo --session <producer-session-id> --dry-run  (JSONL on stdin)
            haild status [--json]
+           haild record-clip --seconds <1..15> --name <name>
            haild ambient reload|status [--socket <path>]
       (reload restarts the active ambient stream's RightyO child; never starts listening)
     \(NotifyText.usage)
@@ -368,6 +369,7 @@ do {
         }
     case "doctor" where arguments.count == 1: await doctor()
     case "reply": try await reply(arguments.dropFirst())
+    case "record-clip": try await recordClip(arguments.dropFirst())
     case "ambient": try await ambient(arguments.dropFirst())
     case "notify": try await notify(arguments.dropFirst())
     case "progress": try await progress(arguments.dropFirst())
