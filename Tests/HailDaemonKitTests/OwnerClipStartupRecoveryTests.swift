@@ -54,9 +54,50 @@ import Testing
         let records = try AuditHistory(directory: auditDir).today(at: ClipAuditGate.date)
             .map { try JSONDecoder().decode(AuditRecord.self, from: Data($0.utf8)) }
             .filter { $0.fields["clip_id"] == .string(id.uuidString) }
-        #expect(records.map(\.kind) == ["clip_requested", "clip_refused"])
-        #expect(records.last?.fields["reason"] == .string("abandoned"))
+        #expect(records.map(\.kind) == ["clip_requested", "clip_interrupted"])
+        #expect(records.last?.fields == ["clip_id": .string(id.uuidString), "reason": .string("armingUnknown")])
         #expect(!FileManager.default.fileExists(atPath: home.directory.path))
+    }
+
+    @Test func startupClosesAPublicationInterruptedBeforeRenameAndRemovesTheStage() async throws {
+        let home = try OwnerClipTests.Home()
+        defer { home.remove() }
+        let auditDir = home.root.appendingPathComponent("audit")
+        let id = try await leavePublicationBeforeRename(home, auditDir: auditDir)
+        let audit = AuditLog(directory: auditDir, now: { ClipAuditGate.date })
+        #expect(try FileManager.default.contentsOfDirectory(atPath: home.staging.path).count == 1)
+        try await LocalReplyEndpoint.recoverOwnerClips(home: home.root, audit: audit)
+        try await LocalReplyEndpoint.recoverOwnerClips(home: home.root, audit: audit)
+        #expect(try home.recordings().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: home.output.path))
+        let records = try AuditHistory(directory: auditDir).today(at: ClipAuditGate.date)
+            .map { try JSONDecoder().decode(AuditRecord.self, from: Data($0.utf8)) }
+            .filter { $0.fields["clip_id"] == .string(id.uuidString) }
+        #expect(records.map(\.kind) == ["clip_requested", "clip_started", "clip_publishing", "clip_interrupted"])
+        #expect(records.last?.fields == [
+            "clip_id": .string(id.uuidString), "reason": .string("publicationInterrupted")
+        ])
+    }
+
+    private func leavePublicationBeforeRename(_ home: OwnerClipTests.Home, auditDir: URL) async throws -> UUID {
+        let writer = AuditLog(directory: auditDir, now: { ClipAuditGate.date })
+        let id = try await writer.beginOwnerClip(durationMS: 1_000)
+        try await writer.recordClipStarted(durationMS: 1_000, reservation: id)
+        let file = try OwnerClipFile(name: "example", home: home.root)
+        let staged = try file.stage(Data([1, 2]))
+        let intent = AuditEvent.ownerClip(.publishing, durationMS: 1_000, bytes: 2, reason: "ready")
+        try await writer.recordClipPublishing(intent, reservation: id)
+        let receipt = Array((ClipAuditGate.day + id.uuidString).utf8)
+        let status = receipt.withUnsafeBytes {
+            fsetxattr(staged.descriptor, "com.mickdarling.hailing-station.pending-clip-audit",
+                      $0.baseAddress, $0.count, 0, XATTR_CREATE)
+        }
+        try #require(status == 0)
+        let entry = try #require(FileManager.default.contentsOfDirectory(atPath: home.staging.path).first)
+        // Leave the staged inode behind without invoking normal publication or staged cleanup.
+        let orphan = home.staging.appendingPathComponent(".clip-" + UUID().uuidString)
+        try FileManager.default.moveItem(at: home.staging.appendingPathComponent(entry), to: orphan)
+        return id
     }
 
     private func withListeners(audit: AuditLog, socket: URL, run: () async throws -> Void) async throws {

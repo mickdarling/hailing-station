@@ -134,6 +134,7 @@ extension LocalReplyEndpoint {
         } catch {
             // A published WAV carries the pending id across a restart. Preserve its reserved audit space.
             if outcome.saved {
+                await audit.releaseClipOwnership(reservation)
                 return .clip(.init(phase: .publishing, reason: "auditOutcomePending",
                                    durationMS: result.milliseconds, bytes: result.bytes))
             }
@@ -205,33 +206,46 @@ extension LocalReplyEndpoint {
     }
 
     public static func recoverOwnerClips(home: URL, audit: AuditLog) async throws {
-        try OwnerClipFile.recoverInterruptedStages(home: home)
+        let recovered = try await audit.reconcileOwnerClips {
+            try OwnerClipFile.recoverInterruptedStages(home: home)
+            return try collectClipPublications(home: home)
+        }
+        if !recovered.isEmpty { try clearRecoveredPublications(recovered, home: home) }
+    }
+
+    private static func collectClipPublications(home: URL) throws -> [UUID: String] {
         let directory = try OwnerClipFile.openDirectory(home: home, create: false, allowMissing: true)
-        guard directory >= 0 else { return try await audit.reconcileOwnerClips([:]) }
+        guard directory >= 0 else { return [:] }
         defer { close(directory) }
-        var names: [String: ClipPublicationReceipt] = [:]
         var publications: [UUID: String] = [:]
         try OwnerClipFile.forEachEntry(in: directory) { name in
             try ClipPublicationReceipt.withWAV(name: name, in: directory) { fd in
                 guard let receipt = try ClipPublicationReceipt.read(from: fd) else { return }
-                names[name] = receipt
                 if let day = publications.updateValue(receipt.day, forKey: receipt.id), day != receipt.day {
                     throw OwnerClipFile.Failure.writeFailed
                 }
             }
         }
         if !publications.isEmpty, fsync(directory) != 0 { throw OwnerClipFile.Failure.writeFailed }
-        try await audit.reconcileOwnerClips(publications)
-        for (name, receipt) in names {
+        return publications
+    }
+
+    private static func clearRecoveredPublications(_ recovered: [UUID: String], home: URL) throws {
+        let directory = try OwnerClipFile.openDirectory(home: home, create: false, allowMissing: true)
+        guard directory >= 0 else { return }
+        defer { close(directory) }
+        try OwnerClipFile.forEachEntry(in: directory) { name in
             try ClipPublicationReceipt.withWAV(name: name, in: directory) { fd in
-                if try ClipPublicationReceipt.read(from: fd) == receipt { ClipPublicationReceipt.clear(from: fd) }
+                guard let receipt = try ClipPublicationReceipt.read(from: fd), recovered[receipt.id] == receipt.day
+                else { return }
+                ClipPublicationReceipt.clear(from: fd)
             }
         }
     }
 }
 
 /// This survives the exclusive rename with the WAV inode. It contains only the opaque audit id and UTC day.
-private struct ClipPublicationReceipt: Equatable {
+private struct ClipPublicationReceipt {
     private static let attribute = "com.mickdarling.hailing-station.pending-clip-audit"
     let id: UUID
     let day: String
