@@ -52,10 +52,13 @@ extension OwnerClipFile {
     private static func validateAncestor(_ descriptor: Int32, isHome: Bool) throws {
         var info = stat()
         guard fstat(descriptor, &info) == 0 else { throw Failure.unsafeDirectory }
-        let trustedGroup = !isHome && info.st_uid == 0 && (info.st_gid == 0 || info.st_gid == 80)
         guard info.st_uid == getuid() || (!isHome && info.st_uid == 0),
-              info.st_mode & S_IWOTH == 0, info.st_mode & S_IWGRP == 0 || trustedGroup,
+              allowsAncestorMode(info),
               !directoryAllowsChanges(descriptor) else { throw Failure.unsafeDirectory }
+    }
+
+    static func allowsAncestorMode(_ info: stat) -> Bool {
+        info.st_mode & (S_IWGRP | S_IWOTH) == 0 || (info.st_uid == 0 && info.st_mode & S_ISVTX != 0)
     }
 
     // A standard home can have a deny ACL. Fail closed on an unreadable ACL or an allow entry granting mutations.
@@ -147,6 +150,8 @@ extension OwnerClipFile {
         }
 
         func publish(beforeRename: () throws -> Void = {}) throws {
+            guard stillOwnsStage else { throw Failure.writeFailed }
+            try beforeRename()
             let current = try OwnerClipFile.openDirectory(home: home, create: false)
             defer { close(current) }
             var pinned = stat(), visible = stat()
@@ -154,8 +159,6 @@ extension OwnerClipFile {
                   pinned.st_dev == visible.st_dev, pinned.st_ino == visible.st_ino else {
                 throw Failure.unsafeDirectory
             }
-            guard stillOwnsStage else { throw Failure.writeFailed }
-            try beforeRename()
             guard renameatx_np(staging, temporary, directory, filename, UInt32(RENAME_EXCL)) == 0 else {
                 throw errno == EEXIST ? Failure.exists : Failure.writeFailed
             }
