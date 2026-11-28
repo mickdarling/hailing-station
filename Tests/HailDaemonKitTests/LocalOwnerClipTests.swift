@@ -46,8 +46,11 @@ import Testing
     }
 
     private func checkOutputs(rig: DuckRig, output: URL) async throws {
-        let files = try FileManager.default.contentsOfDirectory(atPath: output.deletingLastPathComponent().path)
-        #expect(files == [output.lastPathComponent])
+        let directory = output.deletingLastPathComponent()
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        #expect(Set(files) == [output.lastPathComponent, OwnerClipFile.stageDirectoryName])
+        let stage = directory.appendingPathComponent(OwnerClipFile.stageDirectoryName)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: stage.path).isEmpty)
         #expect(await rig.env.rig.adapter.contexts.isEmpty)
         #expect(await rig.env.rig.adapter.legacy.isEmpty)
         #expect(rig.allEvents().allSatisfy { !$0.contains("unlogged-fixture") && !$0.contains("QzX!") })
@@ -60,7 +63,13 @@ import Testing
         #expect(records.map(\.kind) == [
             "clip_refused", "clip_started", "clip_publishing", "clip_ended", "clip_started", "clip_discarded"
         ])
-        #expect(records.allSatisfy { Set($0.fields.keys) == ["bytes", "duration_ms", "reason"] })
+        let fields: Set<String> = ["bytes", "duration_ms", "reason"]
+        try #require(records.count == 6)
+        #expect(Set(records[0].fields.keys) == fields)
+        #expect(records.dropFirst().allSatisfy { Set($0.fields.keys) == fields.union(["clip_id"]) })
+        let ids = records.map { $0.fields["clip_id"] }
+        #expect(ids[1] == ids[2] && ids[2] == ids[3])
+        #expect(ids[4] == ids[5] && ids[4] != ids[1])
         #expect(records.compactMap { $0.fields["reason"] } == [
             .string("invalidRequest"), .string("owner"), .string("ready"), .string("saved"),
             .string("owner"), .string("privacy")

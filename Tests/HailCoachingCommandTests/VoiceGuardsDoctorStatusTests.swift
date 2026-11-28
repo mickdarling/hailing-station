@@ -175,7 +175,8 @@ struct VoiceGuardsCLIRig: Sendable {
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/debug/haild")
         process.arguments = arguments
         process.environment = ["PATH": "/usr/bin:/bin", "HAIL_CONFIG_DIR": directory.path,
-                               "HAIL_TMUX": directory.appendingPathComponent("tmux").path]
+                               "HAIL_TMUX": directory.appendingPathComponent("tmux").path,
+                               "HOME": directory.path, "CFFIXED_USER_HOME": directory.path, "TMPDIR": directory.path]
         let output = Pipe(), error = Pipe()
         process.standardOutput = output
         process.standardError = error

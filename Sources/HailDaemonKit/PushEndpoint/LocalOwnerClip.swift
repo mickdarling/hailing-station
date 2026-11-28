@@ -1,4 +1,9 @@
-import Foundation
+// The owner endpoint and its startup recovery share the clip publication lifecycle.
+// swiftlint:disable file_length
+public import Foundation
+#if os(macOS)
+import Darwin
+#endif
 import Network
 
 /// Owner-local only. The device protocol has no recording request or recording-state message.
@@ -98,8 +103,20 @@ extension LocalReplyEndpoint {
             await publishClip(staged, result: result, reservation: reservation)
         } else { result }
         let report = Self.terminalClipReport(outcome)
-        // The reservation is consumed even when the terminal append encounters an I/O failure.
-        _ = try? await audit.recordClipTerminal(report.auditEvent, reservation: reservation)
+        do {
+            if outcome.saved, let staged, fsync(staged.directory) != 0 { throw OwnerClipFile.Failure.writeFailed }
+            try await audit.recordClipTerminal(report.auditEvent, reservation: reservation)
+        } catch {
+            // A published WAV carries the pending id across a restart. Preserve its reserved audit space.
+            if outcome.saved {
+                return .clip(.init(phase: .publishing, reason: "auditOutcomePending",
+                                   durationMS: result.milliseconds, bytes: result.bytes))
+            }
+            await audit.releaseClipReservation(reservation)
+            return .clip(.init(phase: .discarded, reason: "auditFailure",
+                               durationMS: result.milliseconds, bytes: result.bytes))
+        }
+        if outcome.saved, let staged { ClipPublicationReceipt.clear(from: staged.descriptor) }
         return .clip(report)
     }
 
@@ -109,7 +126,9 @@ extension LocalReplyEndpoint {
         let intent = AuditEvent.ownerClip(.publishing, durationMS: result.milliseconds,
                                           bytes: result.bytes, reason: "ready")
         do {
-            try await audit.recordClipPublishing(intent, reservation: reservation)
+            let record = try await audit.recordClipPublishing(intent, reservation: reservation)
+            let receipt = ClipPublicationReceipt(id: reservation, day: String(record.at.prefix(10)))
+            try receipt.write(to: staged.descriptor)
         } catch {
             staged.discard()
             return .init(reason: "auditFailure", milliseconds: result.milliseconds, bytes: result.bytes)
@@ -136,6 +155,86 @@ extension LocalReplyEndpoint {
 
     private func appendClipAudit(_ report: LocalOwnerClipReport) async -> Bool {
         (try? await audit.record(report.auditEvent)) != nil
+    }
+}
+
+extension LocalReplyEndpoint {
+    /// Run before accepting local requests. The same audit writer lock protects recovery and live appends.
+    public static func recoverOwnerClips(home: URL, audit: AuditLog) async throws {
+        try OwnerClipFile.recoverInterruptedStages(home: home)
+        let directory = try OwnerClipFile.openDirectory(home: home, create: false, allowMissing: true)
+        guard directory >= 0 else { return }
+        defer { close(directory) }
+        var names: [String: ClipPublicationReceipt] = [:]
+        var publications: [UUID: String] = [:]
+        try OwnerClipFile.forEachEntry(in: directory) { name in
+            try ClipPublicationReceipt.withWAV(name: name, in: directory) { fd in
+                guard let receipt = try ClipPublicationReceipt.read(from: fd) else { return }
+                names[name] = receipt
+                if let day = publications.updateValue(receipt.day, forKey: receipt.id), day != receipt.day {
+                    throw OwnerClipFile.Failure.writeFailed
+                }
+            }
+        }
+        guard !publications.isEmpty else { return }
+        guard fsync(directory) == 0 else { throw OwnerClipFile.Failure.writeFailed }
+        try await audit.reconcilePublishedClips(publications)
+        for (name, receipt) in names {
+            try ClipPublicationReceipt.withWAV(name: name, in: directory) { fd in
+                if try ClipPublicationReceipt.read(from: fd) == receipt { ClipPublicationReceipt.clear(from: fd) }
+            }
+        }
+    }
+}
+
+/// This survives the exclusive rename with the WAV inode. It contains only the opaque audit id and UTC day.
+private struct ClipPublicationReceipt: Equatable {
+    private static let attribute = "com.mickdarling.hailing-station.pending-clip-audit"
+    let id: UUID
+    let day: String
+
+    func write(to fd: Int32) throws {
+        let bytes = Array((day + id.uuidString).utf8)
+        let result = bytes.withUnsafeBytes {
+            fsetxattr(fd, Self.attribute, $0.baseAddress, $0.count, 0, XATTR_CREATE)
+        }
+        guard result == 0, fsync(fd) == 0 else { throw OwnerClipFile.Failure.writeFailed }
+    }
+
+    static func read(from fd: Int32) throws -> Self? {
+        var bytes = [UInt8](repeating: 0, count: 46)
+        let count = bytes.withUnsafeMutableBytes {
+            fgetxattr(fd, attribute, $0.baseAddress, $0.count, 0, 0)
+        }
+        if count == -1, errno == ENOATTR { return nil }
+        guard count == bytes.count, let day = String(bytes: bytes.prefix(10), encoding: .ascii),
+              AuditChain.dayHasShape(day), let uuid = String(bytes: bytes.suffix(36), encoding: .ascii),
+              let id = UUID(uuidString: uuid), uuid == id.uuidString else { throw OwnerClipFile.Failure.writeFailed }
+        return Self(id: id, day: day)
+    }
+
+    static func clear(from fd: Int32) {
+        // An already durable terminal record is idempotent if the marker survives cleanup.
+        _ = fremovexattr(fd, attribute, 0)
+    }
+
+    static func withWAV(name: String, in directory: Int32, _ use: (Int32) throws -> Void) throws {
+        guard name.hasSuffix(".wav"),
+              OwnerClipFile.valid(name) || OwnerClipFile.valid(String(name.dropLast(4))) else { return }
+        var info = stat()
+        guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { return }
+            throw OwnerClipFile.Failure.unsafeDirectory
+        }
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid() else { return }
+        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw OwnerClipFile.Failure.unsafeDirectory }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, info.st_dev == opened.st_dev, info.st_ino == opened.st_ino else {
+            throw OwnerClipFile.Failure.unsafeDirectory
+        }
+        try use(fd)
     }
 }
 #endif

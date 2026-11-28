@@ -49,13 +49,16 @@ import Testing
         await stub.stop()
     }
 
-    @Test func aFailedTerminalAuditReportsTheKnownDiscard() async throws {
+    @Test(arguments: [false, true])
+    func aFailedTerminalAuditReportsTheKnownFileOutcome(_ published: Bool) async throws {
         let rig = try VoiceGuardsCLIRig(setting: .on)
         defer { rig.cleanUp() }
         let socket = rig.directory.appendingPathComponent("replies.sock")
+        let phase = published ? "publishing" : "discarded"
+        let reason = published ? "auditOutcomePending" : "auditFailure"
         let notices = """
         {"delivered":0,"ownerClip":{"phase":"started","reason":"owner","durationMS":1000,"bytes":0}}
-        {"delivered":0,"ownerClip":{"phase":"discarded","reason":"auditFailure","durationMS":1000,"bytes":2}}
+        {"delivered":0,"ownerClip":{"phase":"\(phase)","reason":"\(reason)","durationMS":1000,"bytes":2}}
 
         """
         let stub = try VoiceGuardsReplyStub(socket: socket, reply: notices)
@@ -65,9 +68,11 @@ import Testing
             try await recordClip(["--seconds", "1", "--name", "test"], socket: socket) { message in
                 output.withLock { $0.append(message) }
             }
-            Issue.record("the recording should be reported as discarded")
+            Issue.record("the CLI should fail when the terminal audit does not complete")
         } catch {
-            let message = "Recording ended and was discarded because the audit could not be written."
+            let message = published
+                ? "Recording ended and the WAV was saved. Its audit outcome is pending recovery."
+                : "Recording ended and was discarded because the audit could not be written."
             #expect(String(describing: error) == message)
         }
         #expect(output.withLock { $0 } == ["Recording started (limit 1 s)."])

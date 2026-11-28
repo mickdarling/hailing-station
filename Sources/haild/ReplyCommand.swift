@@ -711,6 +711,8 @@ func recordClip(_ arguments: ArraySlice<String>, socket: URL = LocalReplyEndpoin
     }
     switch report.phase {
     case .ended: notice("Recording ended. Saved " + String(report.bytes) + " bytes of PCM.")
+    case .publishing where report.reason == "auditOutcomePending":
+        throw ReplyClientError.failed("Recording ended and the WAV was saved. Its audit outcome is pending recovery.")
     case .discarded where report.reason == "auditFailure":
         throw ReplyClientError.refused("Recording ended and was discarded because the audit could not be written.")
     case .discarded: throw ReplyClientError.refused("Recording ended and was discarded (" + report.reason + ").")

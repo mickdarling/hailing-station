@@ -53,7 +53,7 @@ struct LocalClipRaceRig {
             .filter { $0.kind.hasPrefix("clip_") }
     }
 
-    func files() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: home.directory.path) }
+    func files() throws -> [String] { try home.recordings() }
 
     func finish() async {
         await ambient.finish()

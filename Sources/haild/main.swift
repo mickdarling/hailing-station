@@ -388,6 +388,12 @@ do {
             file: DaemonStatus.standardFile(), hostID: hostName, build: BuildIdentity.current(),
             ambientEnabled: arguments.contains("--ambient-rightyo")
         )
+        #if os(macOS)
+        try await LocalReplyEndpoint.recoverOwnerClips(
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            audit: AuditLog(directory: AuditHistory.standard().directory)
+        )
+        #endif
         try await ConnectionProbeDaemon.run(
             host: host, arguments: Array(arguments.dropFirst()), hostName: hostName,
             log: { event in
