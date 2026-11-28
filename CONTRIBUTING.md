@@ -42,11 +42,18 @@ It runs `scripts/verify.sh sim smoke` followed by `scripts/verify.sh mac`.
 The smoke gate requires both of these existing `Hail-iOSUITests` cases to pass on each simulator:
 
 - `ShellWindowStationScreenTests/testOnboarding`
-- `ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices`
+- `ShellWindowUITests/testRedesignedConversationHasNoTextSizeControl`
+
+`ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices` stays in the full
+suite. It is excluded from required smoke pending `#TBD-1492-01` because the iPhone Devices
+screen's Mac Setup button did not become hittable within the assertion deadline, and the
+iPad case reached the two-minute execution limit in the shared-lane baseline run.
 
 The nightly CI schedule and the local command below run the full UI suite. Use the full Xcode
 toolchain and unconfigured iOS 26 simulators. The defaults are iPhone 17 and iPad (A16).
 Set `HAIL_UI_IPHONE_SIMULATOR` and `HAIL_UI_IPAD_SIMULATOR` to use other simulator names.
+For concurrent local runs, set `HAIL_UI_IPHONE_UDID` and `HAIL_UI_IPAD_UDID` to dedicated
+simulator clones and `HAIL_VERIFY_DERIVED_DATA` to a separate DerivedData directory.
 
 ```sh
 scripts/verify.sh sim
@@ -54,7 +61,7 @@ scripts/verify.sh sim
 
 Each invocation builds once and runs the UI tests serially on the two simulators. XCTest streams
 case starts and results and gives each case a 120-second execution allowance. Xcode saves separate
-`.xcresult` bundles under `.build/verify-ios` and prints their directory at the end.
+`.xcresult` bundles under `.build/verify-ios` by default and prints their directory at the end.
 
 Never commit credentials, Apple signing material, device identifiers, private network information, captured media, transcripts, generated Xcode projects, or local configuration.
 

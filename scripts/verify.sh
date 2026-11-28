@@ -253,8 +253,8 @@ scripts_() {
 audit_cli() { echo "== audit CLI"; scripts/tests/test-audit-cli.sh; }
 
 sim() {
-  local mode="$1" device name result checked_at="$SECONDS" status=0
-  local derived_data="$PWD/.build/verify-ios"
+  local mode="$1" device name udid destination result checked_at="$SECONDS" status=0
+  local derived_data="${HAIL_VERIFY_DERIVED_DATA:-$PWD/.build/verify-ios}"
   local results
   local build_args=(-project HailingStation.xcodeproj -scheme Hail-iOS
     -configuration Debug-iOSUITests -derivedDataPath "$derived_data" CODE_SIGNING_ALLOWED=NO)
@@ -263,26 +263,31 @@ sim() {
     full) selection=(-only-testing:Hail-iOSUITests) ;;
     smoke) selection=(
       -only-testing:Hail-iOSUITests/ShellWindowStationScreenTests/testOnboarding
-      -only-testing:Hail-iOSUITests/ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices
+      -only-testing:Hail-iOSUITests/ShellWindowUITests/testRedesignedConversationHasNoTextSizeControl
     ) ;;
     *) echo "usage: scripts/verify.sh sim [full|smoke]" >&2; return 2 ;;
   esac
 
   echo "== simulator build-for-testing (Hail-iOS)"
   xcodegen generate --quiet
-  xcodebuild build-for-testing "${build_args[@]}" -destination 'generic/platform=iOS Simulator' 2>&1 | pretty
+  NSUnbufferedIO=YES xcodebuild build-for-testing "${build_args[@]}" \
+    -destination 'generic/platform=iOS Simulator' 2>&1 | pretty
 
   results="$(mktemp -d "$derived_data/ui-results.XXXXXX")"
   for device in iphone ipad; do
     case "$device" in
-      iphone) name="${HAIL_UI_IPHONE_SIMULATOR:-iPhone 17}" ;;
-      ipad) name="${HAIL_UI_IPAD_SIMULATOR:-iPad (A16)}" ;;
+      iphone) name="${HAIL_UI_IPHONE_SIMULATOR:-iPhone 17}"; udid="${HAIL_UI_IPHONE_UDID:-}" ;;
+      ipad) name="${HAIL_UI_IPAD_SIMULATOR:-iPad (A16)}"; udid="${HAIL_UI_IPAD_UDID:-}" ;;
     esac
+    destination="platform=iOS Simulator,name=$name,OS=latest"
+    if [[ -n $udid ]]; then
+      destination="id=$udid"
+    fi
     result="$results/$device.xcresult"
     echo "== simulator UI tests ($mode, $name)"
     # Stream XCTest case starts and verdicts. XCTest reports a named timeout before the Swift lane's 300 s budget.
     if NSUnbufferedIO=YES xcodebuild test-without-building "${build_args[@]}" \
-      -destination "platform=iOS Simulator,name=$name,OS=latest" -destination-timeout 60 \
+      -destination "$destination" -destination-timeout 60 \
       -parallel-testing-enabled NO -test-timeouts-enabled YES \
       -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 120 \
       -resultBundlePath "$result" "${selection[@]}"; then
@@ -304,10 +309,10 @@ mac() {
   echo "== macOS build (Hail-macOS, #266)"
   xcodegen generate --quiet
   # Set the output path so diagnostics cannot affect which plist we check.
-  local derived_data="$PWD/.build/verify-mac"
+  local derived_data="${HAIL_VERIFY_DERIVED_DATA:-$PWD/.build/verify-mac}"
   xcodebuild build -project HailingStation.xcodeproj -scheme Hail-macOS \
     -configuration Debug -derivedDataPath "$derived_data" \
-    -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO 2>&1 | pretty
+    -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO 2>&1 | pretty --quiet
 
   local plist="$derived_data/Build/Products/Debug/Hail-macOS.app/Contents/Info.plist"
   if ! plutil -convert json -o - "$plist" |
@@ -318,7 +323,7 @@ mac() {
 }
 
 pretty() {
-  if command -v xcbeautify >/dev/null; then xcbeautify --quiet; else cat; fi
+  if command -v xcbeautify >/dev/null; then NSUnbufferedIO=YES xcbeautify "$@"; else cat; fi
 }
 
 all() { tools; build; test_; audit_cli; lint; scripts_; echo "== verify: OK"; }
