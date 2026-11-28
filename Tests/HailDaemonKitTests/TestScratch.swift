@@ -8,9 +8,14 @@ enum TestScratch {
     private static let paths = Mutex<[String]>([])
     private static let cleanup: Void = { atexit { TestScratch.removeAll() } }()
 
-    /// A not-yet-created `<prefix>-<UUID>` in the temp dir, removed at exit with everything in it.
+    static var directory: URL {
+        ProcessInfo.processInfo.environment["TMPDIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+    }
+
+    /// A not-yet-created scratch folder, removed at exit with everything in it.
     static func url(_ prefix: String) -> URL {
-        register(FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID())"))
+        register(directory.appendingPathComponent("\(prefix)-\(UUID())"))
     }
 
     /// Removes `url` at exit, once, however many times it is registered (a folder a whole process shares).

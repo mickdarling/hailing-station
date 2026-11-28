@@ -333,11 +333,11 @@ extension RightyoAmbientPipeline {
                 }
                 await observeRefusals(event)
             }
-            requestOutcomes.close()
+            closeRunInput()
             try await consumer.finish()
             try duck.checkStarted()
         } catch {
-            requestOutcomes.close()
+            closeRunInput()
             await heard.finish()
             await child.stop()
             throw duck.refusal ?? error
@@ -347,12 +347,21 @@ extension RightyoAmbientPipeline {
     }
 }
 
+extension RightyoAmbientPipeline {
+    private func closeRunInput() {
+        child.input.endClipStream()
+        requestOutcomes.close()
+    }
+}
+
 /// Privacy mode (#735) in the event loop, beside the type so its body stays within the length limit.
 extension RightyoAmbientPipeline {
     /// Hands an admitted media (#551) or meeting (#735 meeting mode (rightyo#227)) command to the host, never to the
     /// agent. A turn is at most one of them.
     private func consumeRequestOutcome(_ event: RightyoInputEvent) async throws -> Bool {
         let generation = requestOutcomes.generation
+        // A terminal line revokes before the actor hop. A malformed terminal line ends the run too.
+        child.input.observeClipTerminal(event)
         let admitted = try await consumer.consume(event)
         if admitted, event.type == "request", let generation, let producer = event.requestId,
            let receipt = await consumer.lastReceipt, let reference = receipt.request {

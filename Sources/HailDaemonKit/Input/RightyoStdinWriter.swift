@@ -1,4 +1,6 @@
 #if os(macOS)
+// The bounded FIFO is private to this writer.
+// swiftlint:disable file_length
 import Darwin
 import Foundation
 import Synchronization
@@ -6,6 +8,7 @@ import Synchronization
 /// Bounded nonblocking stdin queue (#203); workers hold fd/state/exit only, never retain the child.
 final class RightyoStdinWriter: Sendable {
     private struct State {
+        weak var clip: OwnerClip?
         var queue = RightyoPrefixedQueue(), queued = 0, counters = RightyoChildProcess.Counters()
         var streamBytesWritten = 0, inFlightRemaining = 0
         var writing = false, closing = false, closed = false, abandoned = false, failed = false
@@ -14,6 +17,8 @@ final class RightyoStdinWriter: Sendable {
     private let input: Int32
     private let state = Mutex(State())
     private let exit: RightyoExitLatch
+    private let clipStreamEnded = Mutex(false)
+    private var clipStreamAlive: Bool { exit.value == nil && !clipStreamEnded.withLock { $0 } }
     private let timing: RightyoChildProcess.Timing
     private let onFailure: @Sendable () -> Void
     private let writer: DispatchQueue
@@ -34,14 +39,14 @@ final class RightyoStdinWriter: Sendable {
             return (state.streamBytesWritten + pending) / 2
         }
     }
-    func withhold(byteCount: Int, leadingSilenceBytes: Int) -> Bool {
-        enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes)
+    func withhold(byteCount: Int, leadingSilenceBytes: Int, publicPCM: Bool = false) -> Bool {
+        enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes, publicPCM: publicPCM)
     }
-    func write(_ pcm: Data, leadingSilenceBytes: Int = 0) -> Bool {
-        enqueue(pcm, byteCount: pcm.count, leadingSilenceBytes: leadingSilenceBytes)
+    func write(_ pcm: Data, leadingSilenceBytes: Int = 0, publicPCM: Bool = false) -> Bool {
+        enqueue(pcm, byteCount: pcm.count, leadingSilenceBytes: leadingSilenceBytes, publicPCM: publicPCM)
     }
 
-    private func enqueue(_ pcm: Data, byteCount: Int, leadingSilenceBytes: Int) -> Bool {
+    private func enqueue(_ pcm: Data, byteCount: Int, leadingSilenceBytes: Int, publicPCM: Bool) -> Bool {
         guard byteCount > 0, byteCount.isMultiple(of: 2), byteCount <= timing.backlogBytes,
               (0...AmbientGapFill.maxBytes).contains(leadingSilenceBytes),
               leadingSilenceBytes.isMultiple(of: AmbientGapFill.chunkBytes) else { return false }
@@ -51,7 +56,7 @@ final class RightyoStdinWriter: Sendable {
         let (accepted, start) = state.withLock { state -> (Bool, Bool) in
             guard state.acceptsInput else { return (false, false) }
             state.queue.append(.init(data: chunk, at: DispatchTime.now().uptimeNanoseconds,
-                                     silence: leadingSilenceBytes))
+                                     silence: leadingSilenceBytes, publicPCM: publicPCM))
             state.queued += chunk.count
             // Only queued prefixes reserve space; taking or evicting the last one restores the PCM budget.
             while state.queued > timing.backlogBytes + state.queue.silenceAllowance { Self.dropOldest(&state) }
@@ -64,7 +69,9 @@ final class RightyoStdinWriter: Sendable {
 
     /// EOF after queued audio, or with `abandon` at once: pending audio is dropped and an in-flight write gives up.
     func close(abandon: Bool) {
+        clipStreamEnded.withLock { $0 = true }
         state.withLock { state in
+            state.clip?.discard(.streamChanged)
             state.closing = true
             if abandon { state.abandoned = true }
             if !state.writing, !state.closed { state.closed = true; Darwin.close(input) }
@@ -115,7 +122,7 @@ final class RightyoStdinWriter: Sendable {
         let chunk = item.data, at = item.at
         var offset = 0
         while offset < chunk.count {
-            let result = writeOwned(chunk, offset: offset, silence: item.silence)
+            let result = writeOwned(item, offset: offset)
             guard let count = result else { return false }
             if count > 0 {
                 offset += count
@@ -142,25 +149,53 @@ final class RightyoStdinWriter: Sendable {
     // This fixed callback only revokes output/finishes its stream; it never re-enters the input writer.
     private func fail(_ current: inout State) {
         guard !current.failed else { return }
+        clipStreamEnded.withLock { $0 = true }
+        current.clip?.discard(.streamChanged)
         current.failed = true; onFailure()
     }
 
-    private func writeOwned(_ chunk: Data, offset: Int, silence: Int) -> Int? {
-        state.withLock { current in
+    private func writeOwned(_ item: RightyoPrefixedQueue.Item, offset: Int) -> Int? {
+        let chunk = item.data
+        return state.withLock { current in
             guard !current.abandoned, !current.closed, !current.failed else { return nil }
             let count = chunk.withUnsafeBytes {
                 Darwin.write(input, $0.baseAddress?.advanced(by: offset), chunk.count - offset)
             }
             // Existing public counters describe real PCM only, even for a partial prefix write.
             if count > 0 {
+                if item.publicPCM, clipStreamAlive { current.clip?.append(chunk, offset: offset, count: count) }
                 current.streamBytesWritten += count
                 current.inFlightRemaining -= count
-                current.counters.writtenBytes += max(0, offset + count - max(offset, silence))
+                current.counters.writtenBytes += max(0, offset + count - max(offset, item.silence))
             }
             if count < 0, errno != EINTR, errno != EAGAIN {
                 let saved = errno; fail(&current); errno = saved
             }
             return count
+        }
+    }
+}
+
+extension RightyoStdinWriter {
+    func discardClip(_ reason: OwnerClip.Failure) { state.withLock { $0.clip?.discard(reason) } }
+
+    /// A terminal event ends recording eligibility even while the stdout pipe is still open.
+    func observeClipTerminal(_ event: RightyoInputEvent) {
+        guard event.type == "session", event.phase != "started" else { return }
+        endClipStream()
+    }
+
+    func endClipStream() {
+        clipStreamEnded.withLock { $0 = true }
+        discardClip(.streamChanged)
+    }
+
+    func startClip(_ clip: OwnerClip) -> Bool {
+        state.withLock {
+            guard $0.acceptsInput, clipStreamAlive else { return false }
+            $0.clip = clip
+            clip.start(ineligible: { [weak self] in self?.clipStreamAlive == true ? nil : .streamChanged })
+            return true
         }
     }
 }
@@ -171,6 +206,7 @@ private struct RightyoPrefixedQueue {
         let data: Data
         let at: UInt64
         let silence: Int
+        let publicPCM: Bool
     }
     private var items: [Item?] = [], head = 0
     private var prefixes: [Int: Int] = [:]
