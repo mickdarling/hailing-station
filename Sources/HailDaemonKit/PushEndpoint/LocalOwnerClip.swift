@@ -5,6 +5,7 @@ public import Foundation
 import Darwin
 #endif
 import Network
+import Synchronization
 
 /// Owner-local only. The device protocol has no recording request or recording-state message.
 public struct LocalOwnerClipRequest: Codable, Sendable {
@@ -39,6 +40,14 @@ extension WebSocketListener {
 extension LocalReplyEndpoint {
     func submitOwnerClip(_ data: Data, from client: LocalReplyConnection) async {
         guard !Task.isCancelled, !stopped, connections[client.id] != nil else { return retire(client.id) }
+        let recovery = audit.clipRecovery.withLock { $0 }
+        switch recovery {
+        case .ready: break
+        case .pending:
+            return await respond(.clip(.init(phase: .refused, reason: recovery.rawValue, durationMS: 0, bytes: 0)),
+                                 to: client)
+        case .failed: return await refuseOwnerClip(recovery.rawValue, client: client)
+        }
         guard data.count <= 1_024, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == ["kind", "name", "seconds"],
               let request = try? JSONDecoder().decode(LocalOwnerClipRequest.self, from: data),
@@ -76,24 +85,40 @@ extension LocalReplyEndpoint {
     func finishOwnerClip(_ clip: OwnerClip, router: AmbientRightyoRouter,
                          sendStart: @Sendable (LocalReplyResponse) async -> Bool) async -> LocalReplyResponse {
         defer { router.releaseOwnerClip(clip) }
-        let start = LocalOwnerClipReport(phase: .started, reason: "owner", durationMS: clip.seconds * 1_000, bytes: 0)
-        guard let reservation = try? await audit.beginOwnerClip(start.auditEvent) else {
+        let duration = clip.seconds * 1_000
+        let request = LocalOwnerClipReport(phase: .requested, reason: "owner", durationMS: duration, bytes: 0)
+        guard let reservation = try? await audit.beginOwnerClip(durationMS: duration) else {
             return .clip(.init(phase: .refused, reason: "auditFailure", durationMS: 0, bytes: 0))
         }
-        guard await sendStart(.clip(start)) else {
-            return await completeOwnerClip(.init(reason: "streamChanged", milliseconds: 0, bytes: 0),
-                                           staged: nil, reservation: reservation)
+        guard !Task.isCancelled, await sendStart(.clip(request)), !Task.isCancelled else {
+            return await refuseReservedClip(.streamChanged, reservation: reservation)
         }
         do {
             try router.armOwnerClip(clip)
         } catch {
-            let reason = (error as? OwnerClip.Failure) ?? .streamChanged
-            return await completeOwnerClip(.init(reason: reason.rawValue, milliseconds: 0, bytes: 0),
+            return await refuseReservedClip((error as? OwnerClip.Failure) ?? .streamChanged, reservation: reservation)
+        }
+        do {
+            try await audit.recordClipStarted(durationMS: duration, reservation: reservation)
+        } catch {
+            clip.discard(.streamChanged)
+            return await completeOwnerClip(.init(reason: "auditFailure", milliseconds: 0, bytes: 0),
                                            staged: nil, reservation: reservation)
         }
         // An armed clip's decision and cleanup outlive the requesting socket.
         let (result, staged) = await Task { await clip.stageResult() }.value
         return await completeOwnerClip(result, staged: staged, reservation: reservation)
+    }
+
+    private func refuseReservedClip(_ reason: OwnerClip.Failure, reservation: UUID) async -> LocalReplyResponse {
+        let report = LocalOwnerClipReport(phase: .refused, reason: reason.rawValue, durationMS: 0, bytes: 0)
+        do {
+            try await audit.recordClipTerminal(report.auditEvent, reservation: reservation)
+            return .clip(report)
+        } catch {
+            await audit.releaseClipReservation(reservation)
+            return .clip(.init(phase: .refused, reason: "auditFailure", durationMS: 0, bytes: 0))
+        }
     }
 
     private func completeOwnerClip(
@@ -159,11 +184,30 @@ extension LocalReplyEndpoint {
 }
 
 extension LocalReplyEndpoint {
-    /// Run before accepting local requests. The same audit writer lock protects recovery and live appends.
+    /// Start recovery on the daemon's shared audit writer as soon as it is created. Listener startup runs
+    /// independently, and clip admission stays closed until this job succeeds.
+    public static func withOwnerClipRecovery(
+        home: URL, log: @escaping @Sendable (WebSocketListenerEvent) -> Void,
+        run: @Sendable () async throws -> Void
+    ) async rethrows {
+        try await AuditLog.$startOwnerClipRecovery.withValue({ audit in
+            Task.detached(priority: .utility) {
+                do {
+                    try await recoverOwnerClips(home: home, audit: audit)
+                    audit.clipRecovery.withLock { $0 = .ready }
+                } catch {
+                    audit.clipRecovery.withLock { $0 = .failed }
+                    let reason = (error as? OwnerClipFile.Failure)?.rawValue ?? "reconciliationFailed"
+                    log(.init(event: "clip_recovery_failed", detail: reason))
+                }
+            }
+        }, operation: run)
+    }
+
     public static func recoverOwnerClips(home: URL, audit: AuditLog) async throws {
         try OwnerClipFile.recoverInterruptedStages(home: home)
         let directory = try OwnerClipFile.openDirectory(home: home, create: false, allowMissing: true)
-        guard directory >= 0 else { return }
+        guard directory >= 0 else { return try await audit.reconcileOwnerClips([:]) }
         defer { close(directory) }
         var names: [String: ClipPublicationReceipt] = [:]
         var publications: [UUID: String] = [:]
@@ -176,9 +220,8 @@ extension LocalReplyEndpoint {
                 }
             }
         }
-        guard !publications.isEmpty else { return }
-        guard fsync(directory) == 0 else { throw OwnerClipFile.Failure.writeFailed }
-        try await audit.reconcilePublishedClips(publications)
+        if !publications.isEmpty, fsync(directory) != 0 { throw OwnerClipFile.Failure.writeFailed }
+        try await audit.reconcileOwnerClips(publications)
         for (name, receipt) in names {
             try ClipPublicationReceipt.withWAV(name: name, in: directory) { fd in
                 if try ClipPublicationReceipt.read(from: fd) == receipt { ClipPublicationReceipt.clear(from: fd) }

@@ -388,19 +388,23 @@ do {
             file: DaemonStatus.standardFile(), hostID: hostName, build: BuildIdentity.current(),
             ambientEnabled: arguments.contains("--ambient-rightyo")
         )
+        let runArguments = Array(arguments.dropFirst())
+        let run: @Sendable () async throws -> Void = {
+            try await ConnectionProbeDaemon.run(
+                host: host, arguments: runArguments, hostName: hostName,
+                log: { event in
+                    logNetworkEvent(event)
+                    recorder.observe(event)
+                }
+            )
+        }
         #if os(macOS)
-        try await LocalReplyEndpoint.recoverOwnerClips(
-            home: FileManager.default.homeDirectoryForCurrentUser,
-            audit: AuditLog(directory: AuditHistory.standard().directory)
+        try await LocalReplyEndpoint.withOwnerClipRecovery(
+            home: FileManager.default.homeDirectoryForCurrentUser, log: { logNetworkEvent($0) }, run: run
         )
+        #else
+        try await run()
         #endif
-        try await ConnectionProbeDaemon.run(
-            host: host, arguments: Array(arguments.dropFirst()), hostName: hostName,
-            log: { event in
-                logNetworkEvent(event)
-                recorder.observe(event)
-            }
-        )
     default: usage()
     }
 } catch WebSocketListenerError.invalidArguments {

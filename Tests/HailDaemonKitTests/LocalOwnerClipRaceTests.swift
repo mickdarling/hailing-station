@@ -6,13 +6,13 @@ import Testing
 @testable import HailDaemonKit
 
 @Suite(.serialized, .timeLimit(.minutes(1)), .frozenGuardBudget) struct LocalOwnerClipRaceTests {
-    @Test func captureStartsOnlyAfterTheStartAuditAndNoticeFinish() async throws {
+    @Test func captureStartsOnlyAfterTheRequestAuditAndNoticeFinish() async throws {
         let rig = try await LocalClipRaceRig.make(blockAudit: 1)
         defer { rig.auditGate.release() }
         let notice = ObservedGate()
         let attempt = rig.run { response in
-            #expect(response.ownerClip?.phase == .started)
-            #expect((try? rig.auditKinds()) == ["clip_started"])
+            #expect(response.ownerClip?.phase == .requested)
+            #expect((try? rig.auditKinds()) == ["clip_requested"])
             await notice.pause()
             return true
         }
@@ -32,6 +32,7 @@ import Testing
         rig.clock.expire()
         let report = await attempt.value.ownerClip
         #expect(report == .init(phase: .ended, reason: "saved", durationMS: 1_000, bytes: 2))
+        #expect(try rig.auditKinds() == ["clip_requested", "clip_started", "clip_publishing", "clip_ended"])
         #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == Data([5, 6]))
         await rig.finish()
     }
@@ -54,16 +55,21 @@ import Testing
         }
         await notice.releaseAll()
         let report = await attempt.value.ownerClip
-        #expect(report == .init(phase: .discarded, reason: change, durationMS: 0, bytes: 0))
-        #expect(!rig.clockStarted)
+        #expect(report == .init(phase: .refused, reason: change, durationMS: 0, bytes: 0))
+        #expect(!rig.armed && !rig.clockStarted)
         #expect(try rig.files().isEmpty)
-        #expect(try rig.auditKinds() == ["clip_started", "clip_discarded"])
+        let records = try rig.clipRecords()
+        #expect(records.map(\.kind) == ["clip_requested", "clip_refused"])
+        let id = try #require(records.first?.fields["clip_id"])
+        #expect(records.last?.fields == [
+            "clip_id": id, "duration_ms": .int(0), "bytes": .int(0), "reason": .string(change)
+        ])
         await rig.finish()
     }
 
     @Test(arguments: [false, true])
     func aStagedClipWaitsForThePublicationAuditAndIsDiscardedWhenItFails(_ fillDay: Bool) async throws {
-        let rig = try await LocalClipRaceRig.make(blockAudit: 2)
+        let rig = try await LocalClipRaceRig.make(blockAudit: 3)
         defer { rig.auditGate.release() }
         let attempt = rig.run { _ in true }
         await rig.clock.waiting.wait()
@@ -75,7 +81,7 @@ import Testing
         let staged = try FileManager.default.contentsOfDirectory(atPath: rig.home.staging.path)
         #expect(staged.count == 1 && staged[0].hasPrefix(".clip-"))
         #expect(!FileManager.default.fileExists(atPath: rig.home.output.path))
-        #expect(try rig.auditKinds() == ["clip_started"])
+        #expect(try rig.auditKinds() == ["clip_requested", "clip_started"])
         let day = rig.audit.path(day: ClipAuditGate.day)
         let handle = try FileHandle(forWritingTo: day)
         let length = try handle.seekToEnd()
@@ -86,11 +92,11 @@ import Testing
             try handle.truncate(atOffset: length)
             #expect(report == .init(phase: .discarded, reason: "auditFailure", durationMS: 1_000, bytes: 2))
             #expect(try rig.files().isEmpty)
-            #expect(try rig.auditKinds() == ["clip_started"])
+            #expect(try rig.auditKinds() == ["clip_requested", "clip_started"])
         } else {
             #expect(report == .init(phase: .ended, reason: "saved", durationMS: 1_000, bytes: 2))
             #expect(try rig.files() == ["example.wav"])
-            #expect(try rig.auditKinds() == ["clip_started", "clip_publishing", "clip_ended"])
+            #expect(try rig.auditKinds() == ["clip_requested", "clip_started", "clip_publishing", "clip_ended"])
             #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == Data([5, 6]))
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: rig.home.staging.path).isEmpty)
@@ -99,26 +105,28 @@ import Testing
     }
 
     @Test func theSavedAuditFollowsTheExclusiveRename() async throws {
-        let rig = try await LocalClipRaceRig.make(blockAudit: 3)
+        let rig = try await LocalClipRaceRig.make(blockAudit: 4)
         defer { rig.auditGate.release() }
         let attempt = rig.run { _ in true }
         await rig.clock.waiting.wait()
         rig.feed([5, 6], sequence: 0)
         rig.clock.expire()
         await rig.auditGate.arrived.wait()
-        #expect(try rig.auditKinds() == ["clip_started", "clip_publishing"])
+        #expect(try rig.auditKinds() == ["clip_requested", "clip_started", "clip_publishing"])
         #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == Data([5, 6]))
         rig.auditGate.release()
         #expect(await attempt.value.ownerClip?.reason == "saved")
-        #expect(try rig.auditKinds() == ["clip_started", "clip_publishing", "clip_ended"])
+        #expect(try rig.auditKinds() == ["clip_requested", "clip_started", "clip_publishing", "clip_ended"])
         await rig.finish()
     }
 
     @Test func collisionDuringPublicationAuditKeepsAReservedTruthfulTerminalRecord() async throws {
-        let rig = try await LocalClipRaceRig.make(byteLimit: 4_096)
+        let rig = try await LocalClipRaceRig.make(blockAudit: 2, byteLimit: 4_096)
         defer { rig.auditGate.release() }
         let attempt = rig.run { _ in true }
         await rig.clock.waiting.wait()
+        await rig.auditGate.arrived.wait()
+        rig.auditGate.release()
         var full = false
         for _ in 0..<32 {
             do { try await rig.audit.record(.denied(target: "tmux:synthetic")) } catch {
@@ -130,7 +138,7 @@ import Testing
         rig.auditGate.blockNext()
         rig.feed([5, 6], sequence: 0)
         rig.clock.expire()
-        await rig.auditGate.arrived.wait()
+        await rig.auditGate.arrived.wait(for: 2)
         let competing = Data([10, 11])
         try competing.write(to: rig.home.output, options: .withoutOverwriting)
         rig.auditGate.release()
@@ -139,8 +147,10 @@ import Testing
         #expect(try rig.files() == ["example.wav"])
         #expect(try Data(contentsOf: rig.home.output) == competing)
         let records = try rig.clipRecords()
-        #expect(records.map(\.kind) == ["clip_started", "clip_publishing", "clip_discarded"])
-        #expect(records.map { $0.fields["reason"] } == [.string("owner"), .string("ready"), .string("exists")])
+        #expect(records.map(\.kind) == ["clip_requested", "clip_started", "clip_publishing", "clip_discarded"])
+        #expect(records.map { $0.fields["reason"] } == [
+            .string("owner"), .string("owner"), .string("ready"), .string("exists")
+        ])
         #expect(try FileManager.default.contentsOfDirectory(atPath: rig.home.staging.path).isEmpty)
         await rig.finish()
     }
@@ -148,7 +158,7 @@ import Testing
 
 extension LocalOwnerClipRaceTests {
     @Test func aTerminalWriteFailureAfterRenameReportsFailureAndRecoversOnStartup() async throws {
-        let rig = try await LocalClipRaceRig.make(blockAudit: 3)
+        let rig = try await LocalClipRaceRig.make(blockAudit: 4)
         defer { rig.auditGate.release() }
         await rig.audit.setClipOutcomeWriteForTesting { _, _ in -1 }
         let attempt = rig.run { _ in true }
@@ -159,18 +169,18 @@ extension LocalOwnerClipRaceTests {
         let pcm = Data([5, 6])
         #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == pcm)
         let id = try #require(try rig.clipRecords().last?.fields["clip_id"])
-        #expect(try rig.auditKinds() == ["clip_started", "clip_publishing"])
+        #expect(try rig.auditKinds() == ["clip_requested", "clip_started", "clip_publishing"])
         rig.auditGate.release()
         #expect(await attempt.value.ownerClip
             == .init(phase: .publishing, reason: "auditOutcomePending", durationMS: 1_000, bytes: 2))
-        #expect(try rig.auditKinds() == ["clip_started", "clip_publishing"])
+        #expect(try rig.auditKinds() == ["clip_requested", "clip_started", "clip_publishing"])
         let auditDirectory = await rig.audit.directory
         let audit = AuditLog(directory: auditDirectory, now: { ClipAuditGate.date })
         try await LocalReplyEndpoint.recoverOwnerClips(home: rig.home.root, audit: audit)
         try await LocalReplyEndpoint.recoverOwnerClips(home: rig.home.root, audit: audit)
         let records = try rig.clipRecords()
-        #expect(records.map(\.kind) == ["clip_started", "clip_publishing", "clip_ended"])
-        #expect(records.map { $0.fields["clip_id"] } == [id, id, id])
+        #expect(records.map(\.kind) == ["clip_requested", "clip_started", "clip_publishing", "clip_ended"])
+        #expect(records.map { $0.fields["clip_id"] } == [id, id, id, id])
         #expect(records.last?.fields["reason"] == .string("saved"))
         #expect(try Data(contentsOf: rig.home.output).dropFirst(44) == pcm)
         await rig.finish()

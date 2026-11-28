@@ -19,7 +19,7 @@ import Testing
         defer { rig.cleanUp() }
         let socket = rig.directory.appendingPathComponent("replies.sock")
         let notices = """
-        {"delivered":0,"ownerClip":{"phase":"started","reason":"owner","durationMS":1000,"bytes":0}}
+        {"delivered":0,"ownerClip":{"phase":"requested","reason":"owner","durationMS":1000,"bytes":0}}
         {"delivered":0,"ownerClip":{"phase":"ended","reason":"saved","durationMS":1000,"bytes":320}}
 
         """
@@ -31,7 +31,7 @@ import Testing
         let recording = Task {
             try await recordClip(["--seconds", "1", "--name", "test"], socket: socket) { message in
                 output.withLock { $0.append(message) }
-                if message.hasPrefix("Recording started") {
+                if message.hasPrefix("Recording requested") {
                     noticeArrived.continuation.finish()
                     allowRequest.wait()
                 }
@@ -39,11 +39,11 @@ import Testing
         }
         defer { allowRequest.signal() }
         for await _ in noticeArrived.stream {}
-        #expect(output.withLock { $0 } == ["Recording started (limit 1 s)."])
+        #expect(output.withLock { $0 } == ["Recording requested (limit 1 s)."])
         #expect(await stub.requestCount == 0)
         allowRequest.signal()
         try await recording.value
-        #expect(output.withLock { $0 } == ["Recording started (limit 1 s).",
+        #expect(output.withLock { $0 } == ["Recording requested (limit 1 s).",
                                            "Recording ended. Saved 320 bytes of PCM."])
         #expect(await stub.requestCount == 1)
         await stub.stop()
@@ -57,7 +57,7 @@ import Testing
         let phase = published ? "publishing" : "discarded"
         let reason = published ? "auditOutcomePending" : "auditFailure"
         let notices = """
-        {"delivered":0,"ownerClip":{"phase":"started","reason":"owner","durationMS":1000,"bytes":0}}
+        {"delivered":0,"ownerClip":{"phase":"requested","reason":"owner","durationMS":1000,"bytes":0}}
         {"delivered":0,"ownerClip":{"phase":"\(phase)","reason":"\(reason)","durationMS":1000,"bytes":2}}
 
         """
@@ -75,7 +75,7 @@ import Testing
                 : "Recording ended and was discarded because the audit could not be written."
             #expect(String(describing: error) == message)
         }
-        #expect(output.withLock { $0 } == ["Recording started (limit 1 s)."])
+        #expect(output.withLock { $0 } == ["Recording requested (limit 1 s)."])
         await stub.stop()
     }
 }

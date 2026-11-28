@@ -701,7 +701,7 @@ func recordClip(_ arguments: ArraySlice<String>, socket: URL = LocalReplyEndpoin
                 notice: @escaping @Sendable (String) -> Void = note) async throws {
     let request = try clipRequest(arguments)
     let line = try JSONEncoder().encode(request) + Data([10])
-    notice("Recording started (limit \(request.seconds) s).")
+    notice("Recording requested (limit \(request.seconds) s).")
     let response: LocalReplyResponse
     do {
         response = try await ReplyClient.transact(line, socketURL: socket, expectsClipStart: true)
@@ -717,7 +717,7 @@ func recordClip(_ arguments: ArraySlice<String>, socket: URL = LocalReplyEndpoin
         throw ReplyClientError.refused("Recording ended and was discarded because the audit could not be written.")
     case .discarded: throw ReplyClientError.refused("Recording ended and was discarded (" + report.reason + ").")
     case .refused: throw ReplyClientError.refused("Recording refused (" + report.reason + ").")
-    case .started, .publishing:
+    case .requested, .started, .publishing:
         throw ReplyClientError.failed("Recording outcome unknown. Check the daemon's audit log.")
     }
 }
@@ -1006,7 +1006,8 @@ private final class ReplyTransaction: Sendable {
                 guard let report = try? JSONDecoder().decode(LocalReplyResponse.self, from: response[..<newline]) else {
                     throw ReplyClientError.failed("malformed response")
                 }
-                if expectsClipStart, !started, report.ownerClip?.phase == .started {
+                if expectsClipStart, !started, let phase = report.ownerClip?.phase,
+                   phase == .requested || phase == .started {
                     started = true
                     response.removeSubrange(...newline)
                     continue
