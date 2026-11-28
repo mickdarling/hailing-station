@@ -1,8 +1,6 @@
 import HailCore
 import SwiftUI
-#if os(iOS)
-import UIKit
-#elseif os(macOS)
+#if os(macOS)
 import AppKit
 #endif
 
@@ -17,8 +15,10 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
     @ViewBuilder let inspector: () -> Inspector
     @ViewBuilder let dock: (StationSection) -> Dock
     #if os(iOS)
+    @State private var detailPath: [ShellDetailRoute] = []
     @Environment(\.horizontalSizeClass) private var sizeClass
     private var isCollapsed: Bool { sizeClass == .compact }
+    private var showsCompactSidebar: Bool { idiom == .pad && isCollapsed && state.compactColumn == .sidebar }
     #else
     @State private var detailPath: [ShellTool] = []
     private var isCollapsed: Bool { false }
@@ -28,18 +28,10 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
         arrangement
             #if os(iOS)
             .overlayPreferenceValue(StationSlotKey.self) { slot in
-                GeometryReader { proxy in
-                    let frame = slot.map { proxy[$0] }
-                    let hidden = frame == nil
-                    page(.station)
-                        .environment(\.stationAccessibilityHidden, hidden)
-                        .frame(width: frame?.width ?? 0, height: frame?.height ?? 0)
-                        .position(x: frame?.midX ?? 0, y: frame?.midY ?? 0)
-                        .stationCollapsed(hidden)
-                        .onChange(of: hidden) { UIAccessibility.post(notification: .layoutChanged, argument: nil) }
-                }
-                .allowsHitTesting(slot != nil)
+                // The collapsed split view can retain the detail's anchor behind its sidebar.
+                StationSlotOverlay(slot: showsCompactSidebar ? nil : slot, content: stationPage)
             }
+            .onChange(of: state.section) { detailPath.removeAll() }
             #endif
             .tint(palette[.brand])
             .foregroundStyle(palette[.textPrimary], palette[.textSecondary])
@@ -48,25 +40,39 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
 
     @ViewBuilder private var arrangement: some View {
         switch state.layout(for: idiom) {
-        case .split(let sidebarVisible): split(sidebarVisible: sidebarVisible)
+        case .split(let sidebarVisible):
+            #if os(iOS)
+            VStack(spacing: 0) {
+                split(sidebarVisible: sidebarVisible)
+                // The collapsed split view owns its navigation bar and pushes. Tabs stay outside that stack.
+                if isCollapsed && !showsCompactSidebar && !state.fullConversation { tabBar }
+            }
+            #else
+            split(sidebarVisible: sidebarVisible)
+            #endif
         #if os(iOS)
-        case .tabs: pages.inspector(isPresented: inspectorPresented) { inspector() }
+        case .tabs(let tabBarVisible):
+            VStack(spacing: 0) {
+                // The overlaid Station stack is clipped to its slot. Paint behind it up to the status bar.
+                pages.background(state.section == .station ? palette[.elevatedSurface] : .clear,
+                                 ignoresSafeAreaEdges: .top)
+                if tabBarVisible { tabBar }
+            }
+            .inspector(isPresented: inspectorPresented) { inspector() }
         #else
         case .tabs: pages
         #endif
         }
     }
+}
 
+extension StationNavigationShell {
     private func split(sidebarVisible: Bool) -> some View {
-        let toggle = ToolbarItem(placement: .navigation) {
-            Button(sidebarVisible ? "Hide Sidebar" : "Show Sidebar", systemImage: "sidebar.left") {
-                send(.setSidebarHidden(sidebarVisible))
-            }
-            .accessibilityIdentifier("shell.sidebar.toggle")
-        }
+        let toggle = ShellSidebarToggle(visible: sidebarVisible) { send(.setSidebarHidden(sidebarVisible)) }
         let column = pages
             #if os(iOS)
             .toolbar { if !isCollapsed { toggle } }
+            .environment(\.shellSidebarToggle, isCollapsed ? nil : toggle)
             #endif
         return NavigationSplitView(columnVisibility: columnVisibility(sidebarVisible),
                                    preferredCompactColumn: compactColumn) {
@@ -76,10 +82,15 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
                 .background(palette[.sidebar])
                 .navigationTitle(isCollapsed ? "Hailing Station" : "")
                 .navigationSplitViewColumnWidth(min: 180, ideal: 215, max: 260)
+                .onAppear {
+                    // A nested pop can consume SwiftUI's compact-column update before this root appears.
+                    if isCollapsed { send(.setCompactColumn(.sidebar)) }
+                }
+                #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
+                .overlay(alignment: .bottomLeading) { StationSidebarStateFixture() }
+                #endif
         } detail: {
-            if idiom == .mac, Inspector.self == EmptyView.self {
-                column
-            } else {
+            if Inspector.self == EmptyView.self { column } else {
                 column.inspector(isPresented: inspectorPresented) {
                     inspector().inspectorColumnWidth(min: 240, ideal: 275, max: 340)
                 }
@@ -125,42 +136,31 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
     }
     #else
     private var pages: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                if state.section == .station {
-                    // The slot starts below the iPad split view's Back and sidebar controls (#1148).
-                    Color.clear
-                        .anchorPreference(key: StationSlotKey.self, value: .bounds) { $0 }
-                        .navigationTitle(StationSection.station.title)
-                        .accessibilityHidden(true)
-                } else {
-                    page(state.section).id(state.section)
-                }
-            }
-            // The overlaid Station stack is clipped to its slot. Paint behind it up to the status bar.
-            .background(idiom == .phone && state.section == .station ? palette[.elevatedSurface] : .clear,
-                        ignoresSafeAreaEdges: .top)
-            if idiom == .phone && !state.fullConversation {
-                StationTabBar(selection: state.section) { send(.select($0)) }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background(palette[.elevatedSurface], ignoresSafeAreaEdges: .bottom)
+        NavigationStack(path: $detailPath) {
+            if state.section == .station {
+                StationSlot().toolbar(idiom == .phone ? .hidden : .automatic, for: .navigationBar)
+            } else {
+                detail(state.section).scrollContentBackground(.hidden).background(palette[.surface])
             }
         }
     }
 
-    @ViewBuilder private func page(_ section: StationSection) -> some View {
-        let stack = NavigationStack {
-            if section == .station {
-                detail(section).stationHiddenNavigationBar().stationAccessibilityScope()
-            } else {
-                detail(section).scrollContentBackground(.hidden).background(palette[.surface])
-            }
+    private var tabBar: some View {
+        StationTabBar(selection: state.section) { next in
+            detailPath.removeAll()
+            send(.select(next))
         }
-        if Dock.self == EmptyView.self {
-            stack
-        } else {
+        .fixedSize(horizontal: false, vertical: true)
+        .background(palette[.elevatedSurface], ignoresSafeAreaEdges: .bottom)
+    }
+
+    @ViewBuilder private var stationPage: some View {
+        let stack = NavigationStack {
+            detail(.station).stationHiddenNavigationBar().stationAccessibilityScope()
+        }
+        if Dock.self == EmptyView.self { stack } else {
             // SwiftUI hosts the inset separately from the root (#1183).
-            stack.safeAreaInset(edge: .bottom, spacing: 0) { dock(section).stationAccessibilityScope() }
+            stack.safeAreaInset(edge: .bottom, spacing: 0) { dock(.station).stationAccessibilityScope() }
         }
     }
     #endif
@@ -168,13 +168,17 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
 
 private extension StationNavigationShell {
     var sectionSelection: Binding<StationSection?> {
-        Binding(get: { state.sidebarSelection(collapsed: isCollapsed) }, set: { next in
+        // A selected row can keep the detail on the collapsed stack after native Back.
+        // In compact width, let the preferred column alone drive sidebar/detail navigation.
+        Binding(get: { isCollapsed ? nil : state.section }, set: { next in
             if let next { send(.select(next)) }
         })
     }
 
     var compactColumn: Binding<NavigationSplitViewColumn> {
         Binding(get: { state.compactColumn == .sidebar ? .sidebar : .detail }, set: { column in
+            // SwiftUI also reports .sidebar while popping a tool back to its detail root.
+            if isCollapsed && column == .sidebar && !detailPath.isEmpty { return }
             send(.setCompactColumn(column == .sidebar ? .sidebar : .detail))
         })
     }
@@ -189,12 +193,5 @@ private extension StationNavigationShell {
         Binding(get: { sidebarVisible ? .all : .detailOnly }, set: { visibility in
             send(.setSidebarHidden(visibility == .detailOnly))
         })
-    }
-}
-
-private struct StationSlotKey: PreferenceKey {
-    static let defaultValue: Anchor<CGRect>? = nil
-    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-        value = value ?? nextValue()
     }
 }

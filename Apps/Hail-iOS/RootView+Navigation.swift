@@ -113,6 +113,8 @@ private struct ShellToolList<Destination: View>: View {
     @ViewBuilder let destination: (ShellTool) -> Destination
     #if os(macOS)
     @Environment(\.shellDetailPath) private var path
+    #else
+    @Environment(\.shellSidebarToggle) private var sidebarToggle
     #endif
 
     var body: some View {
@@ -143,6 +145,15 @@ private struct ShellToolList<Destination: View>: View {
                 ScrollView { destination(tool) }
             }
         }
+        #else
+        .navigationDestination(for: ShellDetailRoute.self) { route in
+            switch route {
+            case .tool(let tool):
+                destination(tool).toolbar { if let sidebarToggle { sidebarToggle } }
+            case .appearance:
+                PushedAppearanceSettings()
+            }
+        }
         #endif
     }
 
@@ -156,7 +167,7 @@ private struct ShellToolList<Destination: View>: View {
         }
         .buttonStyle(.plain)
         #else
-        let link = NavigationLink { destination(tool) } label: {
+        let link = NavigationLink(value: ShellDetailRoute.tool(tool)) {
             // UIKit exposes the title as a separate child of the actionable row.
             Label { Text(title).accessibilityIdentifier("\(identifier).title") } icon: { Image(systemName: symbol) }
         }
@@ -186,14 +197,4 @@ extension EnvironmentValues {
 
 extension Text {
     func classicTranscriptFont(_ override: Font?) -> Text { override.map { font($0) } ?? self }
-}
-
-/// Reuses the window-owned presenter added by #1281, outside the hidden station's navigation stack.
-private struct ShellAppearanceEntry: View {
-    @Environment(\.appearanceSettingsPresented) private var isPresented
-
-    var body: some View {
-        Button("Appearance", systemImage: "textformat.size") { isPresented.wrappedValue = true }
-            .accessibilityIdentifier("station.settings.appearance")
-    }
 }
