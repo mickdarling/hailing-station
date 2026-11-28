@@ -1754,12 +1754,10 @@ extension AmbientRightyoRouter {
                 notices.acknowledgement?.cancel()
             }
         }
-        let sessionChange = configuration.target == nil
-            ? destination.policyGeneration != nil : destination.target == configuration.target
         return AmbientListenerDispatcher(listener: listener, audit: configuration.audit, selection: selection,
                                          streamTarget: destination.target, refusalNotices: notices,
                                          binding: destination.binding, policyGeneration: destination.policyGeneration,
-                                         bindingChanged: sessionChange ? bindingChanged : nil)
+                                         bindingChanged: destination.policyGeneration != nil ? bindingChanged : nil)
     }
 
     private func voiceRouting(_ listener: WebSocketListener) -> RightyoVoiceRouting? {
