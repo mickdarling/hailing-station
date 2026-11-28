@@ -20,21 +20,27 @@ import Testing
         fixture.clock.advance(by: .milliseconds(300))
         let blocked = BlockedObservation.start(on: guarder)
         defer { blocked.resume.signal() }
-        try #require(await blocked.read.wait())
+        try #require(await blocked.read.wait(), "read observation authorization")
         fixture.privacy = true
         fixture.ambient = false
         fixture.window = nil
         authorization.withLock { $0 = fixture.input }
         guarder.segmentOnsetGate.closeWindow()
-        guarder.stopSegmentOnset()
-        if replace {
-            guarder.configureSegmentOnset(input: { authorization.withLock { $0 } }, onOnset: {
-                calls.withLock { $0 += 1 }
-            })
-        }
+        let tapUpdated = OnsetSignal()
+        Thread {
+            guarder.stopSegmentOnset()
+            if replace {
+                guarder.configureSegmentOnset(input: { authorization.withLock { $0 } }, onOnset: {
+                    calls.withLock { $0 += 1 }
+                })
+            }
+            tapUpdated.signal()
+        }.start()
+        try #require(await tapUpdated.wait(), "stop or replace the tap while the authorization observer is parked")
         let before = guarder.segmentOnsetGate.diagnostics
         blocked.resume.signal()
-        try #require(await blocked.done.wait())
+        try #require(await blocked.done.wait(), "finish the released observation")
+        #expect(!blocked.resume.timedOut, "stopSegmentOnset() while the authorization observer is parked")
         let after = guarder.segmentOnsetGate.diagnostics
         #expect(after.levels.counts == before.levels.counts)
         #expect(after.floors.counts == before.floors.counts)
@@ -45,15 +51,14 @@ import Testing
     @Test func stopWaitsForAnAlreadyRunningCallback() async throws {
         let fixture = OnsetFixture()
         let guarder = fixture.guarder
-        let input = fixture.input
         let entered = OnsetSignal()
-        let release = DispatchSemaphore(value: 0)
+        let release = OnsetRelease()
         let observed = OnsetSignal()
         let stopping = OnsetSignal()
         let stopped = OnsetSignal()
         let stopReturned = DispatchSemaphore(value: 0)
         let completion = Mutex((callback: false, atStop: false))
-        guarder.configureSegmentOnset(input: { input }, onOnset: {
+        guarder.configureSegmentOnset(input: { [input = fixture.input] in input }, onOnset: {
             entered.signal()
             release.wait()
             completion.withLock { $0.callback = true }
@@ -69,7 +74,7 @@ import Testing
             guarder.observeSegmentOnset(buffer)
         }.start()
         defer { release.signal() }
-        try #require(await entered.wait())
+        try #require(await entered.wait(), "enter the onset callback")
         Thread {
             stopping.signal()
             guarder.stopSegmentOnset()
@@ -77,13 +82,14 @@ import Testing
             stopReturned.signal()
             stopped.signal()
         }.start()
-        try #require(await stopping.wait())
+        try #require(await stopping.wait(), "start stopSegmentOnset() during the callback")
         #expect(await waitForStopReturn(stopReturned) == .timedOut)
         release.signal()
-        try #require(await stopped.wait())
+        try #require(await stopped.wait(), "finish stopSegmentOnset() after callback release")
         #expect(completion.withLock { $0.atStop }, "stop returned before the callback completed")
         #expect(completion.withLock { $0.callback })
-        try #require(await observed.wait())
+        try #require(await observed.wait(), "finish the observation after callback release")
+        #expect(!release.timedOut, "release the running onset callback")
         #expect(guarder.segmentOnsetGate.diagnostics.onsets == 1)
     }
 }
@@ -91,7 +97,7 @@ import Testing
 /// An observation of 300 ms at −20 dBFS that blocks just after reading authorization until `resume` is signalled.
 private struct BlockedObservation {
     let read = OnsetSignal()
-    let resume = DispatchSemaphore(value: 0)
+    let resume = OnsetRelease()
     let done = OnsetSignal()
 
     static func start(on guarder: AmbientReplyEchoGuard) -> Self {
@@ -105,6 +111,21 @@ private struct BlockedObservation {
             })
         }.start()
         return blocked
+    }
+}
+
+/// The observer can let go of the tap independently when stop is stuck acquiring its lock.
+private final class OnsetRelease: Sendable {
+    private let release = DispatchSemaphore(value: 0)
+    private let expired = Mutex(false)
+
+    var timedOut: Bool { expired.withLock { $0 } }
+
+    func signal() { release.signal() }
+
+    func wait() {
+        let timedOut = release.wait(timeout: .now() + .seconds(15)) == .timedOut
+        expired.withLock { $0 = timedOut }
     }
 }
 

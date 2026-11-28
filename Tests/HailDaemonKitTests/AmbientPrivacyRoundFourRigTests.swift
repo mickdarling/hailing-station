@@ -29,14 +29,23 @@ import Testing
                                     clips: AmbientDuckModeTests.clips, confirmTimeout: 6,
                                     privacyClock: timeline.deadlines, onEvent: timeline.record)
         defer { rig.close() }
-        try await timeline.opened.wait()
+        let connection = try await timeline.opened.wait()
         #expect(rig.details("ambient_duck").count == 1)
         try await timeline.waitingForEntry.wait()
-        let entered = timeline.clock.now
+        let router = rig.env.router
+        let (originalRun, originalEntry) = router.state.withLock { ($0.active?.run, $0.privacy[connection]?.last) }
+        let entryID = try #require(originalEntry, "the original privacy entry is open")
         timeline.clock.advance(by: .seconds(4))
-        #expect(await rig.env.router.reload() == .reloaded)
-        #expect(entered.duration(to: timeline.clock.now) < .seconds(6), "the reload must land inside the entry's bound")
+        #expect(await router.reload() == .reloaded)
         timeline.clock.advance(by: .milliseconds(2_500))
+        let registration = router.state.withLock { state -> (entryOpened: Double, childJoined: Double)? in
+            guard let active = state.active, active.run != originalRun,
+                  let entry = state.privacy[connection]?.entries[entryID],
+                  let member = entry.members.first(where: { $0.child === active.pipeline }) else { return nil }
+            return (entry.opened, member.opened)
+        }
+        let recorded = try #require(registration, "the replacement registered with the original privacy entry")
+        #expect(recorded.childJoined < recorded.entryOpened + 6, "the replacement registered before the entry bound")
         try await timeline.waitingForReplacement.wait()
         #expect(rig.details("ambient_duck_confirmed").isEmpty)
         FileManager.default.createFile(atPath: rig.fake.directory.appendingPathComponent("go2").path, contents: nil)
@@ -106,7 +115,7 @@ import Testing
 private final class PrivacyReloadTimeline: Sendable {
     private enum Failure: Error { case earlyConfirmation }
     let clock = ProgressTestClock()
-    let opened = SelectionPreflightSignal<Void>(), confirmed = SelectionPreflightSignal<Void>()
+    let opened = SelectionPreflightSignal<UUID>(), confirmed = SelectionPreflightSignal<Void>()
     let waitingForEntry = SelectionPreflightSignal<Void>(), waitingForReplacement = SelectionPreflightSignal<Void>()
 
     var deadlines: AmbientPrivacyClock {
@@ -124,7 +133,7 @@ private final class PrivacyReloadTimeline: Sendable {
     }
 
     func record(_ event: WebSocketListenerEvent) {
-        if event.event == "ambient_duck" { opened.finish(.success(())) }
+        if event.event == "ambient_duck", let connection = event.sessionID { opened.finish(.success(connection)) }
         if event.event == "ambient_duck_confirmed" {
             confirmed.finish(.success(()))
             waitingForEntry.finish(.failure(Failure.earlyConfirmation))

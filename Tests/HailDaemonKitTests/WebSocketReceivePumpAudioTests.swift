@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 import HailProtocol
 import Synchronization
@@ -41,8 +42,8 @@ extension WebSocketReceivePumpTests {
         #expect(rig.drops.ranges.flatMap { Array($0) } == Array(1...5))
         #expect(delivered.withLock { $0.isEmpty })
         if closeDuringStall {
-            rig.transport.deliver(.terminal("peer closed"))
-            #expect(try await rig.ended.wait() == "peer closed")
+            try await park.deliverPeerClose(through: rig.transport)
+            #expect(try await rig.ended.wait("peer close termination") == "peer closed")
             #expect(rig.lifecycle.isRetired)
         }
         park.release.finish(.success(()))
@@ -100,9 +101,38 @@ extension WebSocketReceivePumpTests {
 struct PumpAudioPark: Sendable {
     let entered = SelectionPreflightSignal<Void>()
     let release = SelectionPreflightSignal<Void>()
+    private let blockedStep = Mutex("audio dispatch release")
+
+    fileprivate func deliverPeerClose(through transport: PumpTransport) async throws {
+        let step = "peer close delivery while audio dispatch is parked"
+        blockedStep.withLock { $0 = step }
+        let returned = SelectionPreflightSignal<Void>()
+        // A synchronous join must also leave the cooperative executor free to resume the released worker.
+        Thread {
+            transport.deliver(.terminal("peer closed"))
+            returned.finish(.success(()))
+        }.start()
+        try await returned.wait(step, timeout: .seconds(15))
+    }
+
     func wait() async {
+        // Terminal delivery can be waiting for this worker. The timer must run independently of both.
+        let timer = DispatchSource.makeTimerSource()
+        timer.schedule(deadline: .now() + .seconds(15))
+        timer.setEventHandler {
+            let step = blockedStep.withLock { $0 }
+            release.finish(.failure(SelectionPreflightWaitError.deadline(step)))
+        }
+        timer.activate()
+        defer { timer.cancel() }
         entered.finish(.success(()))
-        _ = try? await release.wait()
+        do {
+            try await release.wait()
+        } catch let error as SelectionPreflightWaitError {
+            Issue.record("Receive pump blocked: \(error)")
+        } catch {
+            return
+        }
     }
 }
 
