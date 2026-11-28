@@ -37,20 +37,23 @@ Run before pushing:
 scripts/verify.sh all
 ```
 
-On pull requests and pushes to main, the required CI `gate` includes the `simulator` job.
-It runs `scripts/verify.sh sim smoke` followed by `scripts/verify.sh mac`.
+The required CI `gate` includes the `simulator` job when its inputs change in a pull request
+and on every push to main. The job runs `scripts/verify.sh mac` and `scripts/verify.sh sim smoke`.
 The smoke gate requires both of these existing `Hail-iOSUITests` cases to pass on each simulator:
 
 - `ShellWindowStationScreenTests/testOnboarding`
 - `ShellWindowUITests/testRedesignedConversationHasNoTextSizeControl`
 
 `ShellWindowUITests/testStationControlsOpenDestinationPickerAndDevices` stays in the full
-suite. It is excluded from required smoke pending `#TBD-1492-01` because the iPhone Devices
-screen's Mac Setup button did not become hittable within the assertion deadline, and the
-iPad case reached the two-minute execution limit in the shared-lane baseline run.
+suite. In the shared-lane baseline, the iPhone Devices screen's Mac Setup button stayed
+unhittable past the assertion deadline, matching the symptom recorded in [#1437]. The iPad
+case reached the two-minute execution limit and remains open under [#1492]'s full-suite
+acceptance criteria.
 
 `scripts/verify.sh sim` runs the smoke UI subset by default. Nightly CI and the explicit local
-command below run the full UI suite. Use the full Xcode toolchain and unconfigured iOS 26
+command below run the full UI suite, which requires at least one passing case on each device
+and allows device-specific skips. The nightly `gate` also requires the macOS build and the
+other CI jobs to succeed. Use the full Xcode toolchain and unconfigured iOS 26
 simulators. The defaults are iPhone 17 and iPad (A16).
 Set `HAIL_UI_IPHONE_SIMULATOR` and `HAIL_UI_IPAD_SIMULATOR` to use other simulator names.
 For concurrent local runs, set `HAIL_UI_IPHONE_UDID` and `HAIL_UI_IPAD_UDID` to dedicated
@@ -63,6 +66,9 @@ scripts/verify.sh sim full
 Each invocation builds once and runs the UI tests serially on the two simulators. XCTest streams
 case starts and results and gives each case a 120-second execution allowance. Xcode saves separate
 `.xcresult` bundles under `.build/verify-ios` by default and prints their directory at the end.
+
+[#1437]: https://github.com/mickdarling/hailing-station/issues/1437
+[#1492]: https://github.com/mickdarling/hailing-station/issues/1492
 
 Never commit credentials, Apple signing material, device identifiers, private network information, captured media, transcripts, generated Xcode projects, or local configuration.
 
