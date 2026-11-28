@@ -16,6 +16,23 @@ struct StationTranscriptStyleTests {
         #expect(actual == expected)
     }
 
+    @Test func stationMarkdownScalesWithTheWindowAppearancePreference() throws {
+        _ = NSApplication.shared
+        let suite = "station-markdown-size-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preference = ConversationAppearancePreferences(defaults: defaults, platform: .mac)
+        let source = "## Heading\n\nA synthetic message with several words.\n\n```\ncode\n```"
+        func height() -> CGFloat {
+            let view = ReplyMetadataView(source: source, blocks: MessageMarkdown.blocks(source), presentation: .message)
+                .environment(preference).frame(width: 180).fixedSize(horizontal: false, vertical: true)
+            return NSHostingView(rootView: view).fittingSize.height
+        }
+        let before = height()
+        preference.apply(.larger)
+        #expect(height() > before)
+    }
+
     @Test func redesignedRowsKeepTheirBaseStylesWithANondefaultClassicScale() {
         _ = NSApplication.shared
         let text = "A synthetic paragraph with enough words to wrap in the transcript."

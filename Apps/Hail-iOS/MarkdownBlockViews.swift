@@ -3,8 +3,12 @@ import SwiftUI
 
 extension View {
     @ViewBuilder
-    func transcriptBlockFont(_ classic: TranscriptDetailFont.Style, base: Font, redesigned: Bool) -> some View {
-        if redesigned { font(base) } else { modifier(TranscriptDetailFont(classic)) }
+    func transcriptCodeFont(redesigned: Bool) -> some View {
+        if redesigned {
+            stationTranscriptFont(.footnote, style: .footnote) { $0.monospaced() }
+        } else {
+            modifier(TranscriptDetailFont(.code))
+        }
     }
 }
 
@@ -19,7 +23,7 @@ struct CodeBlockView: View {
     var body: some View {
         ScrollView(.horizontal) {
             Text(verbatim: code)
-                .transcriptBlockFont(.code, base: .footnote.monospaced(), redesigned: redesigned)
+                .transcriptCodeFont(redesigned: redesigned)
                 .foregroundStyle(palette.map { AnyShapeStyle($0[.textPrimary]) } ?? AnyShapeStyle(.primary))
                 .textSelection(.enabled)
                 .fixedSize(horizontal: true, vertical: false)
@@ -40,6 +44,7 @@ struct CodeBlockView: View {
 /// clips a column. Each row is one VoiceOver element that names its columns.
 struct MarkdownTableView: View {
     let table: MarkdownTable
+    let redesigned: Bool
     @Environment(\.activeStationPalette) private var palette
 
     var body: some View {
@@ -50,7 +55,7 @@ struct MarkdownTableView: View {
             }
             if table.truncated {
                 Text("Table shortened. Show Raw Text for all of it.")
-                    .font(.caption2)
+                    .stationTranscriptFont(.caption2, style: .caption2, scaleWithAppearance: redesigned)
             }
         }
     }

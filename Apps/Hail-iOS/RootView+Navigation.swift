@@ -72,7 +72,8 @@ extension StationRootView {
         switch section {
         case .station:
             // The station's tool links can only select their section, keeping pushes out of the hidden station.
-            content.environment(\.stationSectionOpener, StationSectionOpener { navigation.apply(.select($0)) })
+            content.modifier(ClassicTranscriptSizing())
+                .environment(\.stationSectionOpener, StationSectionOpener { navigation.apply(.select($0)) })
         case .sessions:
             StationSessionsDetail(destinations: availableDestinations, confirmed: confirmed,
                                   listening: confirmedListeningActivity, conversation: connections.conversation,
@@ -177,18 +178,18 @@ private struct ShellToolList<Destination: View>: View {
 }
 
 extension EnvironmentValues {
-    func transcriptFont(_ base: Font, style: TranscriptPlatformFont.TextStyle,
+    func transcriptFont(_ base: Font, style: TranscriptPlatformFont.TextStyle, scale: CGFloat? = nil,
                         formatted: (Font) -> Font = { $0 }) -> Font {
-        guard classicTranscriptScale != 1 else { return formatted(base) }
-        if #available(iOS 26, macOS 26, *) { return formatted(base).scaled(by: classicTranscriptScale) }
+        let scale = scale ?? classicTranscriptScale
+        guard scale != 1 else { return formatted(base) }
+        if #available(iOS 26, macOS 26, *) { return formatted(base).scaled(by: scale) }
         #if os(macOS)
         let native = NSFont.preferredFont(forTextStyle: style, options: [:])
         #else
         let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
         let native = UIFont.preferredFont(forTextStyle: style, compatibleWith: traits)
         #endif
-        let points = native.pointSize * classicTranscriptScale
-        return formatted(Font(CTFontCreateCopyWithAttributes(native as CTFont, points, nil, nil)))
+        return formatted(Font(CTFontCreateCopyWithAttributes(native as CTFont, native.pointSize * scale, nil, nil)))
     }
     var classicNoticeFont: Font { transcriptFont(.footnote, style: .footnote) }
     var classicPasteFont: Font { transcriptFont(.callout, style: .callout) { $0.monospaced() } }
