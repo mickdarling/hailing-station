@@ -16,13 +16,17 @@ enum TerminalInstallIdentity {
     }
 
     private static var query: [String: Any] {
-        [
+        var attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Bundle.main.bundleIdentifier ?? "hailing-station",
-            kSecAttrAccount as String: "terminal-install-id.v2",
-            kSecUseDataProtectionKeychain as String: true,
-            kSecAttrSynchronizable as String: false
+            kSecAttrAccount as String: "terminal-install-id.v2"
         ]
+        // Direct Mac builds lack the entitlement for the data protection keychain.
+        #if !os(macOS)
+        attributes[kSecUseDataProtectionKeychain as String] = true
+        #endif
+        attributes[kSecAttrSynchronizable as String] = false
+        return attributes
     }
 
     private static func read() -> UUID? {
@@ -37,7 +41,9 @@ enum TerminalInstallIdentity {
 
     private static func add(_ id: UUID) -> Bool {
         var item = query
+        #if !os(macOS)
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
         item[kSecValueData as String] = Data(id.uuidString.utf8)
         return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
     }
