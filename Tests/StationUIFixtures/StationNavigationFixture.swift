@@ -1,8 +1,7 @@
 #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
 import SwiftUI
 
-/// Observable view-local state within the sidebar for the regular-width section switching test.
-struct StationSidebarStateFixture: View {
+struct StationSidebarFixture: View {
     @State private var mount = UUID()
 
     var body: some View {
@@ -11,6 +10,12 @@ struct StationSidebarStateFixture: View {
                 .accessibilityLabel("Sidebar view state")
                 .accessibilityValue(mount.uuidString)
                 .accessibilityIdentifier("fixture.sidebar-state")
+        }
+        if ProcessInfo.processInfo.arguments.contains("-measure-sidebar-column") {
+            // The overlay spans the same primary column width as the sidebar background.
+            Color.clear.frame(maxWidth: .infinity).frame(height: 1).accessibilityElement()
+                .accessibilityLabel("Sidebar column")
+                .accessibilityIdentifier("fixture.sidebar-column")
         }
     }
 }

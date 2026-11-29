@@ -94,7 +94,7 @@ extension StationNavigationShell {
                     if isCollapsed { send(.setCompactColumn(.sidebar)) }
                 }
                 #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
-                .overlay(alignment: .bottomLeading) { StationSidebarStateFixture() }
+                .overlay(alignment: .bottomLeading) { StationSidebarFixture() }
                 #endif
         } detail: {
             if Inspector.self == EmptyView.self { column } else {

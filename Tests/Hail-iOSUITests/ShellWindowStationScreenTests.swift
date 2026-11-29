@@ -31,7 +31,8 @@ final class ShellWindowStationScreenTests: XCTestCase, ShellWindowUITestSupport 
 @MainActor
 extension ShellWindowStationScreenTests {
     func testSessionsDetailFollowsConfirmedDestination() {
-        let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "destinations"])
+        let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "destinations",
+                                                                "-measure-sidebar-column"])
         choose("sessions", in: app)
         let list = element("shell.sessions.list", in: stationWindow(in: app))
         let studio = sessionRow("ui-test-seed", in: list)
@@ -51,7 +52,7 @@ extension ShellWindowStationScreenTests {
         choose("sessions", in: app)
         assertRow(annex, contains: "Selected")
         assertRow(studio, excludes: "Selected")
-        assertSidebar("Annex Mac", beside: [studio, annex], in: app)
+        assertSidebar("Annex Mac", beside: [studio, annex], in: app, logEdges: true)
         choose("station", in: app)
         let picker = destinationPicker(in: app)
         assertConfirmed(host: "Annex Mac", on: picker)
