@@ -64,15 +64,29 @@ final class ShellWindowStationStateScreenshotTests: XCTestCase, ShellWindowUITes
         XCTAssertTrue(element("station.paste", in: app).waitForNonExistence(timeout: 5))
         activate(element("station.chat-expand", in: app))
         activate(element("station.chat-expand", in: app))
-        activate(element("station.voice-dock.more", in: app))
-        activate(element("station.voice-dock.routes", in: app))
-        let routes = element("settings.audio.overview", in: app)
-        XCTAssertTrue(routes.waitForExistence(timeout: 5))
-        activateButton("Done", in: app.buttons)
-        XCTAssertTrue(routes.waitForNonExistence(timeout: 5))
+        assertDockRoutes(in: app)
         activate(element("station.voice-dock.more", in: app))
         activateListeningMenuItem(in: app)
         XCTAssertTrue(element("station.rail.detail", in: app).waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    private func assertDockRoutes(in app: XCUIApplication) {
+        activate(element("station.voice-dock.more", in: app))
+        activate(element("station.voice-dock.routes", in: app))
+        #if os(iOS)
+        // #1454, 2026-11-27 owner decision: the dock goes directly to the microphone and output picker.
+        let routes = app.navigationBars["Audio routes"]
+        XCTAssertTrue(routes.waitForExistence(timeout: 5))
+        waitUntilHittable(element("audio-routes.microphone", in: app))
+        waitUntilHittable(app.staticTexts["Output"])
+        XCTAssertFalse(element("settings.audio.overview", in: app).exists)
+        #else
+        let routes = element("settings.audio.overview", in: app)
+        XCTAssertTrue(routes.waitForExistence(timeout: 5))
+        #endif
+        activateButton("Done", in: app.buttons)
+        XCTAssertTrue(routes.waitForNonExistence(timeout: 5))
     }
 
     @MainActor
@@ -123,13 +137,13 @@ final class ShellWindowStationStateScreenshotTests: XCTestCase, ShellWindowUITes
 }
 
 @MainActor
-private extension ShellWindowStationStateScreenshotTests {
+extension ShellWindowStationStateScreenshotTests {
     func seeded(_ state: String) -> XCUIApplication {
         launchStation(shellEnabled: true, arguments: ["-seed-station-screen", state, "-seed-conversation", "4"],
                       fixtureAppearance: .light)
     }
 
-    func activateListeningMenuItem(in app: XCUIApplication) {
+    private func activateListeningMenuItem(in app: XCUIApplication) {
         let item = element("station.voice-dock.listening", in: app)
         #if os(iOS)
         if device == "ipad" {

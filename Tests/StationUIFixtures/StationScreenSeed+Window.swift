@@ -17,7 +17,13 @@ extension StationScreenSeed {
     }
 
     @MainActor func resources() -> StationResources {
-        StationResources(connections: HostConnectionStore(connector: StationSeedConnector()))
+        let connections = HostConnectionStore(connector: StationSeedConnector())
+        switch self {
+        case .replayable, .captureSuppressed:
+            return StationResources(connections: connections, player: StationSeedPlayer())
+        default:
+            return StationResources(connections: connections)
+        }
     }
 
     @MainActor func prepare(_ store: HostConnectionStore) async {
@@ -27,6 +33,11 @@ extension StationScreenSeed {
         }
         await store.upsert(endpoint)
         if self != .offline { await store.connect(endpoint.id) }
+        if self == .destinations,
+           let annex = try? HostEndpoint(id: "annex", name: "Annex Mac", url: url.appendingPathComponent("annex")) {
+            await store.upsert(annex)
+            await store.connect(annex.id)
+        }
     }
 
     @MainActor func finishThread(in store: HostConnectionStore, playback: ReplyPlaybackController) {
@@ -38,7 +49,8 @@ extension StationScreenSeed {
                               payload: .control(.error(code: .voiceRouteRefused,
                                                        message: "The session refused the request.", turn: nil)))
             store.ingestForUITesting(HostReplyEvent(endpointID: host, frame: frame))
-        case .held:
+        case .held, .replayable, .captureSuppressed:
+            if self != .held { seedReplayAudio(in: playback) }
             let reply = ReplyDescriptor(id: UUID(), hostID: host, targetID: target)
             let frame = Frame(timestamp: 1, target: target, source: target,
                               payload: .text(TextPayload(text: "The reply text is available.", isFinal: true,
@@ -47,9 +59,39 @@ extension StationScreenSeed {
             store.ingestForUITesting(event)
             playback.ingest(event)
             playback.togglePause()
-        case .ready, .offline: break
+            if self == .captureSuppressed { playback.beginCaptureSuppression() }
+        case .ready, .offline, .destinations: break
         }
     }
+
+    /// The selected thread has only text. Replay belongs to the last spoken reply, from a different session.
+    @MainActor private func seedReplayAudio(in playback: ReplyPlaybackController) {
+        let host = StationUITestSeed.hostID
+        let reply = ReplyDescriptor(id: UUID(), hostID: host, targetID: "other-session", audioStreamID: UUID())
+        let audio = AudioPayload(codec: .pcm16, sampleRate: 24_000, channels: 1, sequence: 0,
+                                 streamID: reply.audioStreamID, bytes: Data([0, 0]), reply: reply)
+        let frame = Frame(timestamp: 1, target: reply.targetID, source: host, payload: .audio(audio))
+        playback.ingest(HostReplyEvent(endpointID: host, frame: frame))
+    }
+}
+
+/// Accept a replay only when it replaces the queue with the fixture's original buffers.
+@MainActor
+private final class StationSeedPlayer: ReplyAudioPlaying {
+    private var scheduled: [AudioPayload] = []
+
+    func schedule(_ payload: AudioPayload, onPlayed: (@MainActor @Sendable () -> Void)?) {
+        scheduled.append(payload)
+        Task { onPlayed?() }
+    }
+    func replaceQueue(with payloads: [AudioPayload], onPlayed: (@MainActor @Sendable () -> Void)?) throws {
+        guard !scheduled.isEmpty, payloads == scheduled else { throw ReplyAudioPlayerError.invalidBuffer }
+        Task { onPlayed?() }
+    }
+    func cancel() {}
+    func pause() {}
+    func resume() {}
+    func setMuted(_ muted: Bool) {}
 }
 
 private struct StationSeedConnector: WebSocketConnecting {
@@ -76,7 +118,10 @@ private actor StationSeedSocket: WebSocketTransport {
                                         capabilities: ["select_target", PastedText.capability],
                                         deviceName: "Studio Mac"))
         case .listTargets:
-            response = .targets([TargetInfo(id: "tmux:ui-test-seed", kind: "tmux", name: "Workbench", alive: true)])
+            response = .targets([
+                TargetInfo(id: "tmux:ui-test-seed", kind: "tmux", name: "Workbench", alive: true),
+                TargetInfo(id: "tmux:archive", kind: "tmux", name: "Archive", alive: false)
+            ])
         case .ping(let nonce): response = .pong(nonce: nonce)
         case .select(let target) where target == "tmux:ui-test-seed": return
         default: throw HostConnectionFailure.notReady

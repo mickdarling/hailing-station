@@ -9,11 +9,12 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
     @ViewBuilder let header: () -> Header
     @ViewBuilder let listening: (TalkCapturePhase?, Binding<Bool>) -> Listening
     @ViewBuilder let pane: (Bool, Bool, @escaping () -> Void) -> Pane
-    @ViewBuilder let dock: (@escaping () -> Void, @escaping () -> Void) -> Dock
+    @ViewBuilder let dock: (StationScreenPrivacy?, @escaping () -> Void, @escaping () -> Void) -> Dock
     @ViewBuilder let routes: () -> Routes
     let recoveryState: (Date, TurnOutcome?) -> RecoverySheetState
     let inspectConnection: () -> Void
     let chooseDestination: () -> Void
+    @State private var dockPrivacy: StationScreenPrivacy?
     @State private var listeningDetails = false
     @State private var sheet: Sheet?
     @State private var afterRecovery: RecoveryIntent?
@@ -49,7 +50,7 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
                 // At AX sizes and in short windows the dock can grow beyond the remaining height.
                 // One permanent scroll container keeps all actions reachable without replacing the owner.
                 ScrollView {
-                    dock({ listeningDetails = true }, { sheet = .routes })
+                    dock(dockPrivacy, { listeningDetails = true }, { sheet = .routes })
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { dockHeight = $0 }
                 }
                 .contentMargins(.vertical, 0, for: .scrollContent)
@@ -59,6 +60,7 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
         }
         .scrollDisabled(stationHidden)
         .background(palette[.elevatedSurface])
+        .onPreferenceChange(StationDockPrivacyKey.self) { dockPrivacy = $0 }
         .onPreferenceChange(StationTalkReportKey.self) { report = $0 }
         .sheet(item: $sheet, onDismiss: completeRecoveryIntent) { selection in
             NavigationStack {
@@ -136,3 +138,11 @@ struct StationSplitDetailSurface: ViewModifier {
     }
 }
 #endif
+
+/// The clock belongs to the rail. The dock only receives changes to the displayed privacy decision.
+struct StationDockPrivacyKey: PreferenceKey {
+    static let defaultValue: StationScreenPrivacy? = nil
+    static func reduce(value: inout StationScreenPrivacy?, nextValue: () -> StationScreenPrivacy?) {
+        value = nextValue() ?? value
+    }
+}

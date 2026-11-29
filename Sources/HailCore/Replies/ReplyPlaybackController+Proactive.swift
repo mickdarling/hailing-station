@@ -141,16 +141,24 @@ extension ReplyPlaybackController {
         return true
     }
 
-    /// A deliberate Replay uses the original, unrenewed receipt and still respects current output policy.
-    func allowProactiveReplay() -> Bool {
+    /// Whether the player can replay its retained audio without displacing another audible reply.
+    public var canReplayLatest: Bool {
+        guard !isCaptureSuppressed, !lastAudio.isEmpty, let lastKey else { return false }
+        return (activeKey == nil || activeKey == lastKey) && proactiveReplayAllowed
+    }
+
+    private var proactiveReplayAllowed: Bool {
         guard lastAudio.first?.reply?.sessionUpdateID != nil else { return true }
-        guard let lastKey, let epoch = proactive.activity?.quietEpoch,
-              proactive.identities[lastKey]?.activityEpoch == epoch,
-              proactivePolicyAllows(lastKey), proactiveQuiet else {
+        guard let lastKey, let epoch = proactive.activity?.quietEpoch else { return false }
+        return proactive.identities[lastKey]?.activityEpoch == epoch && proactivePolicyAllows(lastKey) && proactiveQuiet
+    }
+
+    func allowProactiveReplay() -> Bool {
+        guard proactiveReplayAllowed else {
             status = "Update available in conversation"
             return false
         }
-        armProactiveWatch()
+        if lastAudio.first?.reply?.sessionUpdateID != nil { armProactiveWatch() }
         return true
     }
 

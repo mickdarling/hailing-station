@@ -57,6 +57,7 @@ struct AudioRoutesSheetView: View {
                     }
                 }
                 .disabled(!state.choicesEnabled)
+                .accessibilityLabel(choice.name)
                 .accessibilityAddTraits(choice.isPreferred ? .isSelected : [])
             }
         } header: {

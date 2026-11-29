@@ -2,14 +2,14 @@ import HailCore
 import SwiftUI
 
 /// The voice dock (#1115): Tap to talk and Finish & send in one place, with Paste, Privacy and More beside it. It
-/// renders a `VoiceDockState` and emits `VoiceDockIntent`s. The talk owner keeps the capture, its suppression hooks,
-/// the pending send and its timeout; the dock never starts, finishes or discards a capture itself.
+/// renders a `VoiceDockState` and emits `VoiceDockIntent`s. The talk owner manages capture and sending.
 ///
 /// The action row is at least 44 pt tall with 8 pt insets, about 60 pt in all. The live caption adds height only
-/// while a capture is active, and at accessibility text sizes the controls stack. It has no keyboard shortcuts, so
-/// it never takes Space from text selection or an editor.
+/// during capture, and at accessibility text sizes the controls stack. The dock has no keyboard shortcuts.
 struct VoiceDockView: View {
     @Environment(\.stationPalette) private var palette
+    /// The connected station supplies its window's global player for the More menu.
+    @Environment(ReplyPlaybackController.self) private var playback: ReplyPlaybackController?
     let state: VoiceDockState
     /// The owner's live caption. It shows only while `state.showsCaption`.
     let caption: String?
@@ -80,15 +80,6 @@ struct VoiceDockView: View {
         .accessibilityIdentifier(talkIdentifier)
     }
 
-    private enum AccessoryTitle: String {
-        case paste = "Paste"
-        case interrupt = "Interrupt"
-        case privacy = "Privacy"
-        case more = "More controls"
-
-        var compact: String { self == .more ? "More" : rawValue }
-    }
-
     /// Side by side as icons, or, at accessibility sizes, stacked full width with their titles (Codex review of
     /// #1155): three scaled icon targets in a row would push controls off a narrow iPhone.
     private var accessories: some View {
@@ -126,22 +117,9 @@ struct VoiceDockView: View {
     }
 
     private var moreMenu: some View {
-        Menu {
-            Button("Audio routes", systemImage: "speaker.wave.2") { onIntent(.audioRoutes) }
-                .accessibilityIdentifier("station.voice-dock.routes")
-            Button("Listening controls", systemImage: "ear") { onIntent(.listeningControls) }
-                .accessibilityIdentifier("station.voice-dock.listening")
-            if !wide, state.escape != .hidden {
-                Divider()
-                Button("Interrupt", systemImage: "xmark.octagon", role: .destructive) { onIntent(.escape) }
-                    .disabled(state.escape != .enabled)
-                    .accessibilityHint("Discards any active recording and sends Escape immediately to the target.")
-            }
-        } label: {
+        StationDockMoreMenu(playback: playback, escape: wide ? .hidden : state.escape, onIntent: onIntent) {
             accessoryLabel(.more, symbol: "ellipsis")
         }
-        .buttonStyle(.bordered)
-        .accessibilityIdentifier("station.voice-dock.more")
     }
 
     @ViewBuilder
@@ -162,6 +140,15 @@ struct VoiceDockView: View {
             .frame(minWidth: target, minHeight: target)
         }
     }
+}
+
+private enum AccessoryTitle: String {
+    case paste = "Paste"
+    case interrupt = "Interrupt"
+    case privacy = "Privacy"
+    case more = "More controls"
+
+    var compact: String { self == .more ? "More" : rawValue }
 }
 
 #Preview("Voice dock · synthetic") {

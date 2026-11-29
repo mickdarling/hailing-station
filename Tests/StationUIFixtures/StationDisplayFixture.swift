@@ -78,7 +78,7 @@ struct StationDisplayFixture: View {
             StationConversationPane(hasThread: true, needsSetup: false, playbackHeld: state == .held,
                                     chat: document, fallback: { scrollControls }, tools: { EmptyView() },
                                     openDevices: {}, showsTools: false, showsRecovery: false, reviewRecovery: {})
-        }, dock: { _, _ in
+        }, dock: { _, _, _ in
             VoiceDockView(state: state.dock, caption: "Also check what happens after the connection…",
                           onIntent: { _ in }, talkIdentifier: "station.talk")
         }, routes: { EmptyView() }, recoveryState: { _, turn in

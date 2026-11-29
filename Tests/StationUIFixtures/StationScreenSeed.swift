@@ -5,7 +5,7 @@
 
 /// Synthetic Station states accepted by the UI-test app.
 enum StationScreenSeed: String {
-    case ready, offline, refused, held
+    case ready, offline, refused, held, replayable, captureSuppressed, destinations
 
     init?(arguments: [String], shellEnabled: Bool) {
         guard shellEnabled, arguments.contains("-seed-navigation-shell"),
