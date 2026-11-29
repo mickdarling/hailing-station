@@ -54,9 +54,13 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
         #if os(iOS)
         case .tabs(let tabBarVisible):
             VStack(spacing: 0) {
-                // The overlaid Station stack is clipped to its slot. Paint behind it up to the status bar.
-                pages.background(state.section == .station ? palette[.elevatedSurface] : .clear,
-                                 ignoresSafeAreaEdges: .top)
+                if idiom == .phone {
+                    pages
+                } else {
+                    // The overlaid Station stack is clipped to its slot. Paint behind it up to the status bar.
+                    pages.background(state.section == .station ? palette[.elevatedSurface] : .clear,
+                                     ignoresSafeAreaEdges: .top)
+                }
                 if tabBarVisible { tabBar }
             }
             .inspector(isPresented: inspectorPresented) { inspector() }
@@ -140,8 +144,13 @@ extension StationNavigationShell {
     private var pages: some View {
         NavigationStack(path: $detailPath) {
             Group {
-                if state.section == .station {
-                    StationSlot().toolbar(idiom == .phone ? .hidden : .automatic, for: .navigationBar)
+                if state.section == .station && idiom == .phone {
+                    // The mounted Station is confined to its slot. The stack paints behind the status bar.
+                    StationSlot()
+                        .toolbar(.hidden, for: .navigationBar)
+                        .containerBackground(palette[.elevatedSurface], for: .navigation)
+                } else if state.section == .station {
+                    StationSlot().toolbar(.automatic, for: .navigationBar)
                 } else {
                     detail(state.section).scrollContentBackground(.hidden).background(palette[.surface])
                 }
