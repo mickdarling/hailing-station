@@ -17,13 +17,14 @@ struct StationNavigationShell<Detail: View, Inspector: View, Dock: View>: View {
     #if os(iOS)
     @State private var detailPath: [ShellDetailRoute] = []
     @Environment(\.horizontalSizeClass) private var sizeClass
-    private var isCollapsed: Bool { sizeClass == .compact }
+    var isCollapsed: Bool { sizeClass == .compact }
     private var isRegularPad: Bool { idiom == .pad && sizeClass == .regular }
     private var showsCompactSidebar: Bool { idiom == .pad && isCollapsed && state.compactColumn == .sidebar }
     #else
     @State private var detailPath: [ShellTool] = []
-    private var isCollapsed: Bool { false }
+    var isCollapsed: Bool { false }
     #endif
+    var hasPushedDetail: Bool { !detailPath.isEmpty }
 
     var body: some View {
         arrangement
@@ -176,34 +177,4 @@ extension StationNavigationShell {
         }
     }
     #endif
-}
-
-private extension StationNavigationShell {
-    var sectionSelection: Binding<StationSection?> {
-        // A selected row can keep the detail on the collapsed stack after native Back.
-        // In compact width, let the preferred column alone drive sidebar/detail navigation.
-        Binding(get: { isCollapsed ? nil : state.section }, set: { next in
-            if let next { send(.select(next)) }
-        })
-    }
-
-    var compactColumn: Binding<NavigationSplitViewColumn> {
-        Binding(get: { state.compactColumn == .sidebar ? .sidebar : .detail }, set: { column in
-            // SwiftUI also reports .sidebar while popping a tool back to its detail root.
-            if isCollapsed && column == .sidebar && !detailPath.isEmpty { return }
-            send(.setCompactColumn(column == .sidebar ? .sidebar : .detail))
-        })
-    }
-
-    var inspectorPresented: Binding<Bool> {
-        Binding(get: { state.showsInspector }, set: { shown in
-            if shown != state.showsInspector { send(.toggleInspector) }
-        })
-    }
-
-    func columnVisibility(_ sidebarVisible: Bool) -> Binding<NavigationSplitViewVisibility> {
-        Binding(get: { sidebarVisible ? .all : .detailOnly }, set: { visibility in
-            send(.setSidebarHidden(visibility == .detailOnly))
-        })
-    }
 }
