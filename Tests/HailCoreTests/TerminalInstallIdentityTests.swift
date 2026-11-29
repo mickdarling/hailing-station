@@ -1,8 +1,27 @@
 import Foundation
+import Security
 import Testing
 @testable import HailCore
 
 @Suite struct TerminalInstallIdentityTests {
+    @Test func productionKeychainQueriesUseLocalStorage() {
+        let item = TerminalInstallIdentity.keychainItem(for: UUID())
+        for query in [TerminalInstallIdentity.keychainQuery, item] {
+            #expect(query[kSecAttrSynchronizable as String] as? Bool == false)
+            #if os(macOS)
+            #expect(query[kSecUseDataProtectionKeychain as String] == nil)
+            #else
+            #expect(query[kSecUseDataProtectionKeychain as String] as? Bool == true)
+            #endif
+        }
+        #if os(macOS)
+        #expect(item[kSecAttrAccessible as String] == nil)
+        #else
+        let deviceOnly = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+        #expect(item[kSecAttrAccessible as String] as? String == deviceOnly)
+        #endif
+    }
+
     @Test func copiedPreferencesCannotCopyTerminalIdentity() throws {
         let first = UUID().uuidString, second = UUID().uuidString
         let installed = try #require(UserDefaults(suiteName: first))
@@ -17,7 +36,7 @@ import Testing
         restored.setPersistentDomain(try #require(installed.persistentDomain(forName: first)), forName: second)
         #expect(restored.string(forKey: oldKey) == oldID.uuidString)
 
-        // #1456, 2026-11-27 owner decision: the per-install ID survives reopening, while a device
+        // #1456 install identity: the per-install ID survives reopening, while a device
         // restored from copied defaults generates its own device-only item.
         var firstDevice: UUID?, secondDevice: UUID?
         let original = TerminalInstallIdentity.load(read: { firstDevice }, add: { firstDevice = $0; return true })

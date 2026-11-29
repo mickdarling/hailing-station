@@ -15,7 +15,7 @@ enum TerminalInstallIdentity {
         return read() ?? id
     }
 
-    private static var query: [String: Any] {
+    static var keychainQuery: [String: Any] {
         var attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Bundle.main.bundleIdentifier ?? "hailing-station",
@@ -30,7 +30,7 @@ enum TerminalInstallIdentity {
     }
 
     private static func read() -> UUID? {
-        var lookup = query
+        var lookup = keychainQuery
         lookup[kSecReturnData as String] = true
         var value: CFTypeRef?
         guard SecItemCopyMatching(lookup as CFDictionary, &value) == errSecSuccess,
@@ -39,12 +39,16 @@ enum TerminalInstallIdentity {
         return UUID(uuidString: string)
     }
 
-    private static func add(_ id: UUID) -> Bool {
-        var item = query
+    static func keychainItem(for id: UUID) -> [String: Any] {
+        var item = keychainQuery
         #if !os(macOS)
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         #endif
         item[kSecValueData as String] = Data(id.uuidString.utf8)
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        return item
+    }
+
+    private static func add(_ id: UUID) -> Bool {
+        SecItemAdd(keychainItem(for: id) as CFDictionary, nil) == errSecSuccess
     }
 }

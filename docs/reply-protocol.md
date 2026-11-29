@@ -282,7 +282,11 @@ The most recent device to start ambient listening on a host takes it over. There
 The wire carries two things for this, and each names a device only by its class (`phone`, `pad` or `mac`,
 `AmbientTakeOver.deviceKinds`), never by its name:
 
-- `hello.deviceID` (optional) is an opaque UUID created once in the app’s private defaults. The host keeps it on the negotiated session to correlate reconnects. It is a client claim and conveys no authentication. It contains no name, hardware identifier or network address. Older terminals omit it.
+- `hello.deviceID` (optional) is an opaque UUID stored in a non-synchronizing Keychain item. On iOS and iPadOS
+  the item uses `AfterFirstUnlockThisDeviceOnly`. The direct macOS app uses the local file-based login Keychain,
+  so transferring that Keychain can carry the UUID to another Mac. The host keeps the UUID on the negotiated
+  session to correlate reconnects. It is a client claim and conveys no authentication. It contains no name,
+  hardware identifier or network address. Older terminals omit it.
 - `hello.deviceKind` (optional) is the device's own class. An older device leaves it out. A host keeps a value
   only when it matches the vocabulary byte for byte; any other value fails the hello. Schema and decoder are both
   strict (only `phone`, `pad` or `mac`), so a device name can never be sent here. Absent stays valid.
