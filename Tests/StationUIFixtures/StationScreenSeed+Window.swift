@@ -117,7 +117,7 @@ private struct StationSeedConnector: WebSocketConnecting {
     let streamAudio: Bool
     func open(url: URL, subprotocol: String) async throws -> any WebSocketTransport {
         guard url.host() == "station.invalid" else { throw HostConnectionFailure.notReady }
-        return StationSeedSocket(streamAudio: streamAudio, holdPong: streamAudio && url.lastPathComponent == "annex")
+        return StationSeedSocket(streamAudio: streamAudio, holdPong: url.lastPathComponent == "annex")
     }
 }
 
@@ -155,6 +155,9 @@ private actor StationSeedSocket: WebSocketTransport {
                 holdPong = false
                 try await fixture.waitForRelease()
                 guard !closed else { throw HostConnectionFailure.notReady }
+                try deliver(.pong(nonce: nonce))
+                fixture.didSendPong()
+                return
             }
             #endif
             response = .pong(nonce: nonce)
@@ -163,6 +166,10 @@ private actor StationSeedSocket: WebSocketTransport {
             return
         default: throw HostConnectionFailure.notReady
         }
+        try deliver(response)
+    }
+
+    private func deliver(_ response: ControlPayload) throws {
         let frame = try FrameCoding.encode(Frame(timestamp: 1, source: "fixture", payload: .control(response)))
         if let waiting {
             self.waiting = nil
@@ -184,17 +191,5 @@ private actor StationSeedSocket: WebSocketTransport {
         waiting = nil
         frames.removeAll()
     }
-}
-
-/// Holds Ambient open without emitting any microphone samples.
-@MainActor
-private final class SessionSeedCapture: AudioCapturing {
-    private var continuation: AsyncStream<AudioCaptureBuffer>.Continuation?
-    func start() -> AsyncStream<AudioCaptureBuffer> {
-        let (stream, continuation) = AsyncStream<AudioCaptureBuffer>.makeStream()
-        self.continuation = continuation
-        return stream
-    }
-    func stop() { continuation?.finish() }
 }
 #endif

@@ -165,13 +165,13 @@ extension ShellWindowStationScreenTests {
         XCTAssertFalse(element("shell.sessions.list", in: window).exists)
     }
 
-    private func assertConfirmed(host: String, on picker: XCUIElement) {
+    func assertConfirmed(host: String, on picker: XCUIElement) {
         let confirmed = NSPredicate(format: "value == %@", "Destination: Mac \(host), Terminal Workbench.")
         let changed = XCTNSPredicateExpectation(predicate: confirmed, object: picker)
         XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 8), .completed)
     }
 
-    private func sessionRow(_ hostID: String, in list: XCUIElement) -> XCUIElement {
+    func sessionRow(_ hostID: String, in list: XCUIElement) -> XCUIElement {
         list.buttons["shell.sessions.row.\(hostID)|tmux:ui-test-seed"]
     }
 

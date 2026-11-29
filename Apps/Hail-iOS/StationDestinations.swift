@@ -110,7 +110,6 @@ struct StationSessionsDetail: View {
             .listRowBackground(StationRowSurface())
         }
         .accessibilityIdentifier("shell.sessions.list")
-        .disabled(opening != nil)
         .alert("Switch sessions?", isPresented: Binding(
             get: { pending != nil }, set: { if !$0 { pending = nil } }
         ), presenting: pending) { confirmed in

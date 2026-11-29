@@ -27,12 +27,15 @@ enum StationFixtureStyle: String, CaseIterable {
     func request() { notify_post(notification) }
 }
 
-/// Hold the synthetic Annex pong until the UI test has left Sessions.
+/// Hold the synthetic Annex selection pong until the UI test releases it.
 struct StationSessionSwitchFixture: Sendable {
     static let argument = "-hold-annex-selection"
     let id: UUID
     var waiting: String { "com.mickdarling.Hail.ui-fixture.selection-waiting.\(id)" }
     var release: String { "com.mickdarling.Hail.ui-fixture.selection-release.\(id)" }
+    var pongSent: String { "com.mickdarling.Hail.ui-fixture.selection-pong-sent.\(id)" }
+
+    func didSendPong() { notify_post(pongSent) }
 
     static var requested: Self? {
         let arguments = ProcessInfo.processInfo.arguments
