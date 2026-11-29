@@ -51,7 +51,7 @@ extension ShellWindowStationScreenTests {
         choose("sessions", in: app)
         assertRow(annex, contains: "Selected")
         assertRow(studio, excludes: "Selected")
-        assertSidebar("Annex Mac", in: app)
+        assertSidebar("Annex Mac", beside: [studio, annex], in: app)
         choose("station", in: app)
         let picker = destinationPicker(in: app)
         assertConfirmed(host: "Annex Mac", on: picker)
@@ -61,7 +61,7 @@ extension ShellWindowStationScreenTests {
         choose("sessions", in: app)
         assertRow(studio, contains: "Selected")
         assertRow(annex, excludes: "Selected")
-        assertSidebar("Studio Mac", in: app)
+        assertSidebar("Studio Mac", beside: [studio, annex], in: app)
     }
 
     func testSessionsDetailShowsLastMessageOnlyOnItsHost() {
@@ -175,12 +175,17 @@ extension ShellWindowStationScreenTests {
         list.buttons["shell.sessions.row.\(hostID)|tmux:ui-test-seed"]
     }
 
-    private func assertSidebar(_ host: String, in app: XCUIApplication) {
+    private func assertSidebar(_ host: String, beside detailRows: [XCUIElement], in app: XCUIApplication) {
         guard device != "iphone" else { return }
         let window = stationWindow(in: app)
         let sidebar = window.descendants(matching: .any).matching(containingText("Selected · \(host)")).firstMatch
         waitUntilHittable(sidebar)
-        XCTAssertLessThan(sidebar.frame.midX, element("shell.sessions.list", in: window).frame.minX)
+        // The list's accessibility frame can include the canvas behind the sidebar.
+        let sidebarEdge = max(sidebar.frame.maxX, section("sessions", in: app).frame.maxX)
+        for row in detailRows {
+            waitUntilHittable(row)
+            XCTAssertLessThan(sidebarEdge, row.frame.minX, row.identifier)
+        }
     }
 
     private func containingText(_ text: String) -> NSPredicate {
