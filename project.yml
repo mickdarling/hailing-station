@@ -119,6 +119,7 @@ targets:
       - Tests/Hail-iOSUITests/ShellWindowStationFixtureLaunchTests.swift
       - Tests/Hail-iOSUITests/ShellWindowStationScreenTests.swift
       - Tests/Hail-iOSUITests/ShellWindowStationScreenTests+Devices.swift
+      - Tests/Hail-iOSUITests/ShellWindowStationScreenTests+SidebarAssertions.swift
       - Tests/Hail-iOSUITests/ShellWindowStationStateScreenshotTests.swift
       - Tests/Hail-iOSUITests/ShellWindowStationStateScreenshotTests+Replay.swift
       - Tests/Hail-iOSUITests/ShellWindowTranscriptTests.swift

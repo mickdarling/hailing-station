@@ -31,7 +31,8 @@ final class ShellWindowStationScreenTests: XCTestCase, ShellWindowUITestSupport 
 @MainActor
 extension ShellWindowStationScreenTests {
     func testSessionsDetailFollowsConfirmedDestination() {
-        let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "destinations"])
+        let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "destinations",
+                                                                "-measure-sidebar-column"])
         choose("sessions", in: app)
         let list = element("shell.sessions.list", in: stationWindow(in: app))
         let studio = sessionRow("ui-test-seed", in: list)
@@ -51,7 +52,7 @@ extension ShellWindowStationScreenTests {
         choose("sessions", in: app)
         assertRow(annex, contains: "Selected")
         assertRow(studio, excludes: "Selected")
-        assertSidebar("Annex Mac", in: app)
+        assertSidebar("Annex Mac", beside: [studio, annex], in: app, logEdges: true)
         choose("station", in: app)
         let picker = destinationPicker(in: app)
         assertConfirmed(host: "Annex Mac", on: picker)
@@ -61,7 +62,7 @@ extension ShellWindowStationScreenTests {
         choose("sessions", in: app)
         assertRow(studio, contains: "Selected")
         assertRow(annex, excludes: "Selected")
-        assertSidebar("Studio Mac", in: app)
+        assertSidebar("Studio Mac", beside: [studio, annex], in: app)
     }
 
     func testSessionsDetailShowsLastMessageOnlyOnItsHost() {
@@ -175,15 +176,7 @@ extension ShellWindowStationScreenTests {
         list.buttons["shell.sessions.row.\(hostID)|tmux:ui-test-seed"]
     }
 
-    private func assertSidebar(_ host: String, in app: XCUIApplication) {
-        guard device != "iphone" else { return }
-        let window = stationWindow(in: app)
-        let sidebar = window.descendants(matching: .any).matching(containingText("Selected · \(host)")).firstMatch
-        waitUntilHittable(sidebar)
-        XCTAssertLessThan(sidebar.frame.midX, element("shell.sessions.list", in: window).frame.minX)
-    }
-
-    private func containingText(_ text: String) -> NSPredicate {
+    func containingText(_ text: String) -> NSPredicate {
         NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@ OR value CONTAINS %@", text, text, text)
     }
     func assertRow(_ row: XCUIElement, contains text: String) {
