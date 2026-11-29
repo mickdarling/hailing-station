@@ -81,10 +81,7 @@ extension ConversationChatView {
     }
 }
 
-/// A reply's unspoken metadata (#606): links, references, file paths, tables and status, rendered from the shared
-/// `MessageMarkdown` model under the reply's spoken words. Secondary styling, system text styles (Dynamic Type) and
-/// semantic colours (Dark Mode). Blocks are read in order by VoiceOver; headings are headers. "Show Raw Text" shows the
-/// source exactly as received, so nothing the model could not place is ever hidden.
+/// Renders the cached Markdown blocks in the transcript. Raw text retains the original source.
 struct ReplyMetadataView: View {
     enum Presentation { case classic, message, details }
 
@@ -102,10 +99,18 @@ struct ReplyMetadataView: View {
     }
 
     var body: some View {
+        if presentation == .classic {
+            blocksView.modifier(TranscriptDetailFont(.metadata))
+        } else {
+            blocksView.stationTranscriptFont(.callout, style: .callout)
+        }
+    }
+
+    private var blocksView: some View {
         VStack(alignment: .leading, spacing: presentation == .message ? 9 : 6) {
             if showsRaw || blocks.isEmpty {
                 Text(verbatim: source)
-                    .transcriptBlockFont(.code, base: .footnote.monospaced(), redesigned: presentation != .classic)
+                    .transcriptCodeFont(redesigned: presentation != .classic)
                     .textSelection(.enabled)
             } else {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
@@ -118,7 +123,6 @@ struct ReplyMetadataView: View {
                     .buttonStyle(.borderless)
             }
         }
-        .transcriptBlockFont(.metadata, base: .callout, redesigned: presentation != .classic)
         .foregroundStyle(palette.map { AnyShapeStyle($0[presentation == .message ? .textPrimary : .textSecondary]) }
                          ?? AnyShapeStyle(.secondary))
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -137,8 +141,7 @@ struct ReplyMetadataView: View {
             if presentation == .classic {
                 TranscriptHeading(level: level, text: Self.styled(text))
             } else {
-                Text(Self.styled(text, palette: palette))
-                    .font(Self.headingFont(level))
+                heading(Self.styled(text, palette: palette), level: level)
                     .foregroundStyle(palette?[.textPrimary] ?? .primary)
                     .accessibilityAddTraits(.isHeader)
             }
@@ -164,18 +167,18 @@ struct ReplyMetadataView: View {
         case .code(let language, let text):
             CodeBlockView(language: language, code: text, redesigned: presentation != .classic)
         case .table(let table):
-            MarkdownTableView(table: table)
+            MarkdownTableView(table: table, redesigned: presentation != .classic)
         case .rule:
             Divider()
         }
     }
 
     /// Text styles, so headings scale with Dynamic Type; a level 1 heading stays below the chat's own headline size.
-    private static func headingFont(_ level: Int) -> Font {
+    @ViewBuilder private func heading(_ text: AttributedString, level: Int) -> some View {
         switch level {
-        case 1: .headline
-        case 2: .subheadline.weight(.semibold)
-        default: .footnote.weight(.semibold)
+        case 1: Text(text).stationTranscriptFont(.headline, style: .headline)
+        case 2: Text(text).stationTranscriptFont(.subheadline, style: .subheadline).fontWeight(.semibold)
+        default: Text(text).stationTranscriptFont(.footnote, style: .footnote).fontWeight(.semibold)
         }
     }
 

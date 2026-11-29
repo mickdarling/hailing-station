@@ -43,7 +43,7 @@ struct TranscriptEntryView: View {
                     TranscriptWarning(title: "Request not sent", detail: entry.text)
                 } else if let lyrics {
                     Label(lyrics.isEmpty ? "Music" : lyrics, systemImage: "music.note")
-                        .font(.body).italic().foregroundStyle(palette[.textSecondary])
+                        .stationTranscriptFont(.body, style: .body).italic().foregroundStyle(palette[.textSecondary])
                 } else {
                     heading(alignment: side.horizontal)
                     content
@@ -65,14 +65,14 @@ struct TranscriptEntryView: View {
         if turn.delivery == .reply {
             if let audioProblem {
                 Label(audioProblem, systemImage: "speaker.slash")
-                    .font(.caption.weight(.semibold))
+                    .stationTranscriptFont(.caption, style: .caption1).fontWeight(.semibold)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("chat.reply.audio-problem")
             }
             actions
         } else if case .transportCompleted(let destination) = turn.delivery {
             Text("\(destination.hostName) · \(destination.targetName)")
-                .font(.caption2).foregroundStyle(palette[.textSecondary])
+                .stationTranscriptFont(.caption2, style: .caption2).foregroundStyle(palette[.textSecondary])
                 .accessibilityHidden(true) // The Sent chip reads the full destination.
         }
     }
@@ -85,15 +85,17 @@ struct TranscriptEntryView: View {
                     VStack(alignment: alignment, spacing: 4) { badges(chip) }
                 }
             } else {
-                Text(turn.speaker).font(.caption.weight(.semibold))
+                Text(turn.speaker).stationTranscriptFont(.caption, style: .caption1).fontWeight(.semibold)
                 if let session = turn.session {
-                    Text(session).font(.caption2.weight(.semibold)).foregroundStyle(palette[.textSecondary])
+                    Text(session).stationTranscriptFont(.caption2, style: .caption2).fontWeight(.semibold)
+                        .foregroundStyle(palette[.textSecondary])
                         .padding(.horizontal, 7).padding(.vertical, 4)
                         .background(palette[.surface], in: .rect(cornerRadius: 5))
                 }
             }
             if alignment == .leading { Spacer(minLength: 4) }
-            Text(ChatTimestamps.time(entry.date)).font(.caption2).foregroundStyle(palette[.textSecondary])
+            Text(ChatTimestamps.time(entry.date)).stationTranscriptFont(.caption2, style: .caption2)
+                .foregroundStyle(palette[.textSecondary])
         }
         .accessibilityElement(children: turn.delivery == .reply ? .combine : .contain)
         .accessibilityAddTraits(turn.delivery == .reply ? .isHeader : [])
@@ -102,14 +104,15 @@ struct TranscriptEntryView: View {
 
     @ViewBuilder private func badges(_ chip: (title: String, accessibilityLabel: String)) -> some View {
         Text(verbatim: turn.speaker)
-            .font(.caption.weight(.semibold)).foregroundStyle(palette[.textPrimary])
+            .stationTranscriptFont(.caption, style: .caption1).fontWeight(.semibold)
+            .foregroundStyle(palette[.textPrimary])
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background(palette[.surface], in: Capsule())
             .accessibilityLabel("Speaker: \(turn.speaker).")
             .accessibilityAddTraits(.isHeader)
             .accessibilityIdentifier("station.transcript.speaker")
         Text(chip.title)
-            .font(.caption.weight(.medium))
+            .stationTranscriptFont(.caption, style: .caption1).fontWeight(.medium)
             .foregroundStyle(palette[turn.delivery.isHeldWarning ? .stateWarning : .textPrimary])
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background(palette[turn.delivery.isHeldWarning ? .warningSurface : .surface], in: Capsule())
@@ -123,14 +126,15 @@ struct TranscriptEntryView: View {
                 TranscriptReplyText(text: entry.text).equatable()
             } else {
                 Text(ConversationChatView.linked(segments))
-                    .font(.body)
+                    .stationTranscriptFont(.body, style: .body)
                     .foregroundStyle(palette[entry.overheard || entry.notSent ? .textSecondary : .textPrimary])
                     .italic(entry.overheard).textSelection(.enabled)
                     .accessibilityIdentifier("station.transcript.body")
             }
         }
         if let pasted = entry.pasted {
-            TranscriptPasteBlock(text: pasted, state: entry.pasteState, font: .callout.monospaced())
+            PastedBlockView(text: pasted, state: entry.pasteState, redesigned: true)
+                .modifier(ClassicTranscriptSizing())
         }
         if let metadata = entry.metadata {
             Divider()
@@ -182,8 +186,9 @@ struct TranscriptWarning: View {
     var body: some View {
         Label {
             VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(palette[.textPrimary])
-                Text(verbatim: detail).font(.body)
+                Text(title).stationTranscriptFont(.subheadline, style: .subheadline)
+                    .fontWeight(.semibold).foregroundStyle(palette[.textPrimary])
+                Text(verbatim: detail).stationTranscriptFont(.body, style: .body)
             }
         } icon: {
             Image(systemName: "exclamationmark.triangle")

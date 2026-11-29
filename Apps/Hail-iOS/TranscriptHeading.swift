@@ -35,3 +35,27 @@ struct TranscriptDetailFont: ViewModifier {
 
     func body(content: Content) -> some View { content.font(style.font(in: environment)) }
 }
+
+/// Station uses the window's Appearance preference independently of the classic layout's density.
+private struct StationTranscriptFont: ViewModifier {
+    let base: Font
+    let style: TranscriptPlatformFont.TextStyle
+    let scaleWithAppearance: Bool
+    let formatted: (Font) -> Font
+    @Environment(ConversationAppearancePreferences.self) private var appearance: ConversationAppearancePreferences?
+    @Environment(\.self) private var environment
+
+    func body(content: Content) -> some View {
+        let scale = scaleWithAppearance ? appearance?.state.scale ?? 1 : 1
+        return content.font(environment.transcriptFont(base, style: style, scale: scale, formatted: formatted))
+    }
+}
+
+extension View {
+    func stationTranscriptFont(_ base: Font, style: TranscriptPlatformFont.TextStyle,
+                               scaleWithAppearance: Bool = true,
+                               formatted: @escaping (Font) -> Font = { $0 }) -> some View {
+        modifier(StationTranscriptFont(base: base, style: style, scaleWithAppearance: scaleWithAppearance,
+                                       formatted: formatted))
+    }
+}

@@ -49,3 +49,43 @@ extension ShellWindowStationScreenTests {
 }
 #endif
 #endif
+
+#if STATION_UI_FIXTURES
+extension ShellWindowStationScreenTests {
+    @MainActor
+    func testAppearanceResizesTheSameRedesignedReply() {
+        let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "ready",
+                                                                "-seed-conversation", "3", "-overheard.show", "NO"])
+        activate(destinationPicker(in: app))
+        activate(element("Studio Mac · Workbench", in: app))
+        let sentence = "Turn 3. The invented weather stays mild and the invented garden needs watering again."
+        let text = app.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", sentence, sentence))
+            .firstMatch
+        func openAppearance() {
+            choose("settings", in: app)
+            activate(element("station.settings.appearance", in: app))
+        }
+        func returnToStation() {
+            activateButton("Done", in: app.buttons)
+            choose("station", in: app)
+            XCTAssertTrue(text.waitForExistence(timeout: 8))
+        }
+        XCTAssertTrue(text.waitForExistence(timeout: 8))
+        let initial = text.frame.height
+        XCTAssertGreaterThan(initial, 0)
+        openAppearance()
+        let larger = app.buttons["appearance.text-size.larger"]
+        let grow = larger.isEnabled
+        let smaller = app.buttons["appearance.text-size.smaller"]
+        activate(grow ? larger : smaller)
+        returnToStation()
+        let changed = text.frame.height
+        XCTAssertGreaterThan(changed, 0)
+        XCTAssertGreaterThan(grow ? changed : initial, grow ? initial : changed)
+        openAppearance()
+        activate(grow ? smaller : larger)
+        returnToStation()
+        XCTAssertEqual(text.frame.height, initial, accuracy: 0.5)
+    }
+}
+#endif

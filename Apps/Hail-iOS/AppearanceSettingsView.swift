@@ -9,7 +9,7 @@ struct AppearanceSettingsView: View {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-appearance-preview") { return true }
         #endif
-        return StationRedesignLaunch.flags.isOn(.shell)
+        return false
     }
 
     var body: some View {
@@ -66,8 +66,9 @@ struct AppearanceSettingsView: View {
                     }
                 }
                 ConversationTextSizeActions(state: appearance.state, onIntent: appearance.apply)
-                if previewOnly {
-                    Text("Preview preference. Live conversation text sizing is not available yet.")
+                if previewOnly || StationRedesignLaunch.flags.isOn(.shell) {
+                    Text(previewOnly ? "Preview preference. Live conversation text sizing is not available yet."
+                         : "This size applies to your conversation in Station.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -125,7 +126,6 @@ struct AppearanceSettingsView: View {
 struct AppearanceSettingsEntry<Tools: View>: View {
     private let tools: Tools
     @Environment(\.appearanceSettingsPresented) private var isPresented
-
     init(@ViewBuilder tools: () -> Tools) { self.tools = tools() }
 
     var body: some View {
