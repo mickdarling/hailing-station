@@ -5,7 +5,7 @@
 
 /// Synthetic Station states accepted by the UI-test app.
 enum StationScreenSeed: String {
-    case ready, offline, refused, held, replayable, captureSuppressed, destinations
+    case ready, offline, refused, held, replayable, captureSuppressed, destinations, sessionAudio
 
     init?(arguments: [String], shellEnabled: Bool) {
         guard shellEnabled, arguments.contains("-seed-navigation-shell"),
@@ -17,6 +17,7 @@ enum StationScreenSeed: String {
 }
 
 #if os(iOS) && targetEnvironment(simulator)
+import Foundation
 import notify
 
 enum StationFixtureStyle: String, CaseIterable {
@@ -24,6 +25,32 @@ enum StationFixtureStyle: String, CaseIterable {
     static let environmentKey = "HAIL_UI_FIXTURE_STYLE"
     var notification: String { "com.mickdarling.Hail.ui-fixture.style." + rawValue }
     func request() { notify_post(notification) }
+}
+
+/// Hold the synthetic Annex pong until the UI test has left Sessions.
+struct StationSessionSwitchFixture: Sendable {
+    static let argument = "-hold-annex-selection"
+    let id: UUID
+    var waiting: String { "com.mickdarling.Hail.ui-fixture.selection-waiting.\(id)" }
+    var release: String { "com.mickdarling.Hail.ui-fixture.selection-release.\(id)" }
+
+    static var requested: Self? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: argument), arguments.indices.contains(index + 1),
+              let id = UUID(uuidString: arguments[index + 1]) else { return nil }
+        return Self(id: id)
+    }
+
+    func waitForRelease() async throws {
+        let event = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        var token: Int32 = 0
+        let status = notify_register_dispatch(release, &token, .main) { _ in event.continuation.yield(()) }
+        guard status == NOTIFY_STATUS_OK else { throw CancellationError() }
+        defer { notify_cancel(token) }
+        notify_post(waiting)
+        var iterator = event.stream.makeAsyncIterator()
+        guard await iterator.next() != nil else { throw CancellationError() }
+    }
 }
 #endif
 #endif

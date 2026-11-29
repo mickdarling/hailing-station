@@ -40,6 +40,12 @@ extension RootView {
                     .font(.callout)
                     .accessibilityIdentifier("station.rail.privacy-pending")
             }
+            if let controller = connections.ambientController, !controller.isOn, let reason = controller.stopReason {
+                Label(reason, systemImage: "ear")
+                    .font(.callout)
+                    .accessibilityLabel("Ambient listening. \(reason)")
+                    .accessibilityIdentifier("station.rail.listening-stop")
+            }
             if let failure = privacySettingsRequest.failure { Text(failure).font(.callout) }
             if listeningAtDestination, let id = destination?.hostID, let media = connections.mediaMode[id] {
                 MediaModeStatusView(status: media)

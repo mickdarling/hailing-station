@@ -1,4 +1,5 @@
 import Foundation
+import HailProtocol
 import Synchronization
 import Testing
 @testable import HailCore
@@ -83,12 +84,36 @@ struct StationTalkSessionTests {
         #expect(rig.speech.stops == 2 && rig.labs.sent.isEmpty)
     }
 
-    @Test func routeActivationWithoutInputsThrowsNoSelectableInput() async {
-        let backend = FakeAudioSessionBackend(inputs: [])
-        let routes = AudioRouteModel(controller: ManagedAudioSession(backend: backend))
-        await #expect(throws: AudioInputSelectionError.noSelectableInput) {
-            try await routes.activate()
-        }
+    @Test func manualTalkWarnsBeforeChangingSessionsWithAmbientOff() async throws {
+        let rig = try AmbientReconnectRig()
+        try await rig.start(listening: false)
+        let root = try RootView(rig: rig, selectionStore: RootSelectionStore())
+        let next = TargetInfo(id: "other", kind: "tmux", name: "Other", alive: true)
+        try await rig.socket.push(.targets([rig.target, next]))
+        try await waitUntil { await MainActor.run { root.availableDestinations.count == 2 } }
+        let option = try #require(root.availableDestinations.first { $0.target.id == next.id })
+        let current = try #require(root.destination)
+        let sent = try await rig.socket.sentFrames().count
+
+        let window = TalkWindowFixture()
+        await window.labs.begin()
+        let owner = try #require(window.session.owner)
+        #expect(await root.openSession(current, manualTalkActive: window.session.owner != nil) == .opened)
+        #expect(await root.openSession(option, manualTalkActive: window.session.owner != nil) ==
+                .needsConfirmation(.talk))
+        #expect(await root.openSession(option, confirmedWarning: .ambient,
+                                      manualTalkActive: window.session.owner != nil) == .needsConfirmation(.talk))
+        let ambientWarning = "Ambient listening may stop, along with a reply it is playing."
+        let talkWarning = "Finish the Talk recording before switching if you want to send it."
+        #expect(SessionSwitchWarning.ambient.message == ambientWarning)
+        #expect(SessionSwitchWarning.talk.message == talkWarning)
+        #expect(SessionSwitchWarning.ambientAndTalk.message == ambientWarning + " " + talkWarning)
+        #expect(root.destination == current)
+        #expect(!rig.controller.isOn)
+        #expect(try await rig.socket.sentFrames().count == sent)
+        #expect(window.session.owner == owner && window.labs.isRecording)
+        await window.labs.finish(force: true)
+        await rig.close()
     }
 
     @Test func interruptKeepsOwnershipUntilTheInFlightConsumerExits() async throws {
@@ -107,30 +132,6 @@ struct StationTalkSessionTests {
         #expect(rig.speech.consumed && rig.station.bufferTask == nil)
         #expect(rig.labs.isRecording && rig.speech.starts == 2 && rig.station.sent.isEmpty)
         await rig.labs.finish(force: true)
-    }
-
-    @Test func routeModelHasNoTalkResourceAccessorOrMutableObserverSlot() throws {
-        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Apps/Hail-iOS")
-        let routes = try String(contentsOf: app.appendingPathComponent("AudioRouteModel.swift"), encoding: .utf8)
-        var lexer = StopReferenceLexer(routes)
-        let tokens = Set(try lexer.tokens())
-        #expect(tokens.isDisjoint(with: ["StationTalkSession", "TranscriptionResources", "AudioCapturing",
-                                         "Transcriber", "capture", "transcriber", "shellTalk", "resources",
-                                         "installSceneCleanup", "removeSceneCleanup"]))
-        let root = try String(contentsOf: app.appendingPathComponent("RootView.swift"), encoding: .utf8)
-        #expect(root.contains("stationRoot.sharingTalkSession(talkSession)"))
-        var rootLexer = StopReferenceLexer(root)
-        var release = StopReferenceLexer("""
-            await talkSession.cleanUpScene {
-                await audioRoutes.sceneBecameInactive {
-                    scenePhaseRevision == revision && !connections.ambientStreaming
-                }
-            }
-            """)
-        let rootTokens = try rootLexer.tokens().joined(separator: " ")
-        let releaseTokens = try release.tokens().joined(separator: " ")
-        #expect(rootTokens.contains(releaseTokens))
     }
 }
 

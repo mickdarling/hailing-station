@@ -48,12 +48,36 @@ struct Destination: Identifiable, Equatable {
     }
 }
 
+extension StationRootView {
+    func sessionsDetail(confirmed: Destination?) -> some View {
+        StationSessionsDetail(
+            destinations: availableDestinations, confirmed: confirmed,
+            listening: confirmedListeningActivity, conversation: connections.conversation,
+            select: openSession,
+            showStation: {
+                if navigation.section == .sessions { navigation.apply(.select(.station)) }
+            }
+        )
+    }
+}
+
+enum SessionOpenResult: Equatable { case opened, needsConfirmation(SessionSwitchWarning), unavailable }
+
 struct StationSessionsDetail: View {
+    private struct PendingSwitch {
+        let option: Destination
+        let warning: SessionSwitchWarning
+    }
+    @StationTranscriptionView.WindowTalk private var talkSession
+    @State private var opening: UUID?
+    @State private var pending: PendingSwitch?
+    @State private var failed = false
     let destinations: [Destination]
     let confirmed: Destination?
     let listening: ListeningSettingsState.Activity?
     let conversation: ConversationLog
-    let select: @MainActor (Destination) async -> Void
+    let select: @MainActor (Destination, SessionSwitchWarning?, Bool) async -> SessionOpenResult
+    let showStation: () -> Void
 
     var body: some View {
         if destinations.isEmpty {
@@ -61,20 +85,56 @@ struct StationSessionsDetail: View {
                                    description: Text("Sessions appear when a connected Mac has a live target."))
                 .accessibilityIdentifier("shell.sessions.placeholder")
         } else {
-            List(destinations) { option in
-                let selected = option == confirmed
-                Button {
-                    Task { await select(option) }
-                } label: {
-                    SessionDetailLabel(option: option, selected: selected, listening: selected ? listening : nil,
-                                       message: option.latestMessage(in: conversation))
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("shell.sessions.row.\(option.id)")
-                .listRowBackground(StationRowSurface())
+            sessionRows.onDisappear { clearPresentation() }
+        }
+    }
+
+    private func clearPresentation() {
+        opening = nil
+        pending = nil
+        failed = false
+    }
+
+    private var sessionRows: some View {
+        List(destinations) { option in
+            let selected = option == confirmed
+            Button {
+                open(option)
+            } label: {
+                SessionDetailLabel(option: option, selected: selected, listening: selected ? listening : nil,
+                                   message: option.latestMessage(in: conversation))
             }
-            .accessibilityIdentifier("shell.sessions.list")
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier("shell.sessions.row.\(option.id)")
+            .listRowBackground(StationRowSurface())
+        }
+        .accessibilityIdentifier("shell.sessions.list")
+        .disabled(opening != nil)
+        .alert("Switch sessions?", isPresented: Binding(
+            get: { pending != nil }, set: { if !$0 { pending = nil } }
+        ), presenting: pending) { confirmed in
+            Button("Switch session") { open(confirmed.option, confirmedWarning: confirmed.warning) }
+            Button("Cancel", role: .cancel) {}
+        } message: { confirmation in
+            Text(confirmation.warning.message)
+        }
+        .alert("Could not open this session", isPresented: $failed) { Button("OK") {} }
+    }
+
+    private func open(_ option: Destination, confirmedWarning: SessionSwitchWarning? = nil) {
+        let request = UUID()
+        opening = request
+        // Selection belongs to the window. Only the result presentation depends on this view.
+        Task {
+            let result = await select(option, confirmedWarning, talkSession.owner != nil)
+            guard opening == request else { return }
+            opening = nil
+            switch result {
+            case .opened: showStation()
+            case .needsConfirmation(let warning): pending = PendingSwitch(option: option, warning: warning)
+            case .unavailable: failed = true
+            }
         }
     }
 }

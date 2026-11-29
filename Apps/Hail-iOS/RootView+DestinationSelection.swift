@@ -4,6 +4,20 @@ import HailCore
 import HailProtocol
 
 extension StationDestinationOwner {
+    func openSession(_ option: Destination, confirmedWarning: SessionSwitchWarning? = nil,
+                     manualTalkActive: Bool = false) async -> SessionOpenResult {
+        guard scenePhase == .active, availableDestinations.contains(option) else { return .unavailable }
+        let talkDestination = TalkDestinationID(endpointID: option.hostID, targetID: option.target.id)
+        if destination == option, connections.talkBinding(for: talkDestination) != nil { return .opened }
+        let ambientOn = connections.ambientController?.isOn == true
+        if let warning = SessionSwitchWarning(ambient: ambientOn, talk: manualTalkActive),
+           confirmedWarning != warning, confirmedWarning != .ambientAndTalk {
+            return .needsConfirmation(warning)
+        }
+        await select(option)
+        return scenePhase == .active && destination == option ? .opened : .unavailable
+    }
+
     var destination: Destination? {
         guard let authorizedConnectionGeneration = ambientRestoreAuthorization.authorizedGeneration(
             hostID: selectedHostID, targetID: selectedTargetID,
@@ -242,5 +256,28 @@ extension StationDestinationOwner {
         selectionAuthorizedForReadyConnection = false
         authorizedConnectionGeneration = nil
         await selectionStore.save(nil)
+    }
+}
+
+enum SessionSwitchWarning: Equatable {
+    case ambient, talk, ambientAndTalk
+
+    init?(ambient: Bool, talk: Bool) {
+        switch (ambient, talk) {
+        case (true, true): self = .ambientAndTalk
+        case (true, false): self = .ambient
+        case (false, true): self = .talk
+        case (false, false): return nil
+        }
+    }
+
+    var message: String {
+        let ambient = "Ambient listening may stop, along with a reply it is playing."
+        let talk = "Finish the Talk recording before switching if you want to send it."
+        switch self {
+        case .ambient: return ambient
+        case .talk: return talk
+        case .ambientAndTalk: return ambient + " " + talk
+        }
     }
 }
