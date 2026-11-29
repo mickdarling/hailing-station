@@ -15,6 +15,8 @@ private struct StdioWork {
 }
 /// Transport only. Scoped cleanup is not proof of provider-turn interruption or authentication.
 actor CodexStdioTransport {
+    typealias RequestSleep = @Sendable (Duration) async throws -> Void
+    private let requestSleep: RequestSleep
     private nonisolated let child: OwnedStdioChild
     private nonisolated let stopping = Mutex(false)
     private let limits: CodexStdioLimits
@@ -26,7 +28,9 @@ actor CodexStdioTransport {
     private var terminal: CodexStdioError?
     private var consumer: CheckedContinuation<CodexStdioNotification, any Error>?
     private var reader: Task<Void, Never>?
-    init(command: OwnedStdioCommand, limits: CodexStdioLimits = .init()) throws {
+    init(command: OwnedStdioCommand, limits: CodexStdioLimits = .init(),
+         requestSleep: @escaping RequestSleep = { try await Task.sleep(for: $0) }) throws {
+        self.requestSleep = requestSleep
         guard limits.requestTimeout > .zero, limits.requestTimeout <= .seconds(60),
               (1...4).contains(limits.maxRequests), (1...256).contains(limits.maxNotifications),
               (1...262_144).contains(limits.maxNotificationBytes), (1...65_536).contains(limits.maxFrameBytes) else {
@@ -36,10 +40,11 @@ actor CodexStdioTransport {
     }
     static func withTransport<Result: Sendable>(
         command: OwnedStdioCommand, limits: CodexStdioLimits = .init(),
+        requestSleep: @escaping RequestSleep = { try await Task.sleep(for: $0) },
         operation: @Sendable (CodexStdioTransport) async throws -> Result
     ) async throws -> Result {
         guard !Task.isCancelled else { throw CodexStdioError.stopped }
-        let transport = try CodexStdioTransport(command: command, limits: limits)
+        let transport = try CodexStdioTransport(command: command, limits: limits, requestSleep: requestSleep)
         return try await withTaskCancellationHandler {
             do { let result = try await operation(transport); await transport.join(); return result } catch {
                 await transport.join(); throw error
@@ -85,7 +90,7 @@ actor CodexStdioTransport {
     }
     private func schedule(_ id: Int64, data: Data) {
         let timer = Task {
-            do { try await Task.sleep(for: limits.requestTimeout) } catch { return }
+            do { try await requestSleep(limits.requestTimeout) } catch { return }
             if pending[id] != nil { fail(.timedOut) }
         }
         let writer = Task {

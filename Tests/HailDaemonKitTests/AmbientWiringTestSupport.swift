@@ -23,8 +23,8 @@ func ambientRig(
     destinations: VoiceDestinations? = nil, shortcuts: ShortcutRunner = ShortcutRunner(),
     routes: VoiceRoutes? = nil, startDeadline: TimeInterval = RightyoAmbientPipeline.defaultStartDeadline,
     ackDeadline: TimeInterval = RightyoAmbientPipeline.ackDeadline,
-    confirmTimeout: TimeInterval? = nil, guardPatterns: [GuardPattern]? = nil,
-    meeting: MeetingTestSettings = .init(),
+    confirmTimeout: TimeInterval? = nil, privacyClock: AmbientPrivacyClock = .init(),
+    guardPatterns: [GuardPattern]? = nil, meeting: MeetingTestSettings = .init(),
     acknowledgementHold: AcknowledgementHold? = nil, notSentQueued: NotSentQueued? = nil,
     notSentPlaying: NotSentPlaying? = nil,
     onEvent: (@Sendable (WebSocketListenerEvent) -> Void)? = nil,
@@ -43,7 +43,8 @@ func ambientRig(
     )
     (configuration.mediaTimeout, configuration.destinations) = (mediaTimeout, destinations)
     (configuration.duckTimeout, configuration.startDeadline) = (duckTimeout, startDeadline)
-    (configuration.ackDeadline, configuration.privacyConfirmTimeout) = (ackDeadline, confirmTimeout)
+    configuration.ackDeadline = ackDeadline
+    (configuration.privacyConfirmTimeout, configuration.privacyClock) = (confirmTimeout, privacyClock)
     (configuration.meetingTimeout, configuration.onMeetingChange) = (meeting.timeout, meeting.onChange)
     if let now = meeting.now { configuration.now = now }
     configuration.acknowledgementHold = acknowledgementHold?.wait
@@ -163,7 +164,6 @@ final class AmbientEventNames: Sendable {
     var all: [String] { names.withLock { $0 } }
     func record(_ event: WebSocketListenerEvent) { names.withLock { $0.append(event.event) } }
 }
-
 func audio(_ stream: UUID, _ sequence: Int, final: Bool = false) -> Frame {
     sessionFrame(target: RecipientTestRig.target,
                  payload: .audio(ambientSegment(stream: stream, sequence: sequence, isFinal: final)))

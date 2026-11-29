@@ -11,6 +11,9 @@ final class RightyoStdinWriter: Sendable {
         var writing = false, closing = false, closed = false, abandoned = false, failed = false
         var acceptsInput: Bool { !closing && !failed }
     }
+    // Capture the monotonic time source at construction; the dispatch writer does not inherit task locals.
+    @TaskLocal static var backlogClock: @Sendable () -> DispatchTime = { .now() }
+    private let now = RightyoStdinWriter.backlogClock
     private let input: Int32
     private let state = Mutex(State())
     private let exit: RightyoExitLatch
@@ -50,7 +53,7 @@ final class RightyoStdinWriter: Sendable {
         guard !chunk.isEmpty else { return state.withLock { $0.acceptsInput } }
         let (accepted, start) = state.withLock { state -> (Bool, Bool) in
             guard state.acceptsInput else { return (false, false) }
-            state.queue.append(.init(data: chunk, at: DispatchTime.now().uptimeNanoseconds,
+            state.queue.append(.init(data: chunk, at: now().uptimeNanoseconds,
                                      silence: leadingSilenceBytes))
             state.queued += chunk.count
             // Only queued prefixes reserve space; taking or evicting the last one restores the PCM budget.
@@ -95,8 +98,8 @@ final class RightyoStdinWriter: Sendable {
 
     private func next() -> RightyoPrefixedQueue.Item? {
         state.withLock { state in
-            let limit = UInt64(timing.backlogAge * 1e9), now = DispatchTime.now().uptimeNanoseconds
-            while let first = state.queue.first, now - first.at > limit { Self.dropOldest(&state) }
+            let limit = UInt64(timing.backlogAge * 1e9), instant = now().uptimeNanoseconds
+            while let first = state.queue.first, instant - first.at > limit { Self.dropOldest(&state) }
             if state.abandoned { while !state.queue.isEmpty { Self.dropOldest(&state) } }
             guard !state.queue.isEmpty else {
                 state.writing = false
@@ -123,7 +126,7 @@ final class RightyoStdinWriter: Sendable {
                 guard count < 0, errno == EAGAIN, exit.value == nil, !state.withLock({ $0.abandoned }) else {
                     return false
                 }
-                let age = DispatchTime.now().uptimeNanoseconds - at
+                let age = now().uptimeNanoseconds - at
                 if offset.isMultiple(of: 2), age > UInt64(timing.backlogAge * 1e9) {
                     state.withLock {
                         $0.inFlightRemaining = 0
@@ -194,5 +197,4 @@ private struct RightyoPrefixedQueue {
         return item
     }
 }
-
 #endif

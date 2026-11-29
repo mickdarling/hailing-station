@@ -793,6 +793,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         /// The bound on a privacy entry's announcement (#735 S-8 HS-C), nil for start + ack + margin (round 3: never a
         /// separate constant). Not configurable: tests only shorten it.
         var privacyConfirmTimeout: TimeInterval?
+        var privacyClock = AmbientPrivacyClock()
         var privacyBound: TimeInterval {
             privacyConfirmTimeout ?? startDeadline + ackDeadline + AmbientRightyoRouter.privacyConfirmMargin
         }
@@ -940,10 +941,11 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
     /// connection's notices and every clip waiting behind them.
     let mediaNotices = SerialTaskChain()
     /// The origin of the privacy ledgers' clock (#735 S-8 HS-C round 4).
-    let privacyEpoch = ContinuousClock.now
+    let privacyEpoch: ContinuousClock.Instant
 
     public init(configuration: Configuration, log: @escaping @Sendable (WebSocketListenerEvent) -> Void = { _ in }) {
         (self.configuration, self.log) = (configuration, log)
+        privacyEpoch = configuration.privacyClock.now()
         let (wakes, wake) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         self.wake = wake
         let worker = Task { [weak self] in
@@ -1692,6 +1694,7 @@ extension AmbientRightyoRouter {
             onAcknowledge: acknowledged(on: connection, target: target, listener: listener, notices: notices)
         )
         settings.gapClock = configuration.gapClock
+        settings.privacyClock = configuration.privacyClock
         settings.onGapFill = { [weak self] in self?.reportGap($0) }
         (settings.replyControl, settings.onAcknowledgementSkipped) = (configuration.replyControl, skipped())
         settings.heardRequests = heardRequests(on: connection, target: target, listener: listener, notices: notices)
@@ -2855,7 +2858,7 @@ extension AmbientRightyoRouter {
 
     /// Now on the privacy ledgers' clock (round 4), in seconds.
     var privacyNow: Double {
-        let elapsed = privacyEpoch.duration(to: .now).components
+        let elapsed = privacyEpoch.duration(to: configuration.privacyClock.now()).components
         return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
     }
 
@@ -3016,7 +3019,7 @@ extension AmbientRightyoRouter {
     private func waitForPrivacy(_ entry: Int, connection: UUID, until deadline: ContinuousClock.Instant) async {
         await withTaskGroup(of: Void.self) { group in
             group.addTask { await self.awaitSettled(entry, connection: connection) }
-            group.addTask { try? await Task.sleep(until: deadline) }
+            group.addTask { try? await self.configuration.privacyClock.sleepUntil(deadline) }
             defer { group.cancelAll() }
             await group.next()
         }

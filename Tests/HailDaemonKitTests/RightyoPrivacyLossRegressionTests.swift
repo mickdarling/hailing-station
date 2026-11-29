@@ -43,31 +43,6 @@ import Testing
         }
     }
 
-    /// The child copies stdin to this FIFO. Wait only for the requested bytes or the absolute deadline.
-    private func receive(_ descriptor: Int32, count: Int, until deadline: DispatchTime) throws -> Data {
-        var result = Data(), buffer = [UInt8](repeating: 0, count: count)
-        var ready = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-        while result.count < count {
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard now < deadline.uptimeNanoseconds else { break }
-            let timeout = Int32((deadline.uptimeNanoseconds - now) / 1_000_000)
-            let polled = poll(&ready, 1, timeout)
-            if polled < 0, errno == EINTR { continue }
-            if polled == 0 { break }
-            try #require(polled > 0)
-            let length = Darwin.read(descriptor, &buffer, count - result.count)
-            try #require(length > 0)
-            result.append(contentsOf: buffer.prefix(length))
-        }
-        return result
-    }
-
-    private func waitPastBacklogAge(from start: DispatchTime) async throws {
-        let age = (start + .milliseconds(2_100)).uptimeNanoseconds
-        let now = DispatchTime.now().uptimeNanoseconds
-        if now < age { try await Task.sleep(nanoseconds: age - now) }
-    }
-
     private static let fullPipeChild = """
         \(RightyoPrivacyLossRegressionTests.started(privateLaunch: false, positioned: true))
         IFS= read -r line <&3 || exit 1
@@ -80,15 +55,16 @@ import Testing
     @Test func publicStdinFlowsForLongerThanBacklogAgeWithControlFull() async throws {
         let fake = try AmbientPrivacyAudioGateTests.fake(Self.fullPipeChild)
         defer { fake.cleanUp() }
-        let path = fake.directory.appendingPathComponent("received").path
-        try #require(mkfifo(path, 0o600) == 0)
-        let reader = open(path, O_RDWR | O_NONBLOCK)
-        try #require(reader >= 0)
-        defer { close(reader) }
+        let fifo = try PacedFIFO(at: fake.directory.appendingPathComponent("received").path)
         let retry = Mutex<(@Sendable () -> Void)?>(nil)
-        let pipeline = try Self.pipeline(fake, privateLaunch: false) { config in
-            config.privacyRetryClock.schedule = { _, work in retry.withLock { $0 = work } }
-        }
+        let clock = ProgressTestClock().clock
+        let pipeline = try RightyoStdinWriter.$backlogClock.withValue({ fifo.now }, operation: {
+            try Self.pipeline(fake, privateLaunch: false) { config in
+                config.privacyClock = AmbientPrivacyClock(now: clock.now, sleepUntil: clock.sleepUntil)
+                config.privacyRetryClock.now = { fifo.now }
+                config.privacyRetryClock.schedule = { _, work in retry.withLock { $0 = work } }
+            }
+        })
         #expect(pipeline.reportDuck(true))
         let run = Task { try await pipeline.run() }
         defer { pipeline.finishInput() }
@@ -97,19 +73,19 @@ import Testing
         #expect(!pipeline.reportDuck(false))
         let first = Data([1, 2]), second = Data([3, 4])
         try #require(pipeline.requestOutcomes.supported)
-        let start = DispatchTime.now()
+        let start = fifo.now
         #expect(pipeline.send(audio: first))
-        #expect(try receive(reader, count: first.count, until: start + .seconds(2)) == first)
-        try await waitPastBacklogAge(from: start)
+        #expect(try await fifo.receive(count: first.count, until: start + .seconds(2)) == first)
+        fifo.advance(to: start + .milliseconds(2_100))
         try proveFull(pipeline)
         #expect(pipeline.send(audio: second))
-        #expect(try receive(reader, count: second.count, until: start + .seconds(4)) == second)
+        #expect(try await fifo.receive(count: second.count, until: start + .seconds(4)) == second)
         let expire = try #require(retry.withLock { $0 })
         expire()
         #expect(pipeline.privacyControl.active && pipeline.requestOutcomes.generation == nil)
         let last = Data([5, 6])
         #expect(pipeline.send(audio: last))
-        #expect(try receive(reader, count: last.count, until: start + .seconds(4)) == last)
+        #expect(try await fifo.receive(count: last.count, until: start + .seconds(4)) == last)
         pipeline.finishInput()
         let summary = try await run.value
         #expect(summary.child.writtenBytes == 6 && summary.child.droppedBytes == 0)
@@ -149,6 +125,44 @@ import Testing
         #expect(AmbientPrivacyAudioGateTests.heard(fake) == Data([1, 2, 3, 4]))
         #expect(try fake.recorded("before") == "{\"media\":true}\n")
         #expect(try fake.recorded("after") == "{\"duck\":false}\n")
+    }
+}
+
+// Nonblocking FIFO reads share a timeline with stdin eviction and privacy-off retries. Only an
+// unsuccessful readiness poll spends a poll interval. Waiting to be scheduled never ages an audio chunk.
+private final class PacedFIFO: Sendable {
+    private let descriptor: Int32
+    private let instant = Mutex(DispatchTime.now())
+
+    init(at path: String) throws {
+        try #require(mkfifo(path, 0o600) == 0)
+        let reader = open(path, O_RDWR | O_NONBLOCK)
+        try #require(reader >= 0)
+        descriptor = reader
+    }
+    deinit { close(descriptor) }
+    var now: DispatchTime { instant.withLock { $0 } }
+    func advance(to time: DispatchTime) { instant.withLock { $0 = max($0, time) } }
+
+    func receive(count: Int, until deadline: DispatchTime) async throws -> Data {
+        var result = Data(), buffer = [UInt8](repeating: 0, count: count)
+        var ready = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        while result.count < count, now < deadline {
+            try Task.checkCancellation()
+            let polled = poll(&ready, 1, 0)
+            if polled < 0, errno == EINTR { continue }
+            if polled == 0 {
+                try await Task.sleep(for: .milliseconds(5))
+                advance(to: now + .milliseconds(5))
+                continue
+            }
+            try #require(polled > 0)
+            let length = Darwin.read(descriptor, &buffer, count - result.count)
+            if length < 0, errno == EINTR { continue }
+            try #require(length > 0)
+            result.append(contentsOf: buffer.prefix(length))
+        }
+        return result
     }
 }
 #endif
