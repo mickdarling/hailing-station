@@ -74,10 +74,7 @@ extension StationRootView {
             content.modifier(ClassicTranscriptSizing())
                 .environment(\.stationSectionOpener, StationSectionOpener { navigation.apply(.select($0)) })
         case .sessions:
-            StationSessionsDetail(destinations: availableDestinations, confirmed: confirmed,
-                                  listening: confirmedListeningActivity, conversation: connections.conversation,
-                                  select: select)
-                .navigationTitle(section.title)
+            sessionsDetail(confirmed: confirmed).navigationTitle(section.title)
         case .devices:
             #if os(macOS)
             ConnectivityLabView(store: connections, endpointsChanged: persist, showsDevicesPage: true)
