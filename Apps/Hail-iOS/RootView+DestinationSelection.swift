@@ -6,16 +6,20 @@ import HailProtocol
 extension StationDestinationOwner {
     func openSession(_ option: Destination, confirmedWarning: SessionSwitchWarning? = nil,
                      manualTalkActive: Bool = false) async -> SessionOpenResult {
-        guard scenePhase == .active, availableDestinations.contains(option) else { return .unavailable }
-        let talkDestination = TalkDestinationID(endpointID: option.hostID, targetID: option.target.id)
-        if destination == option, connections.talkBinding(for: talkDestination) != nil { return .opened }
+        guard scenePhase == .active, let current = availableDestinations.first(where: {
+            $0.hostID == option.hostID && $0.target.id == option.target.id
+        }) else { return .unavailable }
+        let talkDestination = TalkDestinationID(endpointID: current.hostID, targetID: current.target.id)
+        if destination == current, connections.talkBinding(for: talkDestination) != nil { return .opened }
         let ambientOn = connections.ambientController?.isOn == true
         if let warning = SessionSwitchWarning(ambient: ambientOn, talk: manualTalkActive),
            confirmedWarning != warning, confirmedWarning != .ambientAndTalk {
             return .needsConfirmation(warning)
         }
-        await select(option)
-        return scenePhase == .active && destination == option ? .opened : .unavailable
+        await select(current)
+        guard scenePhase == .active, let selected = destination,
+              selected.hostID == current.hostID, selected.target.id == current.target.id else { return .unavailable }
+        return .opened
     }
 
     var destination: Destination? {

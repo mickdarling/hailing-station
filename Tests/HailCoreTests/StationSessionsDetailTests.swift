@@ -84,7 +84,7 @@ struct StationSessionsDetailTests {
         await rig.close()
     }
 
-    @Test func switchingWithAmbientAndTalkOffPreservesThePlayingReply() async throws {
+    @Test func bufferedReplyAudioPlaysOutAfterSameHostSwitchWithAmbientAndTalkOff() async throws {
         let rig = try AmbientReconnectRig()
         try await rig.start(listening: false)
         let root = try RootView(rig: rig, selectionStore: RootSelectionStore())
@@ -92,6 +92,7 @@ struct StationSessionsDetailTests {
         let audio = IdleRig()
         root.playback = audio.controller
         let reply = ReplyDescriptor(id: UUID(), hostID: rig.endpoint.id, targetID: rig.target.id, audioStreamID: UUID())
+        // The final frame is already buffered before switching. Later host delivery is outside this fixture.
         let event = idleAudio(reply, sequence: 0, final: true, byte: 1, endpoint: rig.endpoint.id)
         root.playback.ingest(event)
         #expect(audio.controller.isReplyAudioOutputBusy)

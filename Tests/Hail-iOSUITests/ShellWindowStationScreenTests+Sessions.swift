@@ -4,6 +4,27 @@ import notify
 
 @MainActor
 extension ShellWindowStationScreenTests {
+    func testConfirmedSwitchUsesLiveTargetAfterDisplayNameRefresh() {
+        let fixture = StationAnnexRenameFixture(id: UUID())
+        let refreshed = expectation(description: "Annex reconnected with its renamed target")
+        let token = observeSelectionEvent(fixture.refreshed, fulfilling: refreshed)
+        defer { notify_cancel(token) }
+
+        let app = openSessionsWithAudio([StationAnnexRenameFixture.argument, fixture.id.uuidString])
+        let list = element("shell.sessions.list", in: stationWindow(in: app))
+        let annex = sessionRow("annex", in: list)
+        assertRow(annex, contains: "Workbench")
+        activate(annex)
+        let confirmation = app.buttons["Switch session"]
+        waitUntilHittable(confirmation)
+
+        XCTAssertEqual(notify_post(fixture.refresh), UInt32(NOTIFY_STATUS_OK))
+        wait(for: [refreshed], timeout: 5)
+        activate(confirmation)
+
+        assertConfirmed(host: "Annex Mac", target: StationAnnexRenameFixture.targetName, on: destinationPicker(in: app))
+    }
+
     func testNewSessionsRowSupersedesSelectionWaitingForPong() {
         let fixture = StationSessionSwitchFixture(id: UUID())
         let waiting = expectation(description: "Annex is holding the selection pong")

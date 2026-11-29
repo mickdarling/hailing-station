@@ -41,6 +41,9 @@ extension StationScreenSeed {
         if self == .destinations || self == .sessionAudio,
            let annex = try? HostEndpoint(id: "annex", name: "Annex Mac", url: url.appendingPathComponent("annex")) {
             await store.upsert(annex)
+            #if os(iOS) && targetEnvironment(simulator)
+            StationAnnexRenameFixture.requested?.arm(in: store, host: annex.id)
+            #endif
             await store.connect(annex.id)
         }
     }
@@ -113,25 +116,19 @@ private final class StationSeedPlayer: ReplyAudioPlaying {
     func setMuted(_ muted: Bool) {}
 }
 
-private struct StationSeedConnector: WebSocketConnecting {
-    let streamAudio: Bool
-    func open(url: URL, subprotocol: String) async throws -> any WebSocketTransport {
-        guard url.host() == "station.invalid" else { throw HostConnectionFailure.notReady }
-        return StationSeedSocket(streamAudio: streamAudio, holdPong: url.lastPathComponent == "annex")
-    }
-}
-
 /// No network, microphone or application-input implementation. Only the selection handshake is supported.
-private actor StationSeedSocket: WebSocketTransport {
+actor StationSeedSocket: WebSocketTransport {
     let streamAudio: Bool
+    let targetName: String
     private var frames: [Data] = []
     private var waiting: CheckedContinuation<Data, any Error>?
     private var holdPong: Bool
     private var hasSelectedTarget = false
     private var closed = false
-    init(streamAudio: Bool, holdPong: Bool) {
+    init(streamAudio: Bool, holdPong: Bool, targetName: String) {
         self.streamAudio = streamAudio
         self.holdPong = holdPong
+        self.targetName = targetName
     }
 
     func send(_ data: Data) async throws {
@@ -146,7 +143,7 @@ private actor StationSeedSocket: WebSocketTransport {
                                         capabilities: capabilities, deviceName: "Studio Mac"))
         case .listTargets:
             response = .targets([
-                TargetInfo(id: "tmux:ui-test-seed", kind: "tmux", name: "Workbench", alive: true),
+                TargetInfo(id: "tmux:ui-test-seed", kind: "tmux", name: targetName, alive: true),
                 TargetInfo(id: "tmux:archive", kind: "tmux", name: "Archive", alive: false)
             ])
         case .ping(let nonce):

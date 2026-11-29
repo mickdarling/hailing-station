@@ -141,7 +141,7 @@ extension ShellWindowStationScreenTests {
     }
     #endif
 
-    private func openSessionsWithAudio(_ arguments: [String] = []) -> XCUIApplication {
+    func openSessionsWithAudio(_ arguments: [String] = []) -> XCUIApplication {
         let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "sessionAudio",
                                                                 "-seed-conversation", "4"] + arguments)
         activate(destinationPicker(in: app))
@@ -165,8 +165,8 @@ extension ShellWindowStationScreenTests {
         XCTAssertFalse(element("shell.sessions.list", in: window).exists)
     }
 
-    func assertConfirmed(host: String, on picker: XCUIElement) {
-        let confirmed = NSPredicate(format: "value == %@", "Destination: Mac \(host), Terminal Workbench.")
+    func assertConfirmed(host: String, target: String = "Workbench", on picker: XCUIElement) {
+        let confirmed = NSPredicate(format: "value == %@", "Destination: Mac \(host), Terminal \(target).")
         let changed = XCTNSPredicateExpectation(predicate: confirmed, object: picker)
         XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 8), .completed)
     }
@@ -186,7 +186,7 @@ extension ShellWindowStationScreenTests {
     private func containingText(_ text: String) -> NSPredicate {
         NSPredicate(format: "label CONTAINS %@ OR title CONTAINS %@ OR value CONTAINS %@", text, text, text)
     }
-    private func assertRow(_ row: XCUIElement, contains text: String) {
+    func assertRow(_ row: XCUIElement, contains text: String) {
         let expectation = XCTNSPredicateExpectation(predicate: containingText(text), object: row)
         XCTAssertEqual(XCTWaiter.wait(for: [expectation], timeout: 8), .completed, text)
     }

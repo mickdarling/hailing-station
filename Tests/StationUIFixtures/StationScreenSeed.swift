@@ -55,5 +55,20 @@ struct StationSessionSwitchFixture: Sendable {
         guard await iterator.next() != nil else { throw CancellationError() }
     }
 }
+
+struct StationAnnexRenameFixture: Sendable {
+    static let argument = "-rename-annex-target"
+    static let targetName = "Refreshed Console"
+    let id: UUID
+    var refresh: String { "com.mickdarling.Hail.ui-fixture.annex-refresh.\(id)" }
+    var refreshed: String { "com.mickdarling.Hail.ui-fixture.annex-refreshed.\(id)" }
+
+    static var requested: Self? {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: argument), arguments.indices.contains(index + 1),
+              let id = UUID(uuidString: arguments[index + 1]) else { return nil }
+        return Self(id: id)
+    }
+}
 #endif
 #endif
