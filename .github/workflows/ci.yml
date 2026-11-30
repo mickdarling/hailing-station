@@ -62,6 +62,11 @@ jobs:
             paths="$RUNNER_TEMP/ci-changed-paths"
             git diff --no-renames --name-only -z "origin/$BASE_REF"...HEAD > "$paths"
             while IFS= read -r -d '' path; do
+              # CI and script inputs require the simulator, even when verify treats
+              # a file under .github as documentation.
+              case "$path" in
+                .github/*|scripts/*) app_changed=true ;;
+              esac
               case "$path" in
                 # Keep verification inputs ahead of the Markdown exclusion.
                 docs/testing/*)
@@ -77,7 +82,7 @@ jobs:
               case "$path" in
                 Apps/*) app_changed=true; continue ;;
                 Tests/Hail-iOSUITests/*|Tests/StationUIFixtures/*)
-                  ui_tests_changed=true; swift_core_changed=true; continue ;;
+                  app_changed=true; ui_tests_changed=true; swift_core_changed=true; continue ;;
               esac
               ui_only=false
               case "$path" in
@@ -85,9 +90,11 @@ jobs:
                   swift_core_changed=true; app_changed=true; protocol_changed=true ;;
                 fixtures/*|scripts/check_schema.py|scripts/tests/test_check_schema.py)
                   swift_core_changed=true; protocol_changed=true ;;
-                Sources/*|Brewfile|project.yml|scripts/verify.sh)
+                Sources/HailDaemonKit/*|Sources/haild/*|Tests/HailDaemonKitTests/*|Tests/HailCoachingCommandTests/*|Tests/ReplyCLITests/*|Tests/LocalIntentEvalTests/*)
+                  swift_core_changed=true ;;
+                Sources/*|Tests/*|Brewfile|project.yml)
                   swift_core_changed=true; app_changed=true ;;
-                Tests/*|scripts/*|.github/workflows/*|.swiftlint.yml|*/.swiftlint.yml)
+                scripts/*|.github/workflows/*|.swiftlint.yml|*/.swiftlint.yml)
                   swift_core_changed=true ;;
                 # Unclassified inputs may be dependencies of any lane.
                 *) swift_core_changed=true; app_changed=true; protocol_changed=true ;;
@@ -110,6 +117,8 @@ jobs:
         run: python3 scripts/check-host-paths.py "$BASE_SHA..$HEAD_SHA"
       - name: Host-path guard tests
         run: python3 -m unittest scripts/tests/test_host_paths.py
+      - name: CI path and gate tests
+        run: python3 -m unittest scripts/tests/test_ci.py
 
   verify:
     name: verify
@@ -168,8 +177,8 @@ jobs:
     needs: [changes]
     if: >-
       github.event_name != 'pull_request' ||
-      (needs.changes.outputs.docs_only != 'true' &&
-      (needs.changes.outputs.app_changed == 'true' || needs.changes.outputs.ui_tests_changed == 'true'))
+      needs.changes.outputs.app_changed == 'true' ||
+      needs.changes.outputs.ui_tests_changed == 'true'
     runs-on: macos-26
     # The full simulator matrix exceeded 90 minutes on the shared validation Mac (#1492).
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 150 || 30 }}
@@ -233,10 +242,24 @@ jobs:
           VERIFY: ${{ needs.verify.result }}
           SIMULATOR: ${{ needs.simulator.result }}
           PROTOCOL: ${{ needs.protocol.result }}
+          APP_CHANGED: ${{ needs.changes.outputs.app_changed }}
+          UI_TESTS_CHANGED: ${{ needs.changes.outputs.ui_tests_changed }}
         run: |
           echo "changes=$CHANGES verify=$VERIFY simulator=$SIMULATOR protocol=$PROTOCOL"
           test "$CHANGES" = success || exit 1
-          for r in "$VERIFY" "$SIMULATOR" "$PROTOCOL"; do
+          for flag in APP_CHANGED UI_TESTS_CHANGED; do
+            case "${!flag}" in
+              true|false) ;;
+              *) echo "::error::Missing or invalid simulator classifier output: $flag"; exit 1 ;;
+            esac
+          done
+          case "$SIMULATOR" in
+            success) ;;
+            skipped)
+              [[ "$GITHUB_EVENT_NAME" == pull_request && "$APP_CHANGED" == false && "$UI_TESTS_CHANGED" == false ]] || exit 1 ;;
+            *) exit 1 ;;
+          esac
+          for r in "$VERIFY" "$PROTOCOL"; do
             if [[ "$GITHUB_EVENT_NAME" == pull_request && "$r" == skipped ]]; then continue; fi
             test "$r" = success || exit 1
           done
