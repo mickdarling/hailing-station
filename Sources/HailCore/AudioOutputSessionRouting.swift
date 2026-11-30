@@ -1,7 +1,7 @@
+import Foundation
 import HailProtocol
 #if os(iOS)
 import AVFoundation
-import Foundation
 #endif
 
 // The scripted driver and iOS adapter share the same synchronous observation boundary.
@@ -107,6 +107,35 @@ struct ObservedPolicyRoute {
     }
 }
 
+/// One preference for the shared session, even if two ambient capture runs overlap during handoff.
+@MainActor
+final class AmbientCaptureIOBufferPreference {
+    @TaskLocal static var isAmbient = false
+    private static let duration = 0.04
+    private let read: @MainActor () -> TimeInterval
+    private let write: @MainActor (TimeInterval) throws -> Void
+    private var runs: Set<UUID> = []
+    private var previous: TimeInterval?
+
+    init(read: @escaping @MainActor () -> TimeInterval, write: @escaping @MainActor (TimeInterval) throws -> Void) {
+        self.read = read
+        self.write = write
+    }
+
+    func begin(_ run: UUID) {
+        let first = runs.isEmpty
+        guard runs.insert(run).inserted, first else { return }
+        let saved = previous ?? read()
+        // A route can reject a hardware preference. Capture can still start with the system's duration.
+        if (try? write(Self.duration)) != nil { previous = saved }
+    }
+
+    func end(_ run: UUID) {
+        guard runs.remove(run) != nil, runs.isEmpty, let previous else { return }
+        if (try? write(previous)) != nil { self.previous = nil }
+    }
+}
+
 #if os(iOS)
 extension AudioRoutePorts {
     init(_ route: AVAudioSessionRouteDescription?) {
@@ -144,6 +173,11 @@ extension AudioRouteSettings {
 /// AVFoundation translation and effects only; the shared pure policy owns the decisions (#852).
 @MainActor
 enum AudioOutputSessionRouting {
+    static let ambientIOBufferPreference = AmbientCaptureIOBufferPreference(
+        read: { AVAudioSession.sharedInstance().preferredIOBufferDuration },
+        write: { try AVAudioSession.sharedInstance().setPreferredIOBufferDuration($0) }
+    )
+
     struct Snapshot: Sendable {
         let reasonRaw: UInt
         let previous: AudioRoutePorts

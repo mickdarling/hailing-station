@@ -93,6 +93,8 @@ public final class AVAudioEngineCapture: AudioCapturing {
     private let routeOverrideWindow: AppRouteOverrideWindow
     private var continuation: AsyncStream<AudioCaptureBuffer>.Continuation?
     private var sessionOwners: AudioSessionOwners?
+    var prefersAmbientIOBuffer = false
+    var ambientIOBufferPreference: AmbientCaptureIOBufferPreference?
     private var runID: UUID?
     private var admission: AudioCaptureAdmission?
     /// A system-ending run stays shut even if transport restoration reopens its shared admission.
@@ -119,6 +121,7 @@ public final class AVAudioEngineCapture: AudioCapturing {
         self.init(engine: engine, notificationCenter: notificationCenter, operations: .live, stallPolicy: stallPolicy)
         #if os(iOS)
         sessionOwners = .shared
+        ambientIOBufferPreference = AudioOutputSessionRouting.ambientIOBufferPreference
         #endif
     }
 
@@ -159,6 +162,9 @@ public final class AVAudioEngineCapture: AudioCapturing {
 
         admission = AudioCaptureAdmission.current ?? AudioCaptureAdmission()
         endingAdmission = AudioCaptureAdmission()
+        if prefersAmbientIOBuffer || AmbientCaptureIOBufferPreference.isAmbient {
+            ambientIOBufferPreference?.begin(id)
+        }
         installTap(streamContinuation)
         observeEndingSignals()
         sessionOwners?.claim(self)
@@ -241,6 +247,7 @@ public final class AVAudioEngineCapture: AudioCapturing {
 /// The stall watchdog (#443). It runs on the main actor for one run; `stop` cancels it.
 extension AVAudioEngineCapture {
     public func stop() {
+        let endingRun = runID
         runID = nil // Retire before finishing the stream can enqueue its termination callback.
         routeEnd?.cancel()
         routeEnd = nil
@@ -252,6 +259,7 @@ extension AVAudioEngineCapture {
             tap.installed = false
         }
         operations.stop(engine)
+        if let endingRun { ambientIOBufferPreference?.end(endingRun) }
         sessionOwners?.release(self)
         continuation?.finish()
         continuation = nil

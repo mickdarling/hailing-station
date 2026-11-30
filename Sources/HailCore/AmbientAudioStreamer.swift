@@ -337,13 +337,6 @@ public final class AmbientAudioStreamer {
         Task { @MainActor in capture.stop() }
     }
 
-    /// Engine capture with voice processing so reply playback is echo-cancelled rather than re-streamed.
-    /// Call after `ManagedAudioSession` has activated a play-and-record session.
-    public static func voiceProcessingCapture(engine: AVAudioEngine = AVAudioEngine()) throws -> AVAudioEngineCapture {
-        try engine.inputNode.setVoiceProcessingEnabled(true)
-        return AVAudioEngineCapture(engine: engine)
-    }
-
     /// Segments dropped because the send backlog exceeded one second.
     public var droppedChunkCount: Int { get async { await queue?.droppedCount ?? 0 } }
     /// Capture buffers dropped because more than about one second waited for conversion.
@@ -353,7 +346,7 @@ public final class AmbientAudioStreamer {
         guard pump == nil else { throw AudioCaptureError.alreadyRunning }
         let identity = makeStreamID()
         let encoder = try AmbientAudioEncoder(streamID: identity, isResume: opensAsResume)
-        let buffers = try AudioCaptureAdmission.$current.withValue(admission) { try capture.start() }
+        let buffers = try startCapture()
         let current = UUID()
         let queue = makeQueue(run: current)
         self.queue = queue
@@ -462,6 +455,23 @@ public final class AmbientAudioStreamer {
         let tail = converted ? ((try? encoder.finish()) ?? encoder.abandon()) : encoder.abandon()
         for segment in tail { await queue.enqueue(segment) }
         await queue.waitUntilIdle()
+    }
+}
+
+extension AmbientAudioStreamer {
+    /// Engine capture with voice processing so reply playback is echo-cancelled rather than re-streamed.
+    /// Call after `ManagedAudioSession` has activated a play-and-record session.
+    public static func voiceProcessingCapture(engine: AVAudioEngine = AVAudioEngine()) throws -> AVAudioEngineCapture {
+        try engine.inputNode.setVoiceProcessingEnabled(true)
+        let capture = AVAudioEngineCapture(engine: engine)
+        capture.prefersAmbientIOBuffer = true
+        return capture
+    }
+
+    private func startCapture() throws -> AsyncStream<AudioCaptureBuffer> {
+        try AmbientCaptureIOBufferPreference.$isAmbient.withValue(true) {
+            try AudioCaptureAdmission.$current.withValue(admission) { try capture.start() }
+        }
     }
 }
 
