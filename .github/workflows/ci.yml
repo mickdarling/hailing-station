@@ -85,6 +85,8 @@ jobs:
                   swift_core_changed=true; app_changed=true; protocol_changed=true ;;
                 fixtures/*|scripts/check_schema.py|scripts/tests/test_check_schema.py)
                   swift_core_changed=true; protocol_changed=true ;;
+                Sources/HailDaemonKit/*|Sources/haild/*|Tests/HailDaemonKitTests/*|Tests/HailCoachingCommandTests/*|Tests/ReplyCLITests/*|Tests/LocalIntentEvalTests/*)
+                  swift_core_changed=true ;;
                 Sources/*|Brewfile|project.yml|scripts/verify.sh)
                   swift_core_changed=true; app_changed=true ;;
                 Tests/*|scripts/*|.github/workflows/*|.swiftlint.yml|*/.swiftlint.yml)
@@ -110,6 +112,8 @@ jobs:
         run: python3 scripts/check-host-paths.py "$BASE_SHA..$HEAD_SHA"
       - name: Host-path guard tests
         run: python3 -m unittest scripts/tests/test_host_paths.py
+      - name: CI path and gate tests
+        run: python3 -m unittest scripts/tests/test_ci.py
 
   verify:
     name: verify
@@ -233,10 +237,28 @@ jobs:
           VERIFY: ${{ needs.verify.result }}
           SIMULATOR: ${{ needs.simulator.result }}
           PROTOCOL: ${{ needs.protocol.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          PROTOCOL_CHANGED: ${{ needs.changes.outputs.protocol_changed }}
+          SWIFT_CORE_CHANGED: ${{ needs.changes.outputs.swift_core_changed }}
+          APP_CHANGED: ${{ needs.changes.outputs.app_changed }}
+          UI_TESTS_CHANGED: ${{ needs.changes.outputs.ui_tests_changed }}
+          UI_ONLY: ${{ needs.changes.outputs.ui_only }}
         run: |
           echo "changes=$CHANGES verify=$VERIFY simulator=$SIMULATOR protocol=$PROTOCOL"
           test "$CHANGES" = success || exit 1
-          for r in "$VERIFY" "$SIMULATOR" "$PROTOCOL"; do
+          for flag in DOCS_ONLY PROTOCOL_CHANGED SWIFT_CORE_CHANGED APP_CHANGED UI_TESTS_CHANGED UI_ONLY; do
+            case "${!flag}" in
+              true|false) ;;
+              *) echo "::error::Missing or invalid classifier output: $flag"; exit 1 ;;
+            esac
+          done
+          case "$SIMULATOR" in
+            success) ;;
+            skipped)
+              [[ "$GITHUB_EVENT_NAME" == pull_request && "$APP_CHANGED" == false && "$UI_TESTS_CHANGED" == false ]] || exit 1 ;;
+            *) exit 1 ;;
+          esac
+          for r in "$VERIFY" "$PROTOCOL"; do
             if [[ "$GITHUB_EVENT_NAME" == pull_request && "$r" == skipped ]]; then continue; fi
             test "$r" = success || exit 1
           done
