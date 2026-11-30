@@ -1,6 +1,5 @@
 import Foundation
 import HailProtocol
-import Synchronization
 import Testing
 @testable import HailDaemonKit
 
@@ -38,48 +37,37 @@ import Testing
     private func measure(
         _ descriptor: ReplyDescriptor, socket: String, terminal: URLSessionWebSocketTask
     ) async throws {
-        let backlog = SocketReplyBacklog()
-        let reader = Task { try await readReply(on: terminal, backlog: backlog) }
-        defer { reader.cancel(); terminal.cancel(with: .normalClosure, reason: nil) }
+        var backlog = SocketReplyBacklog()
         var pacer = ReplyStreamPacer()
         let start = ContinuousClock.now
+        var sendAt = start
         var rendered = 0.0
         for sequence in 0..<37 {
             let frame = socketBacklogFrame(descriptor, sequence: sequence)
             guard case .audio(let audio) = frame.payload else { throw TestSupportError.expectedOneControl }
             let seconds = ReplyStreamPacer.seconds(pcm16Bytes: audio.bytes.count, sampleRate: 24_000)
             rendered += seconds
-            try await Task.sleep(until: start.advanced(by: .seconds(rendered / 2.5)), clock: .continuous)
-            let sendAt = try pacer.admit(audio: seconds, at: .now)
-            try await Task.sleep(until: sendAt, clock: .continuous)
+            let readyAt = start + .seconds(rendered / 2.5)
+            sendAt = try pacer.admit(audio: seconds, at: max(readyAt, sendAt))
+            // Run the renderer and playout on the same fixture timeline. Each step still requires real socket I/O.
+            // Charge a send before a read at the same instant, so a frame crossing that boundary counts as unread.
+            while backlog.result.read < sequence, let readAt = backlog.nextReadAt, readAt < sendAt {
+                try await backlog.read(on: terminal)
+            }
             let encoded = try FrameCoding.encode(frame)
             let response = try await submit(encoded, socket: socket)
             try #require(response.delivered == 1)
-            backlog.sent(sequence, pcm: audio.bytes.count, json: encoded.count, seconds: seconds)
+            backlog.sent(sequence, pcm: audio.bytes.count, json: encoded.count, seconds: seconds, at: sendAt)
         }
-        try await reader.value
+        while backlog.result.read < 37 { try await backlog.read(on: terminal) }
         let result = backlog.result
         print("#904 socket: frames=\(result.frames) pcmBytes=\(result.pcm) jsonBytes=\(result.json) "
               + "leadSeconds=\(result.lead)")
-        #expect(result.frames <= 5) // Includes a frame crossing the submit/read observation boundary.
+        #expect(result.frames <= 5)
         #expect(result.pcm <= 300_000)
-        // One full frame plus 1 s for loopback observation scheduling under CI load.
-        #expect(result.lead <= ReplyStreamPacer.leadSeconds + 1.25 + TestTiming.bound(1))
+        // Preserve the original lead budget including the full frame and 1 s of observation slack.
+        #expect(result.lead <= ReplyStreamPacer.leadSeconds + 1.25 + 1)
         #expect(result.read == 37)
-    }
-
-    private func readReply(on terminal: URLSessionWebSocketTask, backlog: SocketReplyBacklog) async throws {
-        var first: ContinuousClock.Instant?
-        var consumed = 0.0
-        for sequence in 0..<37 {
-            if let first { try await Task.sleep(until: first.advanced(by: .seconds(consumed)), clock: .continuous) }
-            let frame = try await recipientSocketReceive(on: terminal, step: "synthetic paced reader")
-            guard case .audio(let audio) = frame.payload else { throw TestSupportError.expectedOneControl }
-            try #require(audio.sequence == sequence)
-            first = first ?? .now
-            backlog.read(sequence)
-            consumed += ReplyStreamPacer.seconds(pcm16Bytes: audio.bytes.count, sampleRate: 24_000)
-        }
     }
 }
 
@@ -92,42 +80,37 @@ private func socketBacklogFrame(_ descriptor: ReplyDescriptor, sequence: Int) ->
 }
 
 /// Counts acknowledged host sends not yet read by the application. URLSession/kernel prefetch is not observable.
-private final class SocketReplyBacklog: Sendable {
+private struct SocketReplyBacklog {
     struct Result {
         var frames = 0, pcm = 0, json = 0, read = 0
         var lead = 0.0
     }
-    private struct State {
-        var unread: [Int: (pcm: Int, json: Int)] = [:]
-        var read: Set<Int> = []
-        var first: ContinuousClock.Instant?
-        var audio = 0.0
-        var result = Result()
-    }
-    private let state = Mutex(State())
-    var result: Result { state.withLock { $0.result } }
+    private var unread: [Int: (pcm: Int, json: Int)] = [:]
+    private var firstSendAt: ContinuousClock.Instant?
+    private var audio = 0.0
+    private(set) var nextReadAt: ContinuousClock.Instant?
+    private(set) var result = Result()
 
-    func sent(_ sequence: Int, pcm: Int, json: Int, seconds: Double) {
-        state.withLock { value in
-            let now = ContinuousClock.now
-            let first = value.first ?? now
-            value.first = first
-            value.audio += seconds
-            if !value.read.contains(sequence) { value.unread[sequence] = (pcm, json) }
-            value.result.frames = max(value.result.frames, value.unread.count)
-            value.result.pcm = max(value.result.pcm, value.unread.values.reduce(0) { $0 + $1.pcm })
-            value.result.json = max(value.result.json, value.unread.values.reduce(0) { $0 + $1.json })
-            let elapsed = first.duration(to: now).components
-            value.result.lead = max(value.result.lead,
-                value.audio - Double(elapsed.seconds) - Double(elapsed.attoseconds) / 1e18)
-        }
+    mutating func sent(_ sequence: Int, pcm: Int, json: Int, seconds: Double, at sendAt: ContinuousClock.Instant) {
+        let first = firstSendAt ?? sendAt
+        firstSendAt = first
+        nextReadAt = nextReadAt ?? first
+        audio += seconds
+        unread[sequence] = (pcm, json)
+        result.frames = max(result.frames, unread.count)
+        result.pcm = max(result.pcm, unread.values.reduce(0) { $0 + $1.pcm })
+        result.json = max(result.json, unread.values.reduce(0) { $0 + $1.json })
+        let elapsed = first.duration(to: sendAt).components
+        result.lead = max(result.lead, audio - Double(elapsed.seconds) - Double(elapsed.attoseconds) / 1e18)
     }
 
-    func read(_ sequence: Int) {
-        state.withLock {
-            $0.read.insert(sequence)
-            $0.unread[sequence] = nil
-            $0.result.read = $0.read.count
-        }
+    mutating func read(on terminal: URLSessionWebSocketTask) async throws {
+        let frame = try await recipientSocketReceive(on: terminal, step: "synthetic paced reader", within: .seconds(45))
+        guard case .audio(let audio) = frame.payload else { throw TestSupportError.expectedOneControl }
+        try #require(audio.sequence == result.read)
+        unread[audio.sequence] = nil
+        result.read += 1
+        let readAt = try #require(nextReadAt)
+        nextReadAt = readAt + .seconds(ReplyStreamPacer.seconds(pcm16Bytes: audio.bytes.count, sampleRate: 24_000))
     }
 }
