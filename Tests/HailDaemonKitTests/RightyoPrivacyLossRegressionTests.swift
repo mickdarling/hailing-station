@@ -55,17 +55,19 @@ import Testing
     @Test func publicStdinFlowsForLongerThanBacklogAgeWithControlFull() async throws {
         let fake = try AmbientPrivacyAudioGateTests.fake(Self.fullPipeChild)
         defer { fake.cleanUp() }
-        let fifo = try PacedFIFO(at: fake.directory.appendingPathComponent("received").path)
+        let fifo = try AudioFIFO(at: fake.directory.appendingPathComponent("received").path)
+        let start = DispatchTime.now()
+        let backlogTime = Mutex(start)
         let retry = Mutex<(@Sendable () -> Void)?>(nil)
         let clock = ProgressTestClock().clock
-        let pipeline = try RightyoStdinWriter.$backlogClock.withValue({ fifo.now }, operation: {
+        let pipeline = try RightyoStdinWriter.$backlogClock.withValue({ backlogTime.withLock { $0 } }, operation: {
             try Self.pipeline(fake, privateLaunch: false) { config in
                 config.privacyClock = AmbientPrivacyClock(now: clock.now, sleepUntil: clock.sleepUntil)
-                config.privacyRetryClock.now = { fifo.now }
+                config.privacyRetryClock.now = { backlogTime.withLock { $0 } }
                 config.privacyRetryClock.schedule = { _, work in retry.withLock { $0 = work } }
             }
         })
-        #expect(pipeline.reportDuck(true))
+        try #require(pipeline.reportDuck(true))
         let run = Task { try await pipeline.run() }
         defer { pipeline.finishInput() }
         try #require(await pipeline.privacyKept())
@@ -73,19 +75,19 @@ import Testing
         #expect(!pipeline.reportDuck(false))
         let first = Data([1, 2]), second = Data([3, 4])
         try #require(pipeline.requestOutcomes.supported)
-        let start = fifo.now
-        #expect(pipeline.send(audio: first))
-        #expect(try await fifo.receive(count: first.count, until: start + .seconds(2)) == first)
-        fifo.advance(to: start + .milliseconds(2_100))
+        try #require(pipeline.send(audio: first))
+        try #require(try await fifo.receive(count: first.count) == first)
+        // Age the full control pipe's pending off past its retry window and stdin's backlog age.
+        backlogTime.withLock { $0 = start + .milliseconds(2_100) }
         try proveFull(pipeline)
-        #expect(pipeline.send(audio: second))
-        #expect(try await fifo.receive(count: second.count, until: start + .seconds(4)) == second)
+        try #require(pipeline.send(audio: second))
+        try #require(try await fifo.receive(count: second.count) == second)
         let expire = try #require(retry.withLock { $0 })
         expire()
         #expect(pipeline.privacyControl.active && pipeline.requestOutcomes.generation == nil)
         let last = Data([5, 6])
-        #expect(pipeline.send(audio: last))
-        #expect(try await fifo.receive(count: last.count, until: start + .seconds(4)) == last)
+        try #require(pipeline.send(audio: last))
+        try #require(try await fifo.receive(count: last.count) == last)
         pipeline.finishInput()
         let summary = try await run.value
         #expect(summary.child.writtenBytes == 6 && summary.child.droppedBytes == 0)
@@ -128,11 +130,9 @@ import Testing
     }
 }
 
-// Nonblocking FIFO reads share a timeline with stdin eviction and privacy-off retries. Only an
-// unsuccessful readiness poll spends a poll interval. Waiting to be scheduled never ages an audio chunk.
-private final class PacedFIFO: Sendable {
+// The suite's time limit cancels a missing read. FIFO readiness leaves the fixture clock untouched.
+private final class AudioFIFO: Sendable {
     private let descriptor: Int32
-    private let instant = Mutex(DispatchTime.now())
 
     init(at path: String) throws {
         try #require(mkfifo(path, 0o600) == 0)
@@ -141,19 +141,16 @@ private final class PacedFIFO: Sendable {
         descriptor = reader
     }
     deinit { close(descriptor) }
-    var now: DispatchTime { instant.withLock { $0 } }
-    func advance(to time: DispatchTime) { instant.withLock { $0 = max($0, time) } }
 
-    func receive(count: Int, until deadline: DispatchTime) async throws -> Data {
+    func receive(count: Int) async throws -> Data {
         var result = Data(), buffer = [UInt8](repeating: 0, count: count)
         var ready = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-        while result.count < count, now < deadline {
+        while result.count < count {
             try Task.checkCancellation()
             let polled = poll(&ready, 1, 0)
             if polled < 0, errno == EINTR { continue }
             if polled == 0 {
                 try await Task.sleep(for: .milliseconds(5))
-                advance(to: now + .milliseconds(5))
                 continue
             }
             try #require(polled > 0)
