@@ -76,9 +76,11 @@ private func recipientSocketOperation<Value: Sendable>(
 
 /// The pong follows prior host publications on this peer's serial send queue. A stray reply is a failure,
 /// not a timeout-based inference that nothing arrived.
-func recipientSocketBarrier(on socket: URLSessionWebSocketTask, step: String = "recipient barrier") async throws {
+func recipientSocketBarrier(
+    on socket: URLSessionWebSocketTask, step: String = "recipient barrier", within: Duration = .seconds(15)
+) async throws {
     let nonce = UUID().uuidString
-    try await recipientSocketSend(sessionFrame(payload: .control(.ping(nonce: nonce))), on: socket)
-    let received = try await recipientSocketReceive(on: socket, step: step).payload
+    try await recipientSocketSend(sessionFrame(payload: .control(.ping(nonce: nonce))), on: socket, within: within)
+    let received = try await recipientSocketReceive(on: socket, step: step, within: within).payload
     try #require(received == .control(.pong(nonce: nonce)), "Unexpected payload at \(step): \(received)")
 }
