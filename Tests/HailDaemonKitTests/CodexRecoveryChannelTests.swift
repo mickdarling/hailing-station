@@ -9,33 +9,14 @@ import Testing
     }
     let echo = #"while (<STDIN>) { $v=decode_json($_); delete $v->{op}; $v->{state}='ready'; "#
                 + #"$v->{recovered}=JSON::PP::false; print encode_json($v)."\n"; }"#
-    @Test(.timeLimit(.minutes(1))) func scopedPipeReadyAndCancellationActuallyReap() async throws {
+    @Test func scopedPipeReadyAndCancellationActuallyReap() async throws {
         let channel = try CodexRecoveryChannel(command: command(echo), request: UUID(), generation: UUID())
-        let executor = RecipientPublicationExecutor()
-        let startingWait = SelectionPreflightSignal<Void>()
-        let waiter = Task(executorPreference: executor) {
-            startingWait.finish(.success(()))
-            return try await channel.wait(for: [.ready], until: .now + .seconds(45))
-        }
         do {
-            let ready = try await withTaskCancellationHandler {
-                try await startingWait.wait()
-                // On the same serial executor, prepare cannot run until the waiter suspends or fails.
-                try await Task(executorPreference: executor) { try await channel.send("prepare") }.value
-                return try await waiter.value
-            } onCancel: {
-                channel.stop()
-                waiter.cancel()
-            }
+            try await channel.send("prepare")
+            let ready = try await channel.wait(for: [.ready], until: .now.advanced(by: .seconds(TestTiming.bound(3))))
             #expect(ready.request == channel.request && ready.generation == channel.generation)
             #expect(!ready.recovered)
-        } catch {
-            channel.stop()
-            waiter.cancel()
-            _ = await waiter.result
-            await channel.join()
-            throw error
-        }
+        } catch { channel.stop(); await channel.join(); throw error }
         channel.stop(); await channel.join()
         #expect(channel.reaped)
         await #expect(throws: CodexRecoveryFault.stopped) { try await channel.send("authorize") }

@@ -6,12 +6,10 @@ import Testing
 
 /// Synthetic rig support for the #188 single-terminal fallback: loopback sockets or never-started
 /// transports only. No device, provider process, renderer or microphone is involved.
-func fallbackListener(
-    rig: RecipientTestRig, enabled: Bool, helloTimeout: Duration = .seconds(10)
-) throws -> WebSocketListener {
+func fallbackListener(rig: RecipientTestRig, enabled: Bool) throws -> WebSocketListener {
     try WebSocketListener(
         bindAddress: "127.0.0.1", port: 0, host: rig.host, authorizer: PersonalTerminalAuthorizer(),
-        hostName: "mac-test", helloTimeout: helloTimeout, singleTerminalReplyFallback: enabled
+        hostName: "mac-test", singleTerminalReplyFallback: enabled
     )
 }
 
@@ -45,8 +43,7 @@ struct FallbackSocketPair {
 
     /// Two negotiated loopback clients; each selects the given target (nil leaves it unselected).
     static func connect(
-        port: UInt16, selecting targets: [String?], capabilities: [String] = ["probe"],
-        within: Duration = .seconds(15)
+        port: UInt16, selecting targets: [String?], capabilities: [String] = ["probe"]
     ) async throws -> Self {
         var sessions: [URLSession] = []
         var sockets: [URLSessionWebSocketTask] = []
@@ -54,14 +51,12 @@ struct FallbackSocketPair {
             let (session, socket) = try recipientSocket(port: port)
             sessions.append(session)
             sockets.append(socket)
-            try await recipientSocketSend(helloFrame(capabilities: capabilities), on: socket, within: within)
-            _ = try await recipientSocketReceive(on: socket, step: "connection hello", within: within)
+            try await recipientSocketSend(helloFrame(capabilities: capabilities), on: socket)
+            _ = try await recipientSocketReceive(on: socket, step: "connection hello")
             if let target {
-                try await recipientSocketSend(
-                    sessionFrame(payload: .control(.select(targetID: target))), on: socket, within: within
-                )
+                try await recipientSocketSend(sessionFrame(payload: .control(.select(targetID: target))), on: socket)
             }
-            try await recipientSocketBarrier(on: socket, step: "connection setup", within: within)
+            try await recipientSocketBarrier(on: socket, step: "connection setup")
         }
         return Self(sessions: sessions, sockets: sockets)
     }
@@ -81,14 +76,12 @@ struct FallbackSocketPair {
         try await recipientSocketBarrier(on: sockets[index], step: "select \(target)")
     }
 
-    func submitInput(
-        on index: Int, rig: RecipientTestRig, within: Duration = .seconds(15)
-    ) async throws -> ProviderTurnContext {
+    func submitInput(on index: Int, rig: RecipientTestRig) async throws -> ProviderTurnContext {
         let before = await rig.adapter.contexts.count
         try await recipientSocketSend(sessionFrame(
             target: RecipientTestRig.target, payload: .text(TextPayload(text: "synthetic input"))
-        ), on: sockets[index], within: within)
-        try await recipientSocketBarrier(on: sockets[index], step: "submit input", within: within)
+        ), on: sockets[index])
+        try await recipientSocketBarrier(on: sockets[index], step: "submit input")
         let contexts = await rig.adapter.contexts
         try #require(contexts.count == before + 1)
         return try #require(contexts.last)

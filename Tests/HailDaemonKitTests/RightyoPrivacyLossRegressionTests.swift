@@ -128,12 +128,11 @@ import Testing
     }
 }
 
-// A kernel readiness timeout spends one 5 ms interval on the stdin eviction and privacy retry clock.
-// Poll and wait together so a pause between a readiness check and a sleep cannot charge a stale check.
+// Nonblocking FIFO reads share a timeline with stdin eviction and privacy-off retries. Only an
+// unsuccessful readiness poll spends a poll interval. Waiting to be scheduled never ages an audio chunk.
 private final class PacedFIFO: Sendable {
     private let descriptor: Int32
     private let instant = Mutex(DispatchTime.now())
-    private let executor = HeavyTestExecutor()
 
     init(at path: String) throws {
         try #require(mkfifo(path, 0o600) == 0)
@@ -146,17 +145,14 @@ private final class PacedFIFO: Sendable {
     func advance(to time: DispatchTime) { instant.withLock { $0 = max($0, time) } }
 
     func receive(count: Int, until deadline: DispatchTime) async throws -> Data {
-        try await withTaskExecutorPreference(executor) { try read(count: count, until: deadline) }
-    }
-
-    private func read(count: Int, until deadline: DispatchTime) throws -> Data {
         var result = Data(), buffer = [UInt8](repeating: 0, count: count)
         var ready = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
         while result.count < count, now < deadline {
             try Task.checkCancellation()
-            let polled = poll(&ready, 1, 5)
+            let polled = poll(&ready, 1, 0)
             if polled < 0, errno == EINTR { continue }
             if polled == 0 {
+                try await Task.sleep(for: .milliseconds(5))
                 advance(to: now + .milliseconds(5))
                 continue
             }
