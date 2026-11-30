@@ -1,7 +1,11 @@
 public import Foundation
+import Synchronization
 
 /// The one JSON dialect both ends use: sorted keys so fixtures are stable, base64 for bytes, no pretty printing.
 public enum FrameCoding {
+    private static let frameEncoder = Mutex(encoder())
+
+    /// A separate encoder for callers encoding other values or customizing the settings.
     public static func encoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -13,7 +17,7 @@ public enum FrameCoding {
     }
 
     public static func encode(_ frame: Frame) throws -> Data {
-        try encoder().encode(frame)
+        try frameEncoder.withLock { try $0.encode(frame) }
     }
 
     /// Thrown before any parsing when the input exceeds `maxBytes`. Size is checked first so a hostile
