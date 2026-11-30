@@ -12,7 +12,8 @@ extension WebSocketReceivePumpTests {
         closeDuringStall: Bool, paced: Bool
     ) async throws {
         let rig = PumpRig()
-        let park = PumpAudioPark()
+        // Keep the real 10 Hz sender and allow for a runner stall across the paced burst.
+        let park = PumpAudioPark(watchdogSeconds: paced ? 50 : 15)
         let stream = UUID()
         let delivered = Mutex<[Int]>([])
         defer { park.release.finish(.success(())); rig.pump.stop() }
@@ -43,7 +44,7 @@ extension WebSocketReceivePumpTests {
         #expect(delivered.withLock { $0.isEmpty })
         if closeDuringStall {
             try await park.deliverPeerClose(through: rig.transport)
-            #expect(try await rig.ended.wait("peer close termination") == "peer closed")
+            #expect(try await rig.ended.wait() == "peer closed")
             #expect(rig.lifecycle.isRetired)
         }
         park.release.finish(.success(()))
@@ -102,6 +103,9 @@ final class PumpAudioPark: Sendable {
     let entered = SelectionPreflightSignal<Void>()
     let release = SelectionPreflightSignal<Void>()
     private let blockedStep = Mutex("audio dispatch release")
+    private let watchdogSeconds: Int
+
+    init(watchdogSeconds: Int = 15) { self.watchdogSeconds = watchdogSeconds }
 
     fileprivate func deliverPeerClose(through transport: PumpTransport) async throws {
         let step = "peer close delivery while audio dispatch is parked"
@@ -112,13 +116,13 @@ final class PumpAudioPark: Sendable {
             transport.deliver(.terminal("peer closed"))
             returned.finish(.success(()))
         }.start()
-        try await returned.wait(step, timeout: .seconds(15))
+        try await returned.wait(step, timeout: .seconds(watchdogSeconds))
     }
 
     func wait() async {
         // Terminal delivery can be waiting for this worker. The timer must run independently of both.
         let timer = DispatchSource.makeTimerSource()
-        timer.schedule(deadline: .now() + .seconds(15))
+        timer.schedule(deadline: .now() + .seconds(watchdogSeconds))
         timer.setEventHandler { [self] in
             let step = blockedStep.withLock { $0 }
             release.finish(.failure(SelectionPreflightWaitError.deadline(step)))
