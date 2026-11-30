@@ -30,7 +30,9 @@ import Testing
         rig.clock.advance(.seconds(2))
         switch action {
         case "play": try rig.play()
-        case "pause": rig.player.pause()
+        case "pause":
+            try rig.play()
+            rig.player.pause()
         default: rig.player.route(through: AVAudioEngine())
         }
         rig.clock.advance(.seconds(1))
@@ -40,6 +42,19 @@ import Testing
             rig.clock.advance(.milliseconds(2_500))
             #expect(rig.graph.idleStops == 1)
         }
+    }
+
+    @Test func pausingADrainedReplyKeepsTheIdleDeadline() throws {
+        let rig = ReplyIdleRig()
+        try rig.play()
+        rig.graph.drain()
+
+        rig.clock.advance(.seconds(2))
+        rig.player.pause()
+        rig.clock.advance(.milliseconds(499))
+        #expect(rig.graph.idleStops == 0)
+        rig.clock.advance(.milliseconds(1))
+        #expect(rig.graph.idleStops == 1)
     }
 
     @Test func replyPlayerNeverDeactivatesTheSharedSession() throws {

@@ -89,10 +89,11 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     }
 
     public func pause() {
-        pausedForIdleStop = true
-        idleStop.cancel()
+        pausedForIdleStop = pendingBuffers > 0 || controllerHasQueuedReply
+        if pausedForIdleStop { idleStop.cancel() }
         graph.pause()
         gapMeter.paused(at: .now)
+        armIdleStopIfDrained()
     }
 
     public func cancel() {
