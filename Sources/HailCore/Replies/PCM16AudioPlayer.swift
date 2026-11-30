@@ -21,10 +21,7 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     private let rendering: ReplyAudioResourceOwner
     private let sourceFormat: AVAudioFormat
     private let idleStop: ReplyEngineIdleStop
-    private let sessionOwners: AudioSessionOwners
     private let activationOverride: (@MainActor () throws -> Void)?
-    private let deactivateSession: @MainActor () -> Void
-    private var holdsStandaloneSession = false
     private var controllerHasQueuedReply = false
     private var pendingBuffers = 0
     private var pausedForIdleStop = false
@@ -55,9 +52,7 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     init(
         retiring resource: ReplyAudioRenderingResource,
         idleStop: ReplyEngineIdleStop = ReplyEngineIdleStop(grace: .milliseconds(2_500)),
-        sessionOwners: AudioSessionOwners = .shared,
-        activate: (@MainActor () throws -> Void)? = nil,
-        deactivate: (@MainActor () -> Void)? = nil
+        activate: (@MainActor () throws -> Void)? = nil
     ) {
         rendering = ReplyAudioResourceOwner(resource)
         guard let sourceFormat = PCM16BufferConverter.sourceFormat() else {
@@ -65,9 +60,7 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         }
         self.sourceFormat = sourceFormat
         self.idleStop = idleStop
-        self.sessionOwners = sessionOwners
         activationOverride = activate
-        deactivateSession = deactivate ?? Self.deactivateIdleSession
     }
 
     public func schedule(_ payload: AudioPayload, onPlayed: (@MainActor @Sendable () -> Void)?) throws {
@@ -164,10 +157,6 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         if !graph.isStandalone { return }
         do {
             if let activationOverride { try activationOverride() } else { try activateAudioSession() }
-            if !holdsStandaloneSession {
-                holdsStandaloneSession = true
-                updateSessionClaim()
-            }
             if !graph.isRunning { try graph.start() }
         } catch {
             armIdleStopIfDrained()
@@ -222,8 +211,6 @@ extension PCM16AudioPlayer {
         graph.clearNode(reset: false)
         gapMeter.cleared()
         graph.route(through: capture, format: sourceFormat)
-        holdsStandaloneSession = false
-        updateSessionClaim()
     }
 
     /// Stop a reply frozen on a capture engine so its normal completion advances the FIFO (#443).
@@ -242,16 +229,7 @@ extension PCM16AudioPlayer {
     func updateQueuedReply(_ queued: Bool) {
         guard controllerHasQueuedReply != queued else { return }
         controllerHasQueuedReply = queued
-        updateSessionClaim()
         if queued { idleStop.cancel() } else { armIdleStopIfDrained() }
-    }
-
-    private func updateSessionClaim() {
-        if holdsStandaloneSession || controllerHasQueuedReply {
-            sessionOwners.claim(self)
-        } else {
-            sessionOwners.release(self)
-        }
     }
 
     private func armIdleStopIfDrained() {
@@ -259,21 +237,12 @@ extension PCM16AudioPlayer {
         idleStop.arm { [weak self] in
             guard let self, canStopIdleEngine else { return }
             graph.stopIdle()
-            holdsStandaloneSession = false
-            updateSessionClaim()
-            if sessionOwners.isUnowned { deactivateSession() }
         }
     }
 
     private var canStopIdleEngine: Bool {
-        holdsStandaloneSession && pendingBuffers == 0 && !controllerHasQueuedReply &&
+        graph.isStandalone && graph.isRunning && pendingBuffers == 0 && !controllerHasQueuedReply &&
             !pausedForIdleStop && !segmentPaused && !playout.isCatchingUp
-    }
-
-    private static func deactivateIdleSession() {
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
     }
 }
 

@@ -26,7 +26,6 @@ public final class SilentAudioKeepalive: NSObject, BackgroundKeepaliveRendering 
         do {
             try session.setCategoryIfNeeded(.playback, options: [.mixWithOthers])
             try session.setActive(true)
-            AudioSessionOwners.shared.claim(self)
             try startEngine()
         } catch {
             stop(releasingSession: true)
@@ -41,10 +40,7 @@ public final class SilentAudioKeepalive: NSObject, BackgroundKeepaliveRendering 
         }
         engine = nil
         guard releasingSession else { return }
-        defer {
-            found = nil
-            AudioSessionOwners.shared.release(self)
-        }
+        defer { found = nil }
         // Capture (tap-to-talk, ambient) has configured the session since: it is theirs, active or not (#354).
         guard holdsCategory else { return }
         try? session.setActive(false, options: .notifyOthersOnDeactivation)

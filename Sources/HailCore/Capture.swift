@@ -92,7 +92,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
     private let routeInputChanged: AudioCaptureEndingSignal.RouteInputChange
     private let routeOverrideWindow: AppRouteOverrideWindow
     private var continuation: AsyncStream<AudioCaptureBuffer>.Continuation?
-    private var sessionOwners: AudioSessionOwners?
     var prefersAmbientIOBuffer = false
     var ambientIOBufferPreference: AmbientCaptureIOBufferPreference?
     private var runID: UUID?
@@ -120,7 +119,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
     ) {
         self.init(engine: engine, notificationCenter: notificationCenter, operations: .live, stallPolicy: stallPolicy)
         #if os(iOS)
-        sessionOwners = .shared
         ambientIOBufferPreference = AudioOutputSessionRouting.ambientIOBufferPreference
         #endif
     }
@@ -167,7 +165,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
         }
         installTap(streamContinuation)
         observeEndingSignals()
-        sessionOwners?.claim(self)
         do {
             try operations.start(engine)
         } catch {
@@ -260,7 +257,6 @@ extension AVAudioEngineCapture {
         }
         operations.stop(engine)
         if let endingRun { ambientIOBufferPreference?.end(endingRun) }
-        sessionOwners?.release(self)
         continuation?.finish()
         continuation = nil
     }

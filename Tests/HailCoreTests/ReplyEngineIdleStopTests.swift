@@ -12,10 +12,8 @@ import Testing
         rig.graph.drain()
         rig.clock.advance(.milliseconds(2_499))
         #expect(rig.graph.idleStops == 0)
-        #expect(rig.deactivations == 0)
         rig.clock.advance(.milliseconds(1))
         #expect(rig.graph.idleStops == 1)
-        #expect(rig.deactivations == 1)
 
         try rig.play(firstSample: 8_192)
         rig.graph.drain()
@@ -37,7 +35,6 @@ import Testing
         }
         rig.clock.advance(.seconds(1))
         #expect(rig.graph.idleStops == 0)
-        #expect(rig.deactivations == 0)
         if action == "play" {
             rig.graph.drain()
             rig.clock.advance(.milliseconds(2_500))
@@ -45,28 +42,13 @@ import Testing
         }
     }
 
-    @Test func keepsTheSessionWhileOtherAudioOwnsIt() throws {
-        let rig = ReplyIdleRig()
-        let capture = NSObject()
-        let keepalive = NSObject()
-        rig.owners.claim(capture)
-        try rig.play()
-        rig.graph.drain()
-        rig.clock.advance(.seconds(3))
-        #expect(rig.graph.idleStops == 1 && rig.deactivations == 0)
-        rig.owners.release(capture)
-
-        rig.owners.claim(keepalive)
-        try rig.play()
-        rig.graph.drain()
-        rig.clock.advance(.seconds(3))
-        #expect(rig.graph.idleStops == 2 && rig.deactivations == 0)
-        rig.owners.release(keepalive)
-
-        try rig.play()
-        rig.graph.drain()
-        rig.clock.advance(.seconds(3))
-        #expect(rig.graph.idleStops == 3 && rig.deactivations == 1)
+    @Test func replyPlayerNeverDeactivatesTheSharedSession() throws {
+        // Check the iOS-only effect without activating a process-wide session or relying on recorder claims.
+        let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let player = tests.deletingLastPathComponent()
+            .appendingPathComponent("Sources/HailCore/Replies/PCM16AudioPlayer.swift")
+        let source = try String(contentsOf: player, encoding: .utf8)
+        #expect(!source.contains("setActive(false"))
     }
 
     @Test func queuedReplyInTheGuardedControllerHoldsAnIdlePlayer() throws {
@@ -78,11 +60,9 @@ import Testing
         controller.queue = [ReplyStreamKey(endpointID: "fixture", replyID: UUID())]
         rig.clock.advance(.seconds(3))
         #expect(rig.graph.idleStops == 0)
-        #expect(rig.deactivations == 0)
         controller.queue.removeAll()
         rig.clock.advance(.seconds(3))
         #expect(rig.graph.idleStops == 1)
-        #expect(rig.deactivations == 1)
     }
 }
 
@@ -90,13 +70,10 @@ import Testing
 private final class ReplyIdleRig {
     let clock = ReplyIdleClock()
     let graph = IdlePlaybackGraph()
-    let owners = AudioSessionOwners()
     var activations = 0
-    var deactivations = 0
     lazy var player = PCM16AudioPlayer(
-        retiring: graph, idleStop: .init(grace: .milliseconds(2_500), schedule: clock.schedule), sessionOwners: owners,
-        activate: { [weak self] in self?.activations += 1 },
-        deactivate: { [weak self] in self?.deactivations += 1 }
+        retiring: graph, idleStop: .init(grace: .milliseconds(2_500), schedule: clock.schedule),
+        activate: { [weak self] in self?.activations += 1 }
     )
 
     func play(firstSample: UInt16 = 4_096) throws {
