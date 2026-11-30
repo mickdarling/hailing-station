@@ -20,6 +20,11 @@ extension PCM16AudioPlayer: ReplySegmentPauseEnding {}
 public final class PCM16AudioPlayer: ReplyAudioPlaying {
     private let rendering: ReplyAudioResourceOwner
     private let sourceFormat: AVAudioFormat
+    private let idleStop: ReplyEngineIdleStop
+    private let activationOverride: (@MainActor () throws -> Void)?
+    private var controllerHasQueuedReply = false
+    private var pendingBuffers = 0
+    private var pausedForIdleStop = false
     fileprivate var gapMeter = PlayoutGapMeter()
     /// What is queued, and whether a stalled reply is held until it catches up (#825, `ReplyPlayoutBuffer`).
     fileprivate var playout = ReplyPlayoutBuffer()
@@ -36,31 +41,32 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     private var didConfigureAudioSession = false
     #endif
 
-    public init() {
-        rendering = ReplyAudioResourceOwner(PCM16RenderingResources())
-        guard let sourceFormat = PCM16BufferConverter.sourceFormat() else {
-            preconditionFailure("Hailing Station PCM playback format is unavailable")
-        }
-        self.sourceFormat = sourceFormat
-        engine.attach(node)
-        // Player buffers must match this output format. The mixer owns conversion to the current
-        // hardware route (normally 48 kHz and possibly stereo on iPhone/iPad).
-        engine.connect(node, to: engine.mainMixerNode, format: sourceFormat)
+    public convenience init(idleGrace: Duration = .milliseconds(2_500)) {
+        let resource = PCM16RenderingResources()
+        self.init(retiring: resource, idleStop: ReplyEngineIdleStop(grace: idleGrace))
+        // The mixer owns conversion from the player format to the current hardware route.
+        resource.connect(format: sourceFormat)
     }
 
-    /// Engine-free ownership seam for lifetime verification. Rendering uses the public initializer.
-    init(retiring resource: ReplyAudioRenderingResource) {
+    /// Engine-free rendering and session seams for lifecycle verification.
+    init(
+        retiring resource: ReplyAudioRenderingResource,
+        idleStop: ReplyEngineIdleStop = ReplyEngineIdleStop(grace: .milliseconds(2_500)),
+        activate: (@MainActor () throws -> Void)? = nil
+    ) {
         rendering = ReplyAudioResourceOwner(resource)
         guard let sourceFormat = PCM16BufferConverter.sourceFormat() else {
             preconditionFailure("Hailing Station PCM playback format is unavailable")
         }
         self.sourceFormat = sourceFormat
+        self.idleStop = idleStop
+        activationOverride = activate
     }
 
     public func schedule(_ payload: AudioPayload, onPlayed: (@MainActor @Sendable () -> Void)?) throws {
         let buffers = try PCM16PlaybackBuffers.forPayload(payload)
         segmentPaused = false
-        let wasPlaying = node.isPlaying && engine.isRunning
+        let wasPlaying = graph.isPlaying && graph.isRunning
         try prepare()
         segmentScheduled = payload.isSegmentEnd
         schedule(buffers, onPlayed: frameCompletion(for: payload, onPlayed: onPlayed), segmentEnd: payload.isSegmentEnd)
@@ -78,28 +84,33 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
             endsReply: payload.isFinal
         )
         heldDuration = .zero
-        if !node.isPlaying { node.play() }
+        if !graph.isPlaying { graph.play() }
         if wasCatchingUp { onCatchingUpChanged?(false) }
     }
 
     public func pause() {
-        node.pause()
+        pausedForIdleStop = pendingBuffers > 0 || controllerHasQueuedReply
+        if pausedForIdleStop { idleStop.cancel() }
+        graph.pause()
         gapMeter.paused(at: .now)
+        armIdleStopIfDrained()
     }
 
     public func cancel() {
+        pausedForIdleStop = false
         dropPlayout()
-        node.stop()
-        node.reset()
+        graph.clearNode(reset: true)
         gapMeter.cleared()
+        armIdleStopIfDrained()
     }
 
     public func resume() throws {
         guard !segmentPaused else { return } // A user/capture resume cannot shorten the segment window.
         try prepare()
+        defer { armIdleStopIfDrained() }
         gapMeter.resumed(at: .now)
         guard !playout.isCatchingUp else { return } // Still catching up: it plays on when enough is queued (#825).
-        node.play()
+        graph.play()
     }
 
     public func takePlayoutGaps() -> PlayoutGapMeter.Gaps { gapMeter.take() }
@@ -111,7 +122,7 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     }
 
     public func setMuted(_ muted: Bool) {
-        node.volume = muted ? 0 : 1
+        graph.volume = muted ? 0 : 1
         gapMeter.muteChanged(muted, at: .now)
     }
 
@@ -119,10 +130,10 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         with payloads: [AudioPayload], onPlayed: (@MainActor @Sendable () -> Void)?
     ) throws {
         dropPlayout()
-        node.stop()
-        node.reset()
+        graph.clearNode(reset: true)
         gapMeter.cleared()
         try prepare()
+        defer { armIdleStopIfDrained() }
         for (index, payload) in payloads.enumerated() {
             let completion = index == payloads.indices.last ? onPlayed : nil
             let buffers = try PCM16PlaybackBuffers.forPayload(payload)
@@ -133,68 +144,28 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
                 Self.duration(of: buffers), at: .now, startsReply: index == 0, endsReply: payload.isFinal
             )
         }
-        node.play()
+        graph.play()
     }
-
-    /// Every buffer reports when it has played, so a queue that runs dry mid-reply is seen (#825).
-    private func schedule(
-        _ buffers: [AVAudioPCMBuffer], onPlayed: (@MainActor @Sendable () -> Void)?, segmentEnd: Bool = false
-    ) {
-        for (index, buffer) in buffers.enumerated() {
-            let last = index == buffers.indices.last
-            let finished = last ? onPlayed : nil
-            let (duration, generation) = (Self.duration(of: [buffer]), playoutGeneration)
-            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self else { return }
-                    // AVAudioPlayerNode also fires callbacks when stopped/reset. A flushed marker
-                    // never opens a voice window; final callbacks retain their existing drain semantics.
-                    if segmentEnd && last && generation != self.playoutGeneration { return }
-                    self.bufferPlayed(duration, generation: generation, segmentEnd: segmentEnd && last)
-                    finished?()
-                }
-            }
-        }
-    }
-
-    /// Moves playback onto `capture` (a running voice-processing engine), or back to our own engine with nil.
-    /// Moving stops whatever is queued; callers do it when listening starts or stops, not mid-reply.
-    func route(through capture: AVAudioEngine?) {
-        let target = capture ?? ownEngine
-        guard target !== engine else { return }
-        dropPlayout()
-        node.stop()
-        gapMeter.cleared()
-        engine.detach(node)
-        if engine === ownEngine { ownEngine.stop() }
-        target.attach(node)
-        target.connect(node, to: target.mainMixerNode, format: sourceFormat)
-        engine = target
-    }
-
-    /// A stall froze `capture`, which was then restarted (#443). Stopping the node fires the completion of any reply
-    /// that was playing through it, so the playback queue advances; the next `schedule` plays the node again.
-    func captureEngineRestarted(_ capture: AVAudioEngine) {
-        guard engine === capture else { return }
-        dropPlayout()
-        node.stop()
-        gapMeter.cleared()
-    }
-
-    /// True while replies play through a capture engine's echo canceller.
-    var isRoutedThroughCapture: Bool { engine !== ownEngine && engine.isRunning }
-
-    /// Whether playback sits on a capture engine other than `capture` (a newer run's), which an older run's
-    /// late detach must leave alone.
-    func isOnAnotherCapture(than capture: AVAudioEngine) -> Bool { engine !== ownEngine && engine !== capture }
 
     private func prepare() throws {
+        idleStop.cancel()
+        pausedForIdleStop = false
         // A capture engine the system stopped underneath us is never restarted here: that would reopen the mic.
-        if engine !== ownEngine, !engine.isRunning { route(through: nil) }
+        if !graph.isStandalone, !graph.isRunning { route(through: nil) }
         // On a running capture engine the session is already play-and-record and active (capture set it up).
         // Re-applying the category or activation from the background made the first background reply fail
         // with `playback_failed` on device (#282), so leave the session to its owner.
-        if engine !== ownEngine { return }
+        if !graph.isStandalone { return }
+        do {
+            if let activationOverride { try activationOverride() } else { try activateAudioSession() }
+            if !graph.isRunning { try graph.start() }
+        } catch {
+            armIdleStopIfDrained()
+            throw error
+        }
+    }
+
+    private func activateAudioSession() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         // A mixable session is the background keepalive's (#352): play within it. A play-and-record category would
@@ -208,7 +179,75 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         }
         try session.setActive(true)
         #endif
-        if !engine.isRunning { try engine.start() }
+    }
+}
+
+extension PCM16AudioPlayer {
+    /// Every buffer reports when it has played, so a queue that runs dry mid-reply is seen (#825).
+    private func schedule(
+        _ buffers: [AVAudioPCMBuffer], onPlayed: (@MainActor @Sendable () -> Void)?, segmentEnd: Bool = false
+    ) {
+        pendingBuffers += buffers.count
+        for (index, buffer) in buffers.enumerated() {
+            let last = index == buffers.indices.last
+            let finished = last ? onPlayed : nil
+            let (duration, generation) = (Self.duration(of: [buffer]), playoutGeneration)
+            graph.schedule(buffer) { [weak self] in
+                guard let self else { return }
+                // A flushed marker never opens a voice window. Finals still advance the FIFO on a flush.
+                if segmentEnd && last && generation != playoutGeneration { return }
+                if generation == playoutGeneration { pendingBuffers -= 1 }
+                bufferPlayed(duration, generation: generation, segmentEnd: segmentEnd && last)
+                finished?()
+                if generation == playoutGeneration { armIdleStopIfDrained() }
+            }
+        }
+    }
+
+    /// Moves playback onto a capture engine, dropping queued buffers as before.
+    func route(through capture: AVAudioEngine?) {
+        guard !graph.hasEngine(capture) else {
+            armIdleStopIfDrained()
+            return
+        }
+        idleStop.cancel()
+        dropPlayout()
+        graph.clearNode(reset: false)
+        gapMeter.cleared()
+        graph.route(through: capture, format: sourceFormat)
+        armIdleStopIfDrained()
+    }
+
+    /// Stop a reply frozen on a capture engine so its normal completion advances the FIFO (#443).
+    func captureEngineRestarted(_ capture: AVAudioEngine) {
+        guard graph.hasEngine(capture) else { return }
+        dropPlayout()
+        graph.clearNode(reset: false)
+        gapMeter.cleared()
+    }
+
+    var isRoutedThroughCapture: Bool { !graph.isStandalone && graph.isRunning }
+    func isOnAnotherCapture(than capture: AVAudioEngine) -> Bool {
+        !graph.isStandalone && !graph.hasEngine(capture)
+    }
+
+    func updateQueuedReply(_ queued: Bool) {
+        guard controllerHasQueuedReply != queued else { return }
+        controllerHasQueuedReply = queued
+        if queued { idleStop.cancel() } else { armIdleStopIfDrained() }
+    }
+
+    private func armIdleStopIfDrained() {
+        guard canStopIdleEngine else { return }
+        idleStop.arm { [weak self] in
+            guard let self, canStopIdleEngine else { return }
+            graph.stopIdle()
+        }
+    }
+
+    private var canStopIdleEngine: Bool {
+        graph.isStandalone && graph.isRunning && pendingBuffers == 0 && !controllerHasQueuedReply &&
+            !pausedForIdleStop && !segmentPaused && !playout.isCatchingUp
     }
 }
 
@@ -232,7 +271,7 @@ extension PCM16AudioPlayer {
         guard !held else { return } // User/capture/interruption holds remain authoritative.
         let catchingUp = playout.endSegmentPause(at: deadline, waitingForAudio: waitingForAudio, gapMeter: &gapMeter)
         if catchingUp { onCatchingUpChanged?(true) }
-        if !catchingUp, engine.isRunning { node.play() }
+        if !catchingUp, graph.isRunning { graph.play() }
     }
 
     /// One buffer finished playing. A queue run dry before the reply's final audio holds playback, rather than
@@ -243,13 +282,14 @@ extension PCM16AudioPlayer {
         if segmentEnd {
             segmentScheduled = false
             playoutGeneration &+= 1 // Discard any earlier buffer callbacks still waiting on the main actor.
+            pendingBuffers = 0
             segmentPaused = true
-            node.pause()
+            graph.pause()
             gapMeter.paused(at: .now)
             return
         }
         guard catchingUp else { return }
-        node.pause()
+        graph.pause()
         onCatchingUpChanged?(true)
     }
 
@@ -260,6 +300,7 @@ extension PCM16AudioPlayer {
         let wasCatchingUp = playout.isCatchingUp
         playout.cleared()
         playoutGeneration &+= 1
+        pendingBuffers = 0
         heldDuration = .zero
         segmentPaused = false
         if wasCatchingUp { onCatchingUpChanged?(false) }
@@ -389,22 +430,28 @@ extension ReplyPlayoutBuffer {
     }
 }
 
-/// The rendering graph lives in the retired resource, so the player reaches it through these accessors (#985).
 extension PCM16AudioPlayer {
-    private var resources: PCM16RenderingResources {
-        guard let resources = rendering.value as? PCM16RenderingResources else {
+    private var graph: any PCM16PlaybackGraph {
+        guard let graph = rendering.value as? any PCM16PlaybackGraph else {
             preconditionFailure("Unexpected reply rendering resource")
         }
-        return resources
+        return graph
     }
-    private var ownEngine: AVAudioEngine { resources.ownEngine }
-    /// The engine replies play through: our own, or a voice-processing capture engine while ambient listening runs,
-    /// so its echo canceller hears the reply as the far end (#269).
-    private var engine: AVAudioEngine {
-        get { resources.engine }
-        set { resources.engine = newValue }
-    }
-    fileprivate var node: AVAudioPlayerNode { resources.node }
+}
+
+protocol PCM16PlaybackGraph: AnyObject {
+    @MainActor var isStandalone: Bool { get }
+    @MainActor var isRunning: Bool { get }
+    @MainActor var isPlaying: Bool { get }
+    @MainActor var volume: Float { get set }
+    @MainActor func start() throws
+    @MainActor func stopIdle()
+    @MainActor func play()
+    @MainActor func pause()
+    @MainActor func clearNode(reset: Bool)
+    @MainActor func schedule(_ buffer: AVAudioPCMBuffer, played: @escaping @MainActor @Sendable () -> Void)
+    @MainActor func hasEngine(_ capture: AVAudioEngine?) -> Bool
+    @MainActor func route(through capture: AVAudioEngine?, format: AVAudioFormat)
 }
 
 /// One retirement lane: route-change teardown must never contend with SwiftUI's main-thread graph updates.
@@ -416,7 +463,7 @@ class ReplyAudioRenderingResource {
     func stop() {}
 }
 
-private final class PCM16RenderingResources: ReplyAudioRenderingResource {
+private final class PCM16RenderingResources: ReplyAudioRenderingResource, PCM16PlaybackGraph {
     let ownEngine: AVAudioEngine
     var engine: AVAudioEngine
     let node = AVAudioPlayerNode()
@@ -427,6 +474,44 @@ private final class PCM16RenderingResources: ReplyAudioRenderingResource {
         self.engine = engine
         super.init()
     }
+    @MainActor func connect(format: AVAudioFormat) {
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+    }
+
+    @MainActor var isStandalone: Bool { engine === ownEngine }
+    @MainActor var isRunning: Bool { engine.isRunning }
+    @MainActor var isPlaying: Bool { node.isPlaying }
+    @MainActor var volume: Float {
+        get { node.volume }
+        set { node.volume = newValue }
+    }
+    @MainActor func start() throws { try engine.start() }
+    @MainActor func stopIdle() {
+        node.stop()
+        ownEngine.stop()
+    }
+    @MainActor func play() { node.play() }
+    @MainActor func pause() { node.pause() }
+    @MainActor func clearNode(reset: Bool) {
+        node.stop()
+        if reset { node.reset() }
+    }
+
+    @MainActor func schedule(_ buffer: AVAudioPCMBuffer, played: @escaping @MainActor @Sendable () -> Void) {
+        node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { _ in
+            Task { @MainActor in played() }
+        }
+    }
+
+    @MainActor func hasEngine(_ capture: AVAudioEngine?) -> Bool { engine === (capture ?? ownEngine) }
+    @MainActor func route(through capture: AVAudioEngine?, format: AVAudioFormat) {
+        engine.detach(node)
+        if isStandalone { ownEngine.stop() }
+        engine = capture ?? ownEngine
+        connect(format: format)
+    }
+
     override func stop() { ownEngine.stop() } // Never stop a borrowed capture engine.
 }
 

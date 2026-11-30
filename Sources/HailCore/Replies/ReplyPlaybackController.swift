@@ -49,10 +49,13 @@ public final class ReplyPlaybackController {
     public internal(set) var isCaptureSuppressed = false
     public internal(set) var status = "No replies yet"
     let player: any ReplyAudioPlaying
+    private let pcmPlayer: PCM16AudioPlayer?
     var streams: [ReplyStreamKey: ReplyStreamState] = [:] { didSet { pruneStreamReceipts() } }
     @ObservationIgnored var receiptStreamCount = 0
     @ObservationIgnored var streamReceipts: [ReplyStreamKey: (sequence: Int, at: ContinuousClock.Instant)] = [:]
-    var queue: [ReplyStreamKey] = []
+    var queue: [ReplyStreamKey] = [] {
+        didSet { pcmPlayer?.updateQueuedReply(!queue.isEmpty) }
+    }
     var completed: Set<ReplyStreamKey> = []
     var lastAudio: [AudioPayload] = []
     var lastKey: ReplyStreamKey?
@@ -112,6 +115,7 @@ public final class ReplyPlaybackController {
     @ObservationIgnored var stopMuteWindow: (key: ReplyStreamKey, deadline: ContinuousClock.Instant)?
     public init(player: any ReplyAudioPlaying) {
         self.player = player
+        pcmPlayer = player as? PCM16AudioPlayer ?? (player as? EchoGuardedReplyPlayer)?.pcmPlayer
         observeAudioInterruptions(on: .default)
         observeCatchUp()
         observeSegmentDiscards()

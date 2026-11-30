@@ -37,6 +37,7 @@ struct AmbientAudioEncoder {
     let isResume: Bool
     private let outputFormat: AVAudioFormat
     private var converter: AVAudioConverter?
+    private(set) var outputBuffer: AVAudioPCMBuffer?
     private var pending = Data()
     /// The newest full segment, held until another follows or the stream ends, so `final: true` always rides
     /// on audio: the host gate (#205) refuses empty segments.
@@ -119,14 +120,17 @@ struct AmbientAudioEncoder {
         )
     }
 
-    private func run(
+    private mutating func run(
         _ converter: AVAudioConverter, capacity: AVAudioFrameCount, input: @escaping AVAudioConverterInputBlock
     ) throws -> Data {
+        // Keep the exact requested capacity because it also bounds converter pulls.
+        if outputBuffer?.format != outputFormat || outputBuffer?.frameCapacity != capacity {
+            outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity)
+        }
+        guard let buffer = outputBuffer else { throw AmbientAudioError.conversionFailed }
         var output = Data()
         while true {
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: capacity) else {
-                throw AmbientAudioError.conversionFailed
-            }
+            buffer.frameLength = 0
             var error: NSError?
             let status = converter.convert(to: buffer, error: &error, withInputFrom: input)
             if status == .error || error != nil { throw AmbientAudioError.conversionFailed }
@@ -380,7 +384,7 @@ public final class AmbientAudioStreamer {
     /// A fresh encoder and queue under a new stream identity, or nil (capture stopped) when recovery declines.
     private func renew(
         _ failed: AmbientAudioSendQueue, failure: any Error, run current: UUID
-    ) async -> (AmbientAudioEncoder, AmbientAudioSendQueue)? {
+    ) async -> sending (AmbientAudioEncoder, AmbientAudioSendQueue)? {
         guard run == current, let task = decide(failed, failure: failure), await task.value,
               run == current, pump != nil, failed === queue else {
             stopCapture(ifRun: current)
@@ -431,7 +435,8 @@ public final class AmbientAudioStreamer {
     private nonisolated static func pump(
         _ buffers: AmbientCaptureBacklog, encoder initial: AmbientAudioEncoder,
         queue initialQueue: AmbientAudioSendQueue, preparation: AmbientCapturePreparation,
-        renew: @Sendable (AmbientAudioSendQueue, any Error) async -> (AmbientAudioEncoder, AmbientAudioSendQueue)?
+        renew: @Sendable (AmbientAudioSendQueue, any Error) async -> sending
+            (AmbientAudioEncoder, AmbientAudioSendQueue)?
     ) async {
         var encoder = initial
         var queue = initialQueue

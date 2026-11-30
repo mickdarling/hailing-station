@@ -537,6 +537,7 @@ final class EchoGuardedReplyPlayer: ReplyAudioPlaying {
 
     /// The guarded player's gap counts (#737), when it keeps them: the app's reply player is always wrapped.
     var gapReporter: (any PlayoutGapReporting)? { player as? any PlayoutGapReporting }
+    var pcmPlayer: PCM16AudioPlayer? { player as? PCM16AudioPlayer }
 
     func setTapCaptureActive(_ active: Bool) { echoGuard.setTapCaptureActive(active) }
 
