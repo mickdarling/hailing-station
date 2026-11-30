@@ -237,15 +237,19 @@ jobs:
           VERIFY: ${{ needs.verify.result }}
           SIMULATOR: ${{ needs.simulator.result }}
           PROTOCOL: ${{ needs.protocol.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          PROTOCOL_CHANGED: ${{ needs.changes.outputs.protocol_changed }}
+          SWIFT_CORE_CHANGED: ${{ needs.changes.outputs.swift_core_changed }}
           APP_CHANGED: ${{ needs.changes.outputs.app_changed }}
           UI_TESTS_CHANGED: ${{ needs.changes.outputs.ui_tests_changed }}
+          UI_ONLY: ${{ needs.changes.outputs.ui_only }}
         run: |
           echo "changes=$CHANGES verify=$VERIFY simulator=$SIMULATOR protocol=$PROTOCOL"
           test "$CHANGES" = success || exit 1
-          for flag in APP_CHANGED UI_TESTS_CHANGED; do
+          for flag in DOCS_ONLY PROTOCOL_CHANGED SWIFT_CORE_CHANGED APP_CHANGED UI_TESTS_CHANGED UI_ONLY; do
             case "${!flag}" in
               true|false) ;;
-              *) echo "::error::Missing or invalid simulator classifier output: $flag"; exit 1 ;;
+              *) echo "::error::Missing or invalid classifier output: $flag"; exit 1 ;;
             esac
           done
           case "$SIMULATOR" in

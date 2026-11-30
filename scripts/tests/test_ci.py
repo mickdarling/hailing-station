@@ -22,6 +22,22 @@ HOST_ONLY_PREFIXES = (
     "Tests/ReplyCLITests/",
     "Tests/LocalIntentEvalTests/",
 )
+IF_EXPRESSION = re.compile(
+    r"^(?P<indent> {4}| {8})if:[ \t]+"
+    r"(?:[>|][-+]?\n(?P<block>(?:^(?P=indent) {2}.*\n)+)|(?P<inline>[^\n]+))",
+    re.MULTILINE,
+)
+CLASSIFIER_REFERENCE = (
+    r"\bneeds(?:\.changes|\[\s*'changes'\s*\])(?:\.outputs|\[\s*'outputs'\s*\])"
+    r"(?:\.([\w-]+)|\[\s*'([\w-]+)'\s*\])"
+)
+
+
+def job_block(job):
+    match = re.search(rf"^  {re.escape(job)}:\n((?:^ {{4}}.*\n|^\n)+)", WORKFLOW, re.MULTILINE)
+    if match is None:
+        raise ValueError(f"No workflow job named {job}")
+    return match[1]
 
 
 def run_block(step):
@@ -39,6 +55,14 @@ def run_block(step):
 
 CLASSIFIER = run_block("Classify changed paths")
 GATE = run_block("Require successful path classification and applicable checks")
+GATE_JOB = job_block("gate")
+GATE_INPUTS = {
+    dotted or indexed: variable
+    for variable, dotted, indexed in re.findall(
+        rf"^ +([A-Z][A-Z_0-9]*): \$\{{\{{\s*{CLASSIFIER_REFERENCE}\s*\}}\}}[ \t]*$",
+        GATE_JOB, re.MULTILINE,
+    )
+}
 ENV = {"PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 
@@ -50,16 +74,10 @@ def run_shell(script, env, cwd=None):
 
 
 def simulator_scheduled(event, outputs):
-    # Read the job-level YAML scalar, supporting folded and plain if expressions.
-    match = re.search(
-        r"^  simulator:\n(?:^    .*\n)*?^    if: "
-        r"(?:>[-+]?\n((?:^ {6}.*\n)+)|([^\n]+))",
-        WORKFLOW,
-        re.MULTILINE,
-    )
+    match = IF_EXPRESSION.search(job_block("simulator"))
     if match is None:
         raise ValueError("No if expression for the simulator job")
-    expression = (match[1] or match[2]).strip().removeprefix("${{").removesuffix("}}")
+    expression = (match["block"] or match["inline"]).strip().removeprefix("${{").removesuffix("}}")
 
     # Translate only string comparisons and boolean operators into a Bash test.
     # Context values are passed via quoted variables, with missing outputs empty.
@@ -257,8 +275,7 @@ class GateTests(unittest.TestCase):
             "VERIFY": "success",
             "SIMULATOR": "skipped",
             "PROTOCOL": "skipped",
-            "APP_CHANGED": "false",
-            "UI_TESTS_CHANGED": "false",
+            **dict.fromkeys(GATE_INPUTS.values(), "false"),
         }
         env.update(overrides)
         result = run_shell(GATE, {key: value for key, value in env.items() if value is not None})
@@ -274,10 +291,27 @@ class GateTests(unittest.TestCase):
                 self.assert_gate(False, **{flag: "true"})
                 self.assert_gate(True, SIMULATOR="success", **{flag: "true"})
 
-    def test_missing_or_invalid_classifier_outputs_fail_closed(self):
-        for flag in ("APP_CHANGED", "UI_TESTS_CHANGED"):
+    def test_missing_or_invalid_docs_only_blocks_a_skipped_simulator(self):
+        for invalid in (None, "", "unknown"):
+            with self.subTest(invalid=invalid):
+                self.assert_gate(False, DOCS_ONLY=invalid)
+
+    def test_classifier_outputs_used_by_conditions_or_gate_are_validated(self):
+        consumers = [GATE_JOB, *(match[0] for match in IF_EXPRESSION.finditer(WORKFLOW))]
+        used_outputs = {
+            dotted or indexed
+            for consumer in consumers
+            for dotted, indexed in re.findall(CLASSIFIER_REFERENCE, consumer)
+        }
+        self.assertTrue(used_outputs)
+        self.assertEqual(used_outputs - GATE_INPUTS.keys(), set(), "Missing gate input mappings")
+        for output in sorted(used_outputs):
+            flag = GATE_INPUTS[output]
+            for valid in ("true", "false"):
+                with self.subTest(output=output, valid=valid):
+                    self.assert_gate(True, SIMULATOR="success", **{flag: valid})
             for invalid in (None, "", "unknown", "0", "False"):
-                with self.subTest(flag=flag, invalid=invalid):
+                with self.subTest(output=output, invalid=invalid):
                     self.assert_gate(False, **{flag: invalid})
                     self.assert_gate(False, SIMULATOR="success", **{flag: invalid})
 
