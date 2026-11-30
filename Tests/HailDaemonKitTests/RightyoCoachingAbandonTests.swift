@@ -53,29 +53,6 @@ import Testing
         _ = await child.stop()
     }
 
-    @Test func closedControlPeerCannotDeliverItsBufferedStdout() async throws {
-        let fake = try FakeRightyo("""
-        IFS= read -r control <&3
-        exec 3<&-
-        printf closed > closed-control
-        printf 'authored-stale-output\\n'
-        exec /bin/sleep 60
-        """)
-        defer { fake.cleanUp() }
-        let child = try RightyoChildProcess(executable: FakeRightyo.shared, config: fake.config,
-            session: UUID().uuidString.lowercased(), provenance: .synthetic, coaching: .init())
-        do {
-            #expect(child.sendCoachingControl(Data("{}".utf8), validUntil: .now.advanced(by: .seconds(1))))
-            try #require(await eventually { (try? fake.recorded("closed-control")) == "closed" })
-            var iterator = child.lines.makeAsyncIterator()
-            do {
-                _ = try await iterator.next()
-                Issue.record("Output from a child with a closed control peer was delivered")
-            } catch { #expect(error as? RightyoChildError == .transportLost) }
-        } catch { _ = await child.stop(); throw error }
-        _ = await child.stop()
-    }
-
     @Test func revokedSuspendedDeliveryRefusesLaterOutput() async throws {
         let stream = AsyncThrowingStream<Data, any Error>.makeStream()
         let revocation = RightyoOutputRevocation(), queued = RightyoByteCount()
@@ -161,6 +138,48 @@ import Testing
             }
         }
         return result
+    }
+}
+
+extension RightyoCoachingAbandonTests {
+    @Test func closedControlPeerCannotDeliverItsBufferedStdout() async throws {
+        let stale = "authored-stale-output"
+        let fake = try FakeRightyo("""
+        IFS= read -r control < release || exit 1
+        [ "$control" = '{}' ] || exit 1
+        exec /bin/sh -c '
+          printf "%s\\n" "\(stale)"
+          printf closed > closed-control
+          exec /bin/sleep 60
+        ' 3<&-
+        """)
+        defer { fake.cleanUp() }
+        let release = fake.directory.appendingPathComponent("release").path
+        try #require(mkfifo(release, 0o600) == 0)
+        let gate = open(release, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+        try #require(gate >= 0)
+        defer { close(gate) }
+        let child = try RightyoChildProcess(executable: FakeRightyo.shared, config: fake.config,
+            session: UUID().uuidString.lowercased(), provenance: .synthetic, coaching: .init())
+        do {
+            // Confirm the real coaching pipe is open, then use the fixture gate to close it independently of send timing.
+            try #require(child.coachingControl?.peerAvailable() == true)
+            let token = Data("{}\n".utf8)
+            let written = token.withUnsafeBytes { Darwin.write(gate, $0.baseAddress, $0.count) }
+            try #require(written == token.count)
+            // The marker follows exec with fd 3 closed and one line written. Wait until the stdout reader saw it.
+            try await PublisherFixture.until(timeout: .seconds(15)) {
+                (try? fake.recorded("closed-control")) == "closed"
+                    && child.lines.base.queued.withLock { $0 == stale.utf8.count }
+            }
+            try #require(child.exitStatus == nil)
+            var iterator = child.lines.makeAsyncIterator()
+            do {
+                _ = try await iterator.next()
+                Issue.record("Output from a child with a closed control peer was delivered")
+            } catch { #expect(error as? RightyoChildError == .transportLost) }
+        } catch { _ = await child.stop(); throw error }
+        _ = await child.stop()
     }
 }
 #endif
