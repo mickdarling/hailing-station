@@ -205,12 +205,16 @@ extension PCM16AudioPlayer {
 
     /// Moves playback onto a capture engine, dropping queued buffers as before.
     func route(through capture: AVAudioEngine?) {
+        guard !graph.hasEngine(capture) else {
+            armIdleStopIfDrained()
+            return
+        }
         idleStop.cancel()
-        guard !graph.hasEngine(capture) else { return }
         dropPlayout()
         graph.clearNode(reset: false)
         gapMeter.cleared()
         graph.route(through: capture, format: sourceFormat)
+        armIdleStopIfDrained()
     }
 
     /// Stop a reply frozen on a capture engine so its normal completion advances the FIFO (#443).

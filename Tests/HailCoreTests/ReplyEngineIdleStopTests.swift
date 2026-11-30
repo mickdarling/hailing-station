@@ -51,6 +51,21 @@ import Testing
         #expect(!source.contains("setActive(false"))
     }
 
+    @Test func redundantDetachKeepsTheStandaloneIdleDeadline() throws {
+        let rig = ReplyIdleRig()
+        rig.player.route(through: AVAudioEngine())
+        rig.player.route(through: nil)
+        try rig.play()
+        rig.graph.drain()
+
+        rig.clock.advance(.seconds(2))
+        rig.player.route(through: nil)
+        rig.clock.advance(.milliseconds(499))
+        #expect(rig.graph.idleStops == 0)
+        rig.clock.advance(.milliseconds(1))
+        #expect(rig.graph.idleStops == 1)
+    }
+
     @Test func queuedReplyInTheGuardedControllerHoldsAnIdlePlayer() throws {
         let rig = ReplyIdleRig()
         let guarder = AmbientReplyEchoGuard()
