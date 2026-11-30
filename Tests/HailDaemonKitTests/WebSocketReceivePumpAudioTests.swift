@@ -12,8 +12,9 @@ extension WebSocketReceivePumpTests {
         closeDuringStall: Bool, paced: Bool
     ) async throws {
         let rig = PumpRig()
-        // Keep the real 10 Hz sender and allow for a runner stall across the paced burst.
-        let park = PumpAudioPark(watchdogSeconds: paced ? 50 : 15)
+        // Both bursts can be descheduled while parked. The independent watchdog still breaks a deadlock.
+        let watchdog = 45
+        let park = PumpAudioPark(watchdogSeconds: watchdog)
         let stream = UUID()
         let delivered = Mutex<[Int]>([])
         defer { park.release.finish(.success(())); rig.pump.stop() }
@@ -44,7 +45,7 @@ extension WebSocketReceivePumpTests {
         #expect(delivered.withLock { $0.isEmpty })
         if closeDuringStall {
             try await park.deliverPeerClose(through: rig.transport)
-            #expect(try await rig.ended.wait() == "peer closed")
+            #expect(try await rig.ended.wait("peer close", timeout: .seconds(watchdog)) == "peer closed")
             #expect(rig.lifecycle.isRetired)
         }
         park.release.finish(.success(()))
