@@ -62,11 +62,6 @@ jobs:
             paths="$RUNNER_TEMP/ci-changed-paths"
             git diff --no-renames --name-only -z "origin/$BASE_REF"...HEAD > "$paths"
             while IFS= read -r -d '' path; do
-              # CI and script inputs require the simulator, even when verify treats
-              # a file under .github as documentation.
-              case "$path" in
-                .github/*|scripts/*) app_changed=true ;;
-              esac
               case "$path" in
                 # Keep verification inputs ahead of the Markdown exclusion.
                 docs/testing/*)
@@ -82,7 +77,7 @@ jobs:
               case "$path" in
                 Apps/*) app_changed=true; continue ;;
                 Tests/Hail-iOSUITests/*|Tests/StationUIFixtures/*)
-                  app_changed=true; ui_tests_changed=true; swift_core_changed=true; continue ;;
+                  ui_tests_changed=true; swift_core_changed=true; continue ;;
               esac
               ui_only=false
               case "$path" in
@@ -92,9 +87,9 @@ jobs:
                   swift_core_changed=true; protocol_changed=true ;;
                 Sources/HailDaemonKit/*|Sources/haild/*|Tests/HailDaemonKitTests/*|Tests/HailCoachingCommandTests/*|Tests/ReplyCLITests/*|Tests/LocalIntentEvalTests/*)
                   swift_core_changed=true ;;
-                Sources/*|Tests/*|Brewfile|project.yml)
+                Sources/*|Brewfile|project.yml|scripts/verify.sh)
                   swift_core_changed=true; app_changed=true ;;
-                scripts/*|.github/workflows/*|.swiftlint.yml|*/.swiftlint.yml)
+                Tests/*|scripts/*|.github/workflows/*|.swiftlint.yml|*/.swiftlint.yml)
                   swift_core_changed=true ;;
                 # Unclassified inputs may be dependencies of any lane.
                 *) swift_core_changed=true; app_changed=true; protocol_changed=true ;;
@@ -177,8 +172,8 @@ jobs:
     needs: [changes]
     if: >-
       github.event_name != 'pull_request' ||
-      needs.changes.outputs.app_changed == 'true' ||
-      needs.changes.outputs.ui_tests_changed == 'true'
+      (needs.changes.outputs.docs_only != 'true' &&
+      (needs.changes.outputs.app_changed == 'true' || needs.changes.outputs.ui_tests_changed == 'true'))
     runs-on: macos-26
     # The full simulator matrix exceeded 90 minutes on the shared validation Mac (#1492).
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 150 || 30 }}

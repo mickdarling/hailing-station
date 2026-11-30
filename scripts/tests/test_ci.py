@@ -6,11 +6,22 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
-WORKFLOW = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
+TEST_DIR = Path(__file__).resolve().parent
+WORKFLOW = (TEST_DIR.parents[1] / ".github/workflows/ci.yml").read_text()
+MAIN_CLASSIFIER = (TEST_DIR / "fixtures/ci-classifier-main.sh").read_text()
 OUTPUTS = ("docs_only", "protocol_changed", "swift_core_changed", "app_changed",
            "ui_tests_changed", "ui_only")
+HOST_ONLY_PREFIXES = (
+    "Sources/HailDaemonKit/",
+    "Sources/haild/",
+    "Tests/HailDaemonKitTests/",
+    "Tests/HailCoachingCommandTests/",
+    "Tests/ReplyCLITests/",
+    "Tests/LocalIntentEvalTests/",
+)
 
 
 def run_block(step):
@@ -38,8 +49,42 @@ def run_shell(script, env, cwd=None):
     )
 
 
+def simulator_scheduled(event, outputs):
+    # Read the job-level YAML scalar, supporting folded and plain if expressions.
+    match = re.search(
+        r"^  simulator:\n(?:^    .*\n)*?^    if: "
+        r"(?:>[-+]?\n((?:^ {6}.*\n)+)|([^\n]+))",
+        WORKFLOW,
+        re.MULTILINE,
+    )
+    if match is None:
+        raise ValueError("No if expression for the simulator job")
+    expression = (match[1] or match[2]).strip().removeprefix("${{").removesuffix("}}")
+
+    # Translate only string comparisons and boolean operators into a Bash test.
+    # Context values are passed via quoted variables, with missing outputs empty.
+    env = {"GITHUB_EVENT_NAME": event, **{key: outputs.get(key, "") for key in OUTPUTS}}
+    references = {"github.event_name": '"$GITHUB_EVENT_NAME"'}
+    references.update({f"needs.changes.outputs.{key}": f'"${key}"' for key in OUTPUTS})
+    condition = []
+    for token in re.split(r"(\s+|&&|\|\||==|!=|[()])", expression):
+        if not token.strip():
+            continue
+        if token in references:
+            condition.append(references[token])
+        elif token in {"&&", "||", "==", "!=", "(", ")"} or re.fullmatch(r"'[a-z_]+'", token):
+            condition.append(token)
+        else:
+            raise ValueError(f"Unsupported simulator if token: {token!r}")
+    result = run_shell("shopt -s nocasematch\n[[ " + " ".join(condition) + " ]]", env)
+    if result.returncode not in (0, 1):
+        raise ValueError(f"Invalid simulator if expression: {result.stderr}")
+    return result.returncode == 0
+
+
 class ClassifierTests(unittest.TestCase):
-    def classify(self, paths=(), *, before=(), event="pull_request", base="main"):
+    @contextmanager
+    def changed_paths(self, paths=(), *, before=()):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
             root.mkdir()
@@ -64,23 +109,44 @@ class ClassifierTests(unittest.TestCase):
             for name in before:
                 (root / name).unlink()
             commit(paths)
-            output = Path(tmp) / "output"
-            result = run_shell(CLASSIFIER, {
-                "BASE_REF": base,
-                "GITHUB_EVENT_NAME": event,
-                "GITHUB_OUTPUT": str(output),
-                "RUNNER_TEMP": tmp,
-            }, cwd=root)
-            values = output.read_text() if output.exists() else ""
-            return result, dict(line.split("=", 1) for line in values.splitlines())
 
-    def assert_paths(self, paths, *enabled, **kwargs):
-        result, outputs = self.classify(paths, **kwargs)
+            def classify(script=CLASSIFIER, *, event="pull_request", base="main"):
+                output = Path(tmp) / "output"
+                output.unlink(missing_ok=True)
+                result = run_shell(script, {
+                    "BASE_REF": base,
+                    "GITHUB_EVENT_NAME": event,
+                    "GITHUB_OUTPUT": str(output),
+                    "RUNNER_TEMP": tmp,
+                }, cwd=root)
+                values = output.read_text() if output.exists() else ""
+                return result, dict(line.split("=", 1) for line in values.splitlines())
+
+            yield classify
+
+    def assert_matches_main(self, paths=(), *, before=()):
+        with self.changed_paths(paths, before=before) as classify:
+            baseline, expected = classify(MAIN_CLASSIFIER)
+            result, outputs = classify()
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(outputs, {flag: "true" if flag in enabled else "false" for flag in OUTPUTS})
+        outside_host = tuple(path for path in paths if not path.startswith(HOST_ONLY_PREFIXES))
+        outside_host_before = tuple(path for path in before if not path.startswith(HOST_ONLY_PREFIXES))
+        if (paths, before) != (outside_host, outside_host_before):
+            with self.changed_paths(outside_host, before=outside_host_before) as classify:
+                baseline, outside_host_outputs = classify(MAIN_CLASSIFIER)
+            self.assertEqual(baseline.returncode, 0, baseline.stderr)
+            for flag in ("app_changed", "ui_tests_changed"):
+                expected[flag] = outside_host_outputs[flag]
 
-    def test_host_only(self):
-        paths = (
+        self.assertEqual(outputs, expected)
+        expected_simulator = expected["docs_only"] == "false" and (
+            expected["app_changed"] == "true" or expected["ui_tests_changed"] == "true"
+        )
+        self.assertEqual(simulator_scheduled("pull_request", outputs), expected_simulator)
+
+    def test_golden_baseline(self):
+        host_only = (
             "Sources/HailDaemonKit/Listener/Endpoint.swift",
             "Sources/haild/main.swift",
             "Tests/HailDaemonKitTests/Fixtures/README.md",
@@ -88,62 +154,97 @@ class ClassifierTests(unittest.TestCase):
             "Tests/ReplyCLITests/test_reply.py",
             "Tests/LocalIntentEvalTests/test_intent.py",
         )
-        for path in paths:
-            with self.subTest(path=path):
-                self.assert_paths((path,), "swift_core_changed")
-        self.assert_paths(paths, "swift_core_changed")
-
-    def test_paths_that_require_the_simulator(self):
-        cases = (
-            (("Apps/Hail-iOS/Resources/README.md",), ("ui_only",)),
-            (("Tests/Hail-iOSUITests/Onboarding.swift", "Tests/StationUIFixtures/Seed.swift"),
-             ("swift_core_changed", "ui_tests_changed", "ui_only")),
-            (("Sources/HailCore/Client.swift", "Sources/Other/README.md", "project.yml", "Brewfile",
-              ".github/workflows/other.yml", "scripts/helper.py", "scripts/verify.sh",
-              "scripts/README.md", "Tests/HailCoreTests/ClientTests.swift", "Tests/Fixtures/README.md",
-              "Tests/ReplyCLITestsAdjacent/test_other.py"), ("swift_core_changed",)),
-            (("Sources/HailProtocol/Frame.swift", "Sources/HailProtocolFixtures/Example.swift",
-              "Sources/hail-protocol-gen/main.swift", "Package.swift", "Package@swift-6.0.swift",
-              "Package.resolved", ".github/workflows/ci.yml", "scripts/check_schema.py",
-              "scripts/tests/test_check_schema.py", ".github/dependabot.yml", "new-area/new\nfile"),
-             ("swift_core_changed", "protocol_changed")),
-            ((".github/pull_request_template.md", ".github/ISSUE_TEMPLATE/config.yml"), ("docs_only", "ui_only")),
+        other_paths = (
+            ".github/pull_request_template.md",
+            ".github/ISSUE_TEMPLATE/config.yml",
+            ".github/dependabot.yml",
+            ".github/workflows/ci.yml",
+            ".github/workflows/other.yml",
+            "Apps/Hail-iOS/App.swift",
+            "Apps/Hail-iOS/Resources/README.md",
+            "Apps/Hail-macOS/App.swift",
+            "Native/AEC3/shim.cpp",
+            "Sources/HailCore/Client.swift",
+            "Sources/HailProtocol/Frame.swift",
+            "Sources/HailProtocolFixtures/Example.swift",
+            "Sources/hail-protocol-gen/main.swift",
+            "Sources/Other/README.md",
+            "Sources/HailDaemonKitAdjacent/Client.swift",
+            "Sources/haild",
+            "Tests/Hail-iOSUITests/Onboarding.swift",
+            "Tests/StationUIFixtures/Seed.swift",
+            "Tests/HailCoreTests/ClientTests.swift",
+            "Tests/Fixtures/README.md",
+            "Tests/ReplyCLITestsAdjacent/test_other.py",
+            "docs/guide.md",
+            "docs/testing/notes.md",
+            "docs/testing/example.json",
+            "fixtures/frames/sample.json",
+            "scripts/verify.sh",
+            "scripts/helper.py",
+            "scripts/README.md",
+            "scripts/check_schema.py",
+            "scripts/tests/test_check_schema.py",
+            "spikes/acp/README.md",
+            "spikes/acp/probe.swift",
+            "Brewfile",
+            "project.yml",
+            ".swiftlint.yml",
+            "other/.swiftlint.yml",
+            "Package.swift",
+            "Package.resolved",
+            "Package@swift-6.0.swift",
+            "README.md",
+            "new-area/new\nfile",
         )
-        for paths, other_flags in cases:
-            for path in paths:
-                with self.subTest(path=path):
-                    self.assert_paths((path,), "app_changed", *other_flags)
+        for path in host_only + other_paths:
+            with self.subTest(path=path):
+                self.assert_matches_main((path,))
+        self.assert_matches_main()
+        self.assert_matches_main(host_only)
 
-    def test_other_classified_paths(self):
-        self.assert_paths(("README.md", "docs/guide.md"), "docs_only", "ui_only")
-        self.assert_paths(("docs/testing/notes.md",), "swift_core_changed")
-        self.assert_paths(("fixtures/frames/sample.json",), "swift_core_changed", "protocol_changed")
-        self.assert_paths((".swiftlint.yml",), "swift_core_changed")
+    def test_golden_baseline_mixed_paths(self):
+        for path in (
+            "Apps/Hail-iOS/App.swift", "Tests/Hail-iOSUITests/Onboarding.swift",
+            ".github/pull_request_template.md", "docs/testing/notes.md",
+            "fixtures/frames/sample.json", "Sources/HailProtocol/Frame.swift",
+        ):
+            with self.subTest(path=path):
+                self.assert_matches_main(("Sources/haild/main.swift", path))
+                self.assert_matches_main((path, "Tests/HailDaemonKitTests/EndpointTests.swift"))
 
-    def test_mixed_paths(self):
-        host = "Sources/haild/main.swift"
-        self.assert_paths((host, "Apps/Hail-iOS/App.swift"), "swift_core_changed", "app_changed")
-        self.assert_paths((host, "Tests/Hail-iOSUITests/Onboarding.swift"),
-                          "swift_core_changed", "app_changed", "ui_tests_changed")
-        self.assert_paths((host, ".github/pull_request_template.md"), "swift_core_changed", "app_changed")
-        self.assert_paths((host, "README.md"), "swift_core_changed")
-
-    def test_renames_and_deletions(self):
+    def test_golden_baseline_renames_and_deletions(self):
         host = "Sources/HailDaemonKit/Endpoint.swift"
         shared = "Sources/HailCore/Endpoint.swift"
-        for old, new in ((host, shared), (shared, host)):
-            with self.subTest(old=old, new=new):
-                self.assert_paths((new,), "swift_core_changed", "app_changed", before=(old,))
-        self.assert_paths((), "swift_core_changed", "app_changed", before=(shared,))
-        self.assert_paths((), "swift_core_changed", before=(host,))
+        ui = "Tests/Hail-iOSUITests/Endpoint.swift"
+        template = ".github/pull_request_template.md"
+        for old, new in ((host, shared), (shared, host), (host, ui), (ui, host), (host, template)):
+            with self.subTest(rename=(old, new)):
+                self.assert_matches_main((new,), before=(old,))
+        for path in (host, shared, ui, template):
+            with self.subTest(deletion=path):
+                self.assert_matches_main(before=(path,))
 
     def test_non_pr_events_keep_the_full_matrix(self):
-        for event in ("push", "schedule", "workflow_dispatch"):
-            with self.subTest(event=event):
-                self.assert_paths((), "protocol_changed", "swift_core_changed", "app_changed", event=event)
+        with self.changed_paths() as classify:
+            for event in ("push", "schedule", "workflow_dispatch"):
+                with self.subTest(event=event):
+                    result, outputs = classify(event=event)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    enabled = {"protocol_changed", "swift_core_changed", "app_changed"}
+                    self.assertEqual(outputs, {flag: "true" if flag in enabled else "false" for flag in OUTPUTS})
+                    self.assertTrue(simulator_scheduled(event, outputs))
+                    self.assertTrue(simulator_scheduled(event, {}))
+
+    def test_simulator_pr_condition_respects_docs_and_missing_flags(self):
+        self.assertFalse(simulator_scheduled("pull_request", {}))
+        for flag in ("app_changed", "ui_tests_changed"):
+            with self.subTest(flag=flag):
+                self.assertFalse(simulator_scheduled("pull_request", {"docs_only": "true", flag: "true"}))
 
     def test_diff_failure_does_not_emit_outputs(self):
-        result, outputs = self.classify(base="missing")
+        with self.changed_paths() as classify:
+            result, outputs = classify(base="missing")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(outputs, {})
 
