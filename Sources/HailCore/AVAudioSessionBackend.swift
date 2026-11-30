@@ -44,7 +44,9 @@ public final class AVAudioSessionBackend: AudioSessionBackend {
     public func setActive(_ active: Bool) async throws {
         if active {
             try session.setActive(true)
+            AudioSessionOwners.shared.claim(self)
         } else {
+            defer { AudioSessionOwners.shared.release(self) }
             try session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
