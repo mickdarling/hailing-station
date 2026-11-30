@@ -146,9 +146,11 @@ public final class AVAudioEngineCapture: AudioCapturing {
     public func start() throws -> AsyncStream<AudioCaptureBuffer> {
         guard !operations.isRunning(engine), continuation == nil else { throw AudioCaptureError.alreadyRunning }
 
+        let id = UUID()
+        let ambient = prefersAmbientIOBuffer || AmbientCaptureIOBufferPreference.isAmbient
+        try ambientIOBufferPreference?.begin(id, ambient: ambient)
         let pair = AsyncStream<AudioCaptureBuffer>.makeStream(bufferingPolicy: .unbounded)
         let streamContinuation = pair.continuation
-        let id = UUID()
         runID = id
         continuation = streamContinuation
         streamContinuation.onTermination = { @Sendable [weak self] _ in
@@ -160,9 +162,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
 
         admission = AudioCaptureAdmission.current ?? AudioCaptureAdmission()
         endingAdmission = AudioCaptureAdmission()
-        if prefersAmbientIOBuffer || AmbientCaptureIOBufferPreference.isAmbient {
-            ambientIOBufferPreference?.begin(id)
-        }
         installTap(streamContinuation)
         observeEndingSignals()
         do {
@@ -256,7 +255,7 @@ extension AVAudioEngineCapture {
             tap.installed = false
         }
         operations.stop(engine)
-        if let endingRun { ambientIOBufferPreference?.end(endingRun) }
+        ambientIOBufferPreference?.end(endingRun)
         continuation?.finish()
         continuation = nil
     }

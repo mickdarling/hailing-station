@@ -114,25 +114,57 @@ final class AmbientCaptureIOBufferPreference {
     private static let duration = 0.04
     private let read: @MainActor () -> TimeInterval
     private let write: @MainActor (TimeInterval) throws -> Void
-    private var runs: Set<UUID> = []
+    private var ambientRuns: Set<UUID> = []
+    private var standardRuns: Set<UUID> = []
     private var previous: TimeInterval?
+    private var restorePending = false
+    private var isRestoring = false
 
     init(read: @escaping @MainActor () -> TimeInterval, write: @escaping @MainActor (TimeInterval) throws -> Void) {
         self.read = read
         self.write = write
     }
 
-    func begin(_ run: UUID) {
-        let first = runs.isEmpty
-        guard runs.insert(run).inserted, first else { return }
-        let saved = previous ?? read()
-        // A route can reject a hardware preference. Capture can still start with the system's duration.
+    func begin(_ run: UUID, ambient: Bool) throws {
+        if ambient {
+            retryPendingRestore()
+            if ambientRuns.insert(run).inserted, ambientRuns.count == 1 { preferAmbientIfNeeded() }
+        } else {
+            // The session preference applies to every engine, including Talk during a live ambient run.
+            try restore()
+            standardRuns.insert(run)
+        }
+    }
+
+    func end(_ run: UUID?) {
+        if let run {
+            if ambientRuns.remove(run) != nil, ambientRuns.isEmpty { restorePending = previous != nil }
+            if standardRuns.remove(run) != nil, !ambientRuns.isEmpty { preferAmbientIfNeeded() }
+        }
+        retryPendingRestore()
+    }
+
+    func retryPendingRestore() {
+        // AVAudioSession may synchronously deliver a route notification during a restore.
+        guard restorePending, !isRestoring else { return }
+        try? restore()
+    }
+
+    private func preferAmbientIfNeeded() {
+        guard standardRuns.isEmpty, previous == nil else { return }
+        let saved = read()
+        // Ambient can still start if the route rejects the longer duration.
         if (try? write(Self.duration)) != nil { previous = saved }
     }
 
-    func end(_ run: UUID) {
-        guard runs.remove(run) != nil, runs.isEmpty, let previous else { return }
-        if (try? write(previous)) != nil { self.previous = nil }
+    private func restore() throws {
+        guard let previous else { return }
+        restorePending = true
+        isRestoring = true
+        defer { isRestoring = false }
+        try write(previous)
+        self.previous = nil
+        restorePending = false
     }
 }
 
