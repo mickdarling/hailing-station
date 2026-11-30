@@ -384,7 +384,7 @@ public final class AmbientAudioStreamer {
     /// A fresh encoder and queue under a new stream identity, or nil (capture stopped) when recovery declines.
     private func renew(
         _ failed: AmbientAudioSendQueue, failure: any Error, run current: UUID
-    ) async -> (AmbientAudioEncoder, AmbientAudioSendQueue)? {
+    ) async -> sending (AmbientAudioEncoder, AmbientAudioSendQueue)? {
         guard run == current, let task = decide(failed, failure: failure), await task.value,
               run == current, pump != nil, failed === queue else {
             stopCapture(ifRun: current)
@@ -435,7 +435,8 @@ public final class AmbientAudioStreamer {
     private nonisolated static func pump(
         _ buffers: AmbientCaptureBacklog, encoder initial: AmbientAudioEncoder,
         queue initialQueue: AmbientAudioSendQueue, preparation: AmbientCapturePreparation,
-        renew: @Sendable (AmbientAudioSendQueue, any Error) async -> (AmbientAudioEncoder, AmbientAudioSendQueue)?
+        renew: @Sendable (AmbientAudioSendQueue, any Error) async -> sending
+            (AmbientAudioEncoder, AmbientAudioSendQueue)?
     ) async {
         var encoder = initial
         var queue = initialQueue
