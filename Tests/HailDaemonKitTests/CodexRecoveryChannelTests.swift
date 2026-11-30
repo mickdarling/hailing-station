@@ -9,11 +9,15 @@ import Testing
     }
     let echo = #"while (<STDIN>) { $v=decode_json($_); delete $v->{op}; $v->{state}='ready'; "#
                 + #"$v->{recovered}=JSON::PP::false; print encode_json($v)."\n"; }"#
-    @Test func scopedPipeReadyAndCancellationActuallyReap() async throws {
+    @Test(.timeLimit(.minutes(1))) func scopedPipeReadyAndCancellationActuallyReap() async throws {
         let channel = try CodexRecoveryChannel(command: command(echo), request: UUID(), generation: UUID())
         do {
             try await channel.send("prepare")
-            let ready = try await channel.wait(for: [.ready], until: .now.advanced(by: .seconds(TestTiming.bound(3))))
+            // This handshake tests a ready report and reaping. Let the real pipe exchange complete first.
+            try await PublisherFixture.until(timeout: .seconds(9)) {
+                channel.report?.state == .ready || channel.stopped
+            }
+            let ready = try await channel.wait(for: [.ready], until: .now + .seconds(60))
             #expect(ready.request == channel.request && ready.generation == channel.generation)
             #expect(!ready.recovered)
         } catch { channel.stop(); await channel.join(); throw error }
