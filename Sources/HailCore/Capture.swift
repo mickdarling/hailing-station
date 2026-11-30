@@ -92,8 +92,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
     private let routeInputChanged: AudioCaptureEndingSignal.RouteInputChange
     private let routeOverrideWindow: AppRouteOverrideWindow
     private var continuation: AsyncStream<AudioCaptureBuffer>.Continuation?
-    var prefersAmbientIOBuffer = false
-    var ambientIOBufferPreference: AmbientCaptureIOBufferPreference?
     private var runID: UUID?
     private var admission: AudioCaptureAdmission?
     /// A system-ending run stays shut even if transport restoration reopens its shared admission.
@@ -118,9 +116,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
         stallPolicy: StallPolicy? = nil
     ) {
         self.init(engine: engine, notificationCenter: notificationCenter, operations: .live, stallPolicy: stallPolicy)
-        #if os(iOS)
-        ambientIOBufferPreference = AudioOutputSessionRouting.ambientIOBufferPreference
-        #endif
     }
 
     init(
@@ -146,11 +141,9 @@ public final class AVAudioEngineCapture: AudioCapturing {
     public func start() throws -> AsyncStream<AudioCaptureBuffer> {
         guard !operations.isRunning(engine), continuation == nil else { throw AudioCaptureError.alreadyRunning }
 
-        let id = UUID()
-        let ambient = prefersAmbientIOBuffer || AmbientCaptureIOBufferPreference.isAmbient
-        try ambientIOBufferPreference?.begin(id, ambient: ambient)
         let pair = AsyncStream<AudioCaptureBuffer>.makeStream(bufferingPolicy: .unbounded)
         let streamContinuation = pair.continuation
+        let id = UUID()
         runID = id
         continuation = streamContinuation
         streamContinuation.onTermination = { @Sendable [weak self] _ in
@@ -190,6 +183,22 @@ public final class AVAudioEngineCapture: AudioCapturing {
             // Keep ending decisions queued: startup and stall healing must finish before the running guard.
             Task { @MainActor in self?.systemSignal(signal, observer: id) }
         }
+    }
+
+    public func stop() {
+        runID = nil // Retire before finishing the stream can enqueue its termination callback.
+        routeEnd?.cancel()
+        routeEnd = nil
+        watchdog?.cancel()
+        watchdog = nil
+        observer = nil
+        if tap.installed {
+            operations.removeTap(engine)
+            tap.installed = false
+        }
+        operations.stop(engine)
+        continuation?.finish()
+        continuation = nil
     }
 
     /// Only the observer of the current run may end it; a late signal from an earlier run is ignored.
@@ -242,24 +251,6 @@ public final class AVAudioEngineCapture: AudioCapturing {
 
 /// The stall watchdog (#443). It runs on the main actor for one run; `stop` cancels it.
 extension AVAudioEngineCapture {
-    public func stop() {
-        let endingRun = runID
-        runID = nil // Retire before finishing the stream can enqueue its termination callback.
-        routeEnd?.cancel()
-        routeEnd = nil
-        watchdog?.cancel()
-        watchdog = nil
-        observer = nil
-        if tap.installed {
-            operations.removeTap(engine)
-            tap.installed = false
-        }
-        operations.stop(engine)
-        ambientIOBufferPreference?.end(endingRun)
-        continuation?.finish()
-        continuation = nil
-    }
-
     /// Read this capture owner's input tap and engine together. A running output engine alone proves nothing.
     public var inputEngineState: MicEngineState {
         guard tap.installed, operations.isRunning(engine) else { return .stopped }

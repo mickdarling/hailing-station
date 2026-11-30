@@ -144,18 +144,14 @@ public final class AmbientReplyEchoGuard: Sendable {
         _ = engine.mainMixerNode // Wire the output path before the engine first starts.
         let capture = try Self.voiceProcessingCapture(engine: engine)
         let routing = CaptureReplyRouting(engine: engine, route: route, echoGuard: self, cancelsEcho: true)
-        let configured = Self.configureAmbientCapture(capture, routing)
-        return EchoMaskedCapture(capture: configured, echoGuard: self, routing: routing)
+        return EchoMaskedCapture(capture: Self.watchingForStalls(capture, routing), echoGuard: self, routing: routing)
     }
 
     /// Ambient engines restart themselves when they stall (#443). A restart also drops a reply the stall froze on
     /// the same engine, so the playback queue and the guard's masking move on instead of waiting forever.
     @MainActor
-    private static func configureAmbientCapture(
-        _ capture: any AudioCapturing, _ routing: CaptureReplyRouting
-    ) -> any AudioCapturing {
+    static func watchingForStalls(_ capture: any AudioCapturing, _ routing: CaptureReplyRouting) -> any AudioCapturing {
         guard let engineCapture = capture as? AVAudioEngineCapture else { return capture }
-        engineCapture.prefersAmbientIOBuffer = true
         if engineCapture.stallPolicy == nil { engineCapture.stallPolicy = .ambient }
         engineCapture.onEngineRestarted = { [weak routing] in routing?.engineRestarted() }
         return engineCapture
@@ -176,7 +172,7 @@ public final class AmbientReplyEchoGuard: Sendable {
             let engine = AVAudioEngine()
             _ = engine.mainMixerNode // Wire the output path before the engine first starts.
             let routing = CaptureReplyRouting(engine: engine, route: route, echoGuard: self, cancelsEcho: false)
-            let capture = Self.configureAmbientCapture(plainCapture(engine), routing)
+            let capture = Self.watchingForStalls(plainCapture(engine), routing)
             return EchoMaskedCapture(capture: capture, echoGuard: self, routing: routing)
         }
     }

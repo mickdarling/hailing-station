@@ -104,7 +104,6 @@ public final class AVAudioSessionBackend: AudioSessionBackend {
         }, perform: { effect in
             try AudioOutputSessionRouting.apply(effect, to: session)
         })
-        AudioOutputSessionRouting.ambientIOBufferPreference.retryPendingRestore()
     }
 
     private static func logRouteDecision(_ reason: AudioOutputRoutePolicy.DecisionReason) {
