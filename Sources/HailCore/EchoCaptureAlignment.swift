@@ -79,7 +79,8 @@ final class EchoCaptureAlignment {
         return evicted
     }
 
-    /// A malformed interval has no valid output span. Any uncertainty for a valid interval yields silence.
+    /// A malformed interval has no valid output span. If any group lacks a reference within the clock
+    /// tolerance, mask the complete capture interval with same-span silence and masking diagnostics.
     func alignCapture(_ frame: EchoPCMFrame, at time: UInt64?, generation: Generation) throws(Failure) -> Output {
         guard generation === self.generation else {
             guard frame.format.sampleRate > 0, frame.endSample != nil else { throw .staleGeneration }

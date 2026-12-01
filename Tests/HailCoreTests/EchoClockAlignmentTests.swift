@@ -99,6 +99,20 @@ struct EchoClockAlignmentTests {
         #expect(mapping.renderSample(atCaptureOffset: 0) == .max)
         #expect(mapping.renderSample(atCaptureOffset: 1) == nil)
     }
+
+    @Test(arguments: [UInt64(988_582_332), 988_582_333], [false, true])
+    func enforcesTheMeasuredRateHorizonAtNanosecondBoundary(elapsed: UInt64, bracketed: Bool) throws {
+        var clock = EchoClockAlignment(sampleRate: 48_000)
+        try clock.observe(.render, sample: 0, time: second)
+        try clock.observe(.render, sample: 48_000, time: 2 * second)
+        if bracketed { try clock.observe(.render, sample: 192_000, time: 5 * second) }
+        try clock.observe(.capture, sample: 0, time: 2 * second + elapsed)
+
+        // At 48 kHz with a nominal estimate, the drift, timestamp and rounding budget expires at 988,582,332.33 ns.
+        let mapping = try #require(clock.mapping())
+        let expected: Int64? = elapsed == 988_582_332 ? 95_452 : nil
+        #expect(mapping.renderSample(atCaptureOffset: 0) == expected)
+    }
 }
 
 struct EchoClockCaptureAlignmentTests {
