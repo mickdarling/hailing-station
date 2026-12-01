@@ -27,6 +27,23 @@ struct EchoClockAlignmentTests {
         #expect(mapping.renderSample(atCaptureOffset: 12_000) == 72_000 + 5 * renderDrift / 4)
     }
 
+    @Test(arguments: [Int64(-24), 24], [false, true])
+    func scalesStaggeredAnchorOffsetsByRenderRate(renderDrift: Int64, captureIsEarlier: Bool) throws {
+        var clock = EchoClockAlignment(sampleRate: 48_000)
+        let offset = second / 4
+        let captureTime = captureIsEarlier ? second - offset : second + offset
+        try clock.observe(.render, sample: 12_000, time: second)
+        try clock.observe(.capture, sample: 500, time: captureTime)
+        try clock.observe(.render, sample: 60_000 + renderDrift, time: 2 * second)
+        try clock.observe(.capture, sample: 48_500, time: captureTime + second)
+
+        let quarter = 12_000 + renderDrift / 4
+        let start = 60_000 + renderDrift + (captureIsEarlier ? -quarter : quarter)
+        let mapping = try #require(clock.mapping())
+        #expect(mapping.renderSample(atCaptureOffset: 0) == start)
+        #expect(mapping.renderSample(atCaptureOffset: 12_000) == start + quarter)
+    }
+
     @Test func maintainsAlignmentWithLargeSampleAndTimeOriginsOverALongRun() throws {
         var clock = EchoClockAlignment(sampleRate: 48_000)
         let runSeconds = 1_200
@@ -81,5 +98,87 @@ struct EchoClockAlignmentTests {
         let mapping = try #require(clock.mapping())
         #expect(mapping.renderSample(atCaptureOffset: 0) == .max)
         #expect(mapping.renderSample(atCaptureOffset: 1) == nil)
+    }
+}
+
+struct EchoClockCaptureAlignmentTests {
+    private let second: UInt64 = 1_000_000_000
+
+    @Test func masksWarmupWhenRateUncertaintyCanChangeAnyRenderGroup() throws {
+        let format = EchoPCMFormat(sampleRate: 48_000, channels: 1)
+        let alignment = try EchoCaptureAlignment(format: format, renderCapacity: 48_049, captureCapacity: 2_000)
+        let generation = alignment.generation
+        var played = Array(repeating: Int16(17), count: 48_048)
+        played[2_004] = 34
+        try alignment.recordPlayed(EchoPCMFrame(format: format, startSample: 0, samples: played),
+                                   at: second, generation: generation)
+
+        let first = EchoPCMFrame(format: format, startSample: 0, samples: Array(repeating: 91, count: 2_000))
+        let firstOutput = try alignment.alignCapture(first, at: second, generation: generation)
+        expectMasked(firstOutput, matching: first, reason: .timingUnavailable)
+        let next = EchoPCMFrame(format: format, startSample: 2_000, samples: [92, 93])
+        let nextOutput = try alignment.alignCapture(next, at: second + 41_666_667, generation: generation)
+        expectMasked(nextOutput, matching: next, reason: .timingUnavailable)
+
+        try alignment.recordPlayoutSilence(startSample: 48_048, sampleCount: 1, at: 2 * second, generation: generation)
+        let resumed = EchoPCMFrame(format: format, startSample: 2_002, samples: [94])
+        let output = try alignment.alignCapture(resumed, at: second + 41_708_333, generation: generation)
+        guard case .aligned(let reference, let capture) = output else {
+            Issue.record("Expected alignment after measuring the render rate")
+            return
+        }
+        #expect(reference == EchoPCMFrame(format: format, startSample: 2_002, samples: [34]))
+        #expect(capture == resumed)
+    }
+
+    @Test func alignsDelayedCaptureUsingTheRenderAnchorsAroundItsTime() throws {
+        let format = EchoPCMFormat(sampleRate: 48_000, channels: 1)
+        let alignment = try EchoCaptureAlignment(format: format, renderCapacity: 80_000, captureCapacity: 2)
+        let generation = alignment.generation
+        var played = Array(repeating: Int16(17), count: 48_000)
+        played[24_000] = 31
+        played[24_001] = 32
+        try alignment.recordPlayed(EchoPCMFrame(format: format, startSample: 0, samples: played),
+                                   at: 0, generation: generation)
+        try alignment.recordPlayoutSilence(startSample: 48_000, sampleCount: 48_048, at: second, generation: generation)
+        try alignment.recordPlayoutSilence(startSample: 96_048, sampleCount: 1, at: 2 * second, generation: generation)
+
+        let input = EchoPCMFrame(format: format, startSample: 0, samples: [91, 92])
+        let output = try alignment.alignCapture(input, at: second / 2, generation: generation)
+        guard case .aligned(let reference, let capture) = output else {
+            Issue.record("Expected alignment with retained bracketing timestamps")
+            return
+        }
+        #expect(reference == EchoPCMFrame(format: format, startSample: 0, samples: [31, 32]))
+        #expect(capture == input)
+    }
+
+    @Test func invalidatesAlignmentOnAOneSampleClockStep() throws {
+        let format = EchoPCMFormat(sampleRate: 16_000, channels: 1)
+        let alignment = try EchoCaptureAlignment(format: format, renderCapacity: 321, captureCapacity: 2)
+        let generation = alignment.generation
+        try alignment.recordPlayoutSilence(startSample: -160, sampleCount: 160, at: second - 10_000_000,
+                                           generation: generation)
+        try alignment.recordPlayoutSilence(startSample: 0, sampleCount: 160, at: second, generation: generation)
+        let start = second + 10_000_000
+        let samplePeriod: UInt64 = 62_500
+        #expect(throws: EchoCaptureAlignment.Failure.clock(.clockStep)) {
+            try alignment.recordPlayoutSilence(startSample: 160, sampleCount: 2, at: start + samplePeriod,
+                                               generation: generation)
+        }
+        let input = EchoPCMFrame(format: format, startSample: 160, samples: [91])
+        let masked = try alignment.alignCapture(input, at: start, generation: generation)
+        expectMasked(masked, matching: input, reason: .timingUnavailable)
+
+        let played = EchoPCMFrame(format: format, startSample: 160, samples: [31, 32])
+        try alignment.recordPlayed(played, at: start, generation: generation)
+        let resumed = EchoPCMFrame(format: format, startSample: 161, samples: [92])
+        let output = try alignment.alignCapture(resumed, at: start + samplePeriod, generation: generation)
+        guard case .aligned(let reference, let capture) = output else {
+            Issue.record("Expected alignment after re-establishing timing")
+            return
+        }
+        #expect(reference == EchoPCMFrame(format: format, startSample: 161, samples: [32]))
+        #expect(capture == resumed)
     }
 }

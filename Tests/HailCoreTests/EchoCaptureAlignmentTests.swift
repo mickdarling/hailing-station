@@ -104,13 +104,12 @@ struct EchoCaptureAlignmentTests {
         #expect(throws: EchoCaptureAlignment.Failure.staleGeneration) {
             try alignment.recordPlayoutSilence(startSample: 0, sampleCount: 2, at: time(0), generation: retired)
         }
-        #expect(throws: EchoCaptureAlignment.Failure.staleGeneration) {
-            try alignment.alignCapture(input, at: time(0), generation: retired)
-        }
-
         let first = try alignment.alignCapture(input, at: time(0), generation: fresh)
         expectMasked(first, matching: input, reason: .timingUnavailable)
         try alignment.recordPlayed(frame(0, [11, 12, 13, 14]), at: time(0), generation: fresh)
+        let stale = try alignment.alignCapture(input, at: time(0), generation: retired)
+        expectMasked(stale, matching: input, reason: .staleGeneration)
+
         let next = frame(2, [93, 94])
         let output = try alignment.alignCapture(next, at: time(2), generation: fresh)
         let processor = AlignmentOrderProbe()
@@ -127,25 +126,6 @@ struct EchoCaptureAlignmentTests {
         1_000_000_000 + offset * 62_500
     }
 
-    private func expectMasked(
-        _ output: EchoCaptureAlignment.Output, matching input: EchoPCMFrame, reason: EchoCaptureAlignment.Failure
-    ) {
-        let placeholder: EchoPCMFrame
-        let diagnostics: EchoDiagnostics
-        let actualReason: EchoCaptureAlignment.Failure
-        switch output {
-        case .masked(let frame, let health, let failure):
-            (placeholder, diagnostics, actualReason) = (frame, health, failure)
-        case .aligned:
-            Issue.record("Expected masked capture")
-            return
-        }
-        #expect(placeholder == frame(input.startSample, Array(repeating: 0, count: input.samples.count)))
-        #expect(diagnostics == EchoDiagnostics(state: .outputUnavailable))
-        #expect(diagnostics.requiresMasking)
-        #expect(actualReason == reason)
-    }
-
     private func submit(_ output: EchoCaptureAlignment.Output, to processor: any FrameEchoCanceller) throws {
         guard case .aligned(let reference, let capture) = output else {
             Issue.record("Expected aligned render and capture")
@@ -156,6 +136,23 @@ struct EchoCaptureAlignmentTests {
         #expect(processed.frame == capture)
         #expect(!processed.diagnostics.requiresMasking)
     }
+}
+
+func expectMasked(
+    _ output: EchoCaptureAlignment.Output, matching input: EchoPCMFrame, reason: EchoCaptureAlignment.Failure
+) {
+    guard case .masked(let placeholder, let diagnostics, let actualReason) = output else {
+        Issue.record("Expected masked capture")
+        return
+    }
+    let silence = EchoPCMFrame(
+        format: input.format, startSample: input.startSample, samples: Array(repeating: 0, count: input.samples.count)
+    )
+    #expect(placeholder == silence)
+    #expect(placeholder.endSample == input.endSample)
+    #expect(diagnostics == EchoDiagnostics(state: .outputUnavailable))
+    #expect(diagnostics.requiresMasking)
+    #expect(actualReason == reason)
 }
 
 private final class AlignmentOrderProbe: FrameEchoCanceller {

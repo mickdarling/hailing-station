@@ -59,7 +59,7 @@ final class EchoCaptureAlignment {
         } catch {
             throw invalidate(error == .discontinuity ? .discontinuity : .invalidSpan)
         }
-        try observe(.render, sample: frame.startSample, time: time)
+        try observeRender(sample: frame.startSample, time: time)
         return evicted
     }
 
@@ -75,13 +75,16 @@ final class EchoCaptureAlignment {
         } catch {
             throw invalidate(error == .discontinuity ? .discontinuity : .invalidSpan)
         }
-        try observe(.render, sample: startSample, time: time)
+        try observeRender(sample: startSample, time: time)
         return evicted
     }
 
     /// A malformed interval has no valid output span. Any uncertainty for a valid interval yields silence.
     func alignCapture(_ frame: EchoPCMFrame, at time: UInt64?, generation: Generation) throws(Failure) -> Output {
-        try checkGeneration(generation)
+        guard generation === self.generation else {
+            guard frame.format.sampleRate > 0, frame.endSample != nil else { throw .staleGeneration }
+            return masked(frame, reason: .staleGeneration)
+        }
         guard frame.format == capture.format, let end = frame.endSample else { throw invalidate(.invalidSpan) }
         do {
             try capture.append(frame)
@@ -97,18 +100,22 @@ final class EchoCaptureAlignment {
         guard let buffered = try? capture.read(frame.startSample..<end) else {
             return masked(frame, reason: .missingCaptureHistory)
         }
-        guard let reference = alignedReference(for: buffered, using: mapping) else {
-            return masked(frame, reason: .missingRenderHistory)
+        do {
+            let reference = try alignedReference(for: buffered, using: mapping)
+            return .aligned(reference: reference, capture: buffered)
+        } catch {
+            return masked(frame, reason: error)
         }
-        return .aligned(reference: reference, capture: buffered)
     }
 
-    private func alignedReference(for frame: EchoPCMFrame, using mapping: EchoClockAlignment.Mapping) -> EchoPCMFrame? {
+    private func alignedReference(
+        for frame: EchoPCMFrame, using mapping: EchoClockAlignment.Mapping
+    ) throws(Failure) -> EchoPCMFrame {
         var samples: [Int16] = []
         samples.reserveCapacity(frame.samples.count)
         for offset in 0..<(frame.samples.count / frame.format.channels) {
-            guard let position = mapping.renderSample(atCaptureOffset: offset),
-                  (try? render.appendGroup(at: position, into: &samples)) != nil else { return nil }
+            guard let position = mapping.renderSample(atCaptureOffset: offset) else { throw .timingUnavailable }
+            guard (try? render.appendGroup(at: position, into: &samples)) != nil else { throw .missingRenderHistory }
         }
         return EchoPCMFrame(format: frame.format, startSample: frame.startSample, samples: samples)
     }
@@ -121,6 +128,13 @@ final class EchoCaptureAlignment {
 
     private func checkGeneration(_ input: Generation) throws(Failure) {
         guard input === generation else { throw .staleGeneration }
+    }
+
+    private func observeRender(sample: Int64, time: UInt64?) throws(Failure) {
+        try observe(.render, sample: sample, time: time)
+        if let retained = render.retained {
+            clock.discardRenderAnchors(before: retained.lowerBound)
+        }
     }
 
     private func observe(
