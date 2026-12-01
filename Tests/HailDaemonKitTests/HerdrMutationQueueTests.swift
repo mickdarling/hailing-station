@@ -51,6 +51,7 @@ import Testing
         }
         #expect(!watchdogFired.withLock { $0 })
         #expect(fake.requests.map(\.params.target) == ["w1:p1"])
+        #expect(transport.enteredRequests.map(\.params.target) == ["w1:p1"])
         release.finish()
         _ = await first.result
     }
@@ -61,16 +62,24 @@ import Testing
     }
 }
 
-private struct MutationQueueTransport: HerdrTransport {
-    let fake: FakeHerdrTransport
-    let timeoutForMutation: @Sendable () -> Duration
+private final class MutationQueueTransport: HerdrTransport {
+    private let fake: FakeHerdrTransport
+    private let timeoutForMutation: @Sendable () -> Duration
+    private let entries = Mutex<[HerdrRequest]>([])
+
+    init(fake: FakeHerdrTransport, timeoutForMutation: @escaping @Sendable () -> Duration) {
+        self.fake = fake
+        self.timeoutForMutation = timeoutForMutation
+    }
 
     var timeout: Duration { timeoutForMutation() }
+    var enteredRequests: [HerdrRequest] { entries.withLock { $0 } }
 
     func exchange(
         _ request: HerdrRequest, matching endpoint: HerdrSocketIdentity?, deadline: ContinuousClock.Instant,
         launch: CommandLaunch?
     ) async throws -> HerdrReply {
-        try await fake.exchange(request, matching: endpoint, deadline: deadline, launch: launch)
+        entries.withLock { $0.append(request) }
+        return try await fake.exchange(request, matching: endpoint, deadline: deadline, launch: launch)
     }
 }
