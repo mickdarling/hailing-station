@@ -67,7 +67,7 @@ import Testing
         try await registry.register(TmuxAdapter(runner: runner, pollInterval: nil))
         let host = try HailHost(registry: registry, store: InMemoryPolicyStore())
         let target = "tmux:codex"
-        try await host.allow(target, tier: .open)
+        _ = try await host.allow(target, tier: .open)
 
         #expect(try await host.send(Self.text, to: target) == .delivered([Self.text]))
         #expect(await runner.commands.delivered == [Self.text, "Enter"])
