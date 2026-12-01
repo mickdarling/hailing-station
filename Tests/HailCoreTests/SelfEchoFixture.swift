@@ -14,11 +14,13 @@ struct SelfEchoFixture {
     }
 
     enum Content {
-        case silence, echo, nearEnd(Double)
+        case silence, echo, nearEnd(Double), foreground(Double), stopBurst
 
         var referenceActive: Bool {
-            if case .silence = self { return false }
-            return true
+            switch self {
+            case .silence, .foreground: false
+            default: true
+            }
         }
     }
 
@@ -45,29 +47,41 @@ struct SelfEchoFixture {
         }
     }
     private static let echo = render.indices.map { sample in
-        // Three taps, the longest delayed by half a millisecond.
-        0.67 * render[sample] + 0.15 * render[(sample + 509) % 512] - 0.075 * render[(sample + 504) % 512]
+        echoSample(render, at: sample)
     }
+    private static let stop: [Double] = (0..<analysisHop).map { sample in
+        // A short voiced burst with a smooth attack and release stands in for "stop".
+        let progress = Double(sample) / Double(analysisHop)
+        let envelope = pow(sin(.pi * progress), 2)
+        let radiansPerSample = 2 * Double.pi * 175 / 16_000
+        let phase = radiansPerSample * Double(sample)
+        let harmonics = (2...23).reduce(0.0) { sum, harmonic in
+            let order = Double(harmonic)
+            return sum + sin(order * phase + 0.19 * order * order) / sqrt(order)
+        }
+        return 3_000 * envelope * harmonics
+    }
+    static let quietLeadInHops = 10
 
     let mode: Mode
+    var vpioReplyNoisePowerRatio = 0.029
     var hopSize: Int64 { Int64(mode.format.sampleRate / 10) }
 
     func block(_ hop: Int, _ content: Content) -> Block {
         let start = hop * Self.analysisHop
         let positions = start..<(start + Self.analysisHop)
-        let render = positions.map { content.referenceActive ? Self.render[$0 % 512] : 0 }
-        let echo = positions.map { content.referenceActive ? Self.echo[$0 % 512] : 0 }
+        let (render, echo) = Self.replySignals(content, positions: positions)
         let ambient = positions.map {
             let time = Double($0) / 16_000
             return sin(2 * .pi * 6_000 * time) + 0.5 * sin(2 * .pi * 6_500 * time)
         }
         let echoRMS = Self.rms(echo)
-        let vpioGain = 0.125
+        let vpioGain = 1.0 / 64
         let vpioEchoRMS = echoRMS * vpioGain
         let quietRMS = Self.rms(Self.echo) * vpioGain * 1.12
         // Simulate a VPIO route whose residual echo sits at the tracked quiet floor.
         // Distinct spectral support keeps the low noise independent of the speech-like signal.
-        let cleanedNoiseRMS = content.referenceActive ? vpioEchoRMS * sqrt(0.0295) : quietRMS
+        let cleanedNoiseRMS = content.referenceActive ? vpioEchoRMS * sqrt(vpioReplyNoisePowerRatio) : quietRMS
         let rawSpeech = speech(content, positions: positions, echoRMS: echoRMS)
         let frameNoise = Self.scaled(ambient, toRMS: 3)
         let vpioNoise = Self.scaled(ambient, toRMS: cleanedNoiseRMS)
@@ -83,12 +97,12 @@ struct SelfEchoFixture {
                      cleaned: frame(cleaned, hop: hop), mode: mode)
     }
 
-    func run(count: Int, content: (Int) -> Content) -> [SelfEchoTag] {
+    func run(count: Int, replyID: (Int) -> String = { _ in "reply_1" }, content: (Int) -> Content) -> [SelfEchoTag] {
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
         var tags = (0..<count).compactMap { hop in
             let kind = content(hop)
             let block = block(hop, kind)
-            return classifier.classify(replyID: kind.referenceActive ? "reply_1" : nil,
+            return classifier.classify(replyID: kind.referenceActive ? replyID(hop) : nil,
                                        reference: block.reference, route: block.route, alignment: .aligned)
         }
         if let final = classifier.finish() { tags.append(final) }
@@ -96,7 +110,12 @@ struct SelfEchoFixture {
     }
 
     private func speech(_ content: Content, positions: Range<Int>, echoRMS: Double) -> [Double] {
-        guard case .nearEnd(let ratioDB) = content else { return Array(repeating: 0, count: positions.count) }
+        let level: Double
+        switch content {
+        case .nearEnd(let ratioDB): level = echoRMS * pow(10, ratioDB / 20)
+        case .foreground(let ratioDB): level = Self.rms(Self.echo) * pow(10, ratioDB / 20)
+        default: return Array(repeating: 0, count: positions.count)
+        }
         let source = positions.map { sample in
             let time = Double(sample) / 16_000
             let phase = 2 * .pi * 179 * time + 0.7 * sin(2 * .pi * 3 * time)
@@ -106,7 +125,7 @@ struct SelfEchoFixture {
             }
             return envelope * harmonics
         }
-        return Self.scaled(source, toRMS: echoRMS * pow(10, ratioDB / 20))
+        return Self.scaled(source, toRMS: level)
     }
 
     private func frame(_ samples: [Double], hop: Int) -> EchoPCMFrame {
@@ -137,5 +156,18 @@ struct SelfEchoFixture {
     private static func scaled(_ samples: [Double], toRMS target: Double) -> [Double] {
         let scale = target / rms(samples)
         return samples.map { $0 * scale }
+    }
+
+    private static func replySignals(_ content: Content, positions: Range<Int>) -> ([Double], [Double]) {
+        if case .stopBurst = content { return (stop, stop.indices.map { echoSample(stop, at: $0) }) }
+        return (positions.map { content.referenceActive ? render[$0 % render.count] : 0 },
+                positions.map { content.referenceActive ? echo[$0 % echo.count] : 0 })
+    }
+
+    private static func echoSample(_ source: [Double], at sample: Int) -> Double {
+        // Three taps, the longest delayed by half a millisecond.
+        let count = source.count
+        return 0.67 * source[sample] + 0.15 * source[(sample + count - 3) % count]
+            - 0.075 * source[(sample + count - 8) % count]
     }
 }

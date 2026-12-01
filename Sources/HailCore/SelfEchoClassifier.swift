@@ -17,15 +17,27 @@ public final class SelfEchoClassifier {
     }
 
     private let configuration: Configuration
-    private let spectrum: SelfEchoSpectrum?
+    private var enabled: Bool
+    private var spectrum: SelfEchoSpectrum?
     private var timeline: SelfEchoTimeline?
+    // The 100 ms overlap is a transient analysis window that never leaves the classifier.
     private var previous: SelfEchoHop?
     private var pending: SelfEchoTag?
-    private var noiseFloorDBFS: Double?
+    private var noiseFloor = SelfEchoNoiseFloor()
+    private var tagRate = SelfEchoTagRate()
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
+        enabled = configuration.enabled
         spectrum = configuration.enabled ? SelfEchoSpectrum(configuration: configuration) : nil
+    }
+
+    /// Disabling discards the analysis window and run state. Enabling starts a fresh capture run.
+    public func setEnabled(_ enabled: Bool) {
+        guard self.enabled != enabled else { return }
+        self.enabled = enabled
+        reset()
+        spectrum = enabled ? SelfEchoSpectrum(configuration: configuration) : nil
     }
 
     /// Discards pending tags and restarts warm-up. Call this when the physical route changes, even if
@@ -33,7 +45,8 @@ public final class SelfEchoClassifier {
     public func reset() {
         timeline = nil
         pending = nil
-        noiseFloorDBFS = nil
+        noiseFloor = SelfEchoNoiseFloor()
+        tagRate = SelfEchoTagRate()
         invalidateAnalysis()
     }
 
@@ -47,7 +60,7 @@ public final class SelfEchoClassifier {
     public func classify(
         replyID: String?, reference: EchoPCMFrame, route: Route, alignment: Alignment
     ) -> SelfEchoTag? {
-        guard configuration.enabled else { return nil }
+        guard enabled else { return nil }
         guard reference.startSample >= 0, let end = reference.endSample,
               reference.format.sampleRate >= configuration.hopsPerSecond else {
             reset()
@@ -58,21 +71,25 @@ public final class SelfEchoClassifier {
         guard alignment == .aligned,
               let current = SelfEchoHop(reference: reference, route: route, count: configuration.hopSamples) else {
             invalidateAnalysis()
-            return append(nil)
+            noiseFloor.observe(nil, referenceInactive: false, configuration: configuration)
+            return emit(append(nil))
         }
 
+        let referenceActive = SelfEchoHop.decibels(current.referencePower) >= configuration.referenceFloorDBFS
+        noiseFloor.observe(current.cleanedCaptureDBFS, referenceInactive: !referenceActive,
+                           configuration: configuration)
         let tag = previous.flatMap {
-            let decision = assess(previous: $0, current: current)
+            let decision = referenceActive ? assess(previous: $0, current: current) : nil
             return eligibleStart.flatMap { makeTag(decision, replyID: replyID, from: $0, to: end) }
         }
         previous = current
-        return append(tag)
+        return emit(append(tag))
     }
 
     /// Returns the final pending span and ends the run. Call before a run ends if its last tag is still useful.
     public func finish() -> SelfEchoTag? {
         defer { reset() }
-        return pending
+        return emit(pending)
     }
 
     private func accept(_ reference: EchoPCMFrame, end: Int64, route: Route) -> Int64? {
@@ -99,19 +116,12 @@ public final class SelfEchoClassifier {
         previous: SelfEchoHop, current: SelfEchoHop
     ) -> (classification: SelfEchoTag.Classification, confidence: Double?)? {
         let referenceWindowDBFS = SelfEchoHop.decibels((previous.referencePower + current.referencePower) / 2)
-        let referenceHopDBFS = SelfEchoHop.decibels(current.referencePower)
+        guard referenceWindowDBFS >= configuration.referenceFloorDBFS else { return nil }
         let residual = current.residualDBFS(with: previous)
-        let activeFloor = configuration.referenceFloorDBFS
-        guard referenceWindowDBFS >= activeFloor, referenceHopDBFS >= activeFloor else {
-            if SelfEchoHop.decibels(previous.referencePower) < activeFloor, referenceHopDBFS < activeFloor,
-               let residual { trackNoiseFloor(residual) }
-            return nil
-        }
-        guard let spectrum else { return (.mixed, nil) }
+        guard let spectrum, let floor = noiseFloor.establishedDBFS else { return (.mixed, nil) }
         let bands = spectrum.measure(reference: previous.reference + current.reference,
                                      capture: previous.capture + current.capture)
         guard let coherence = spectrum.coherence(bands) else { return (.mixed, nil) }
-        let floor = noiseFloorDBFS ?? configuration.minimumNoiseFloorDBFS
         guard let nearEnd = spectrum.nearEndRatioDB(bands) else {
             if !spectrum.hasTransferModel, coherence >= configuration.bootstrapCoherence,
                let residual, residual <= floor {
@@ -127,15 +137,6 @@ public final class SelfEchoClassifier {
         guard coherent, quiet, residualAtFloor else { return (.mixed, confidence) }
         spectrum.learn(bands)
         return (.echoOnly, confidence)
-    }
-
-    private func trackNoiseFloor(_ residual: Double) {
-        let level = max(configuration.minimumNoiseFloorDBFS, residual)
-        let floor = noiseFloorDBFS ?? level
-        let distance = level - floor
-        let adjustment = distance < 0 ? distance * configuration.noiseFloorFallFraction
-            : min(distance, configuration.noiseFloorRiseDBPerHop)
-        noiseFloorDBFS = floor + adjustment
     }
 
     private func confidence(coherence: Double, nearEndDB: Double) -> Double {
@@ -156,8 +157,11 @@ private extension SelfEchoClassifier {
                            classification: decision.classification, confidence: decision.confidence)
     }
 
-    // A hop closes at most one tag, so even alternating classes are capped at ten tags per
-    // capture-clock second. The final pending tag stands for a hop already counted on that clock.
+    func emit(_ tag: SelfEchoTag?) -> SelfEchoTag? {
+        guard let tag, let timeline else { return nil }
+        return tagRate.admit(tag, sampleRate: timeline.format.sampleRate, limit: configuration.hopsPerSecond)
+    }
+
     func append(_ tag: SelfEchoTag?) -> SelfEchoTag? {
         let old = pending
         guard let tag, let timeline else {

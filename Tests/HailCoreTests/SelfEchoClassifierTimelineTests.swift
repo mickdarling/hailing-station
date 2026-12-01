@@ -21,6 +21,19 @@ struct SelfEchoClassifierTimelineTests {
         #expect(tags.first?.toSample == 21 * fixture.hopSize)
     }
 
+    @Test func disableClearsOverlapAndRestartsWarmup() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        #expect(!feed(classifier, hops: 0..<11).isEmpty)
+        classifier.setEnabled(false)
+        #expect(feed(classifier, hops: 11..<14).isEmpty)
+        classifier.setEnabled(true)
+
+        #expect(feed(classifier, hops: 14..<19).isEmpty)
+        let tags = feed(classifier, hops: 19..<24)
+        #expect(tags.first?.fromSample == 19 * fixture.hopSize)
+        #expect(tags.first?.toSample == 24 * fixture.hopSize)
+    }
+
     @Test func modeAndFormatChangeRestartsWarmup() {
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
         #expect(!feed(classifier, hops: 0..<10).isEmpty)
@@ -52,9 +65,13 @@ struct SelfEchoClassifierTimelineTests {
     }
 
     @Test func mergesAdjacentSameClassInSpansUpToFiveHops() {
-        let tags = fixture.run(count: 18) { $0 < 2 ? .silence : .echo }
-        #expect(tags.map(\.fromSample) == [5, 10, 15].map { Int64($0) * fixture.hopSize })
-        #expect(tags.map(\.toSample) == [10, 15, 18].map { Int64($0) * fixture.hopSize })
+        let leadIn = SelfEchoFixture.quietLeadInHops
+        let tags = fixture.run(
+            count: leadIn + 18, replyID: { $0 < leadIn + 5 ? "calibration" : "reply" },
+            content: { $0 < leadIn ? .silence : .echo }
+        ).filter { $0.replyID == "reply" }
+        #expect(tags.map(\.fromSample) == [5, 10, 15].map { Int64(leadIn + $0) * fixture.hopSize })
+        #expect(tags.map(\.toSample) == [10, 15, 18].map { Int64(leadIn + $0) * fixture.hopSize })
         #expect(tags.allSatisfy { $0.classification == .echoOnly })
     }
 
@@ -85,6 +102,27 @@ struct SelfEchoClassifierTimelineTests {
         #expect(tags.first?.fromSample == Int64((rate + 1) / 2))
         #expect(tags.allSatisfy { $0.toSample - $0.fromSample <= rate / 2 })
         #expect(classifier.finish()?.toSample == Int64(18 * rate / 10))
+    }
+
+    @Test func fractionalHopsNeverExceedTenTagsPerCaptureClockSecond() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        let rate = 11_025
+        let format = EchoPCMFormat(sampleRate: rate, channels: 1)
+        var tags = (0..<35).compactMap { hop in
+            let from = hop * rate / 10
+            let to = (hop + 1) * rate / 10
+            let block = EchoPCMFrame(format: format, startSample: Int64(from),
+                                     samples: Array(repeating: 1_000, count: to - from))
+            return classifier.classify(replyID: "reply_\(hop)", reference: block,
+                                       route: .frameCanceller(raw: block, readyResidual: nil), alignment: .aligned)
+        }
+        if let tail = classifier.finish() { tags.append(tail) }
+        #expect(tags.count == 30)
+        #expect(tags.first?.fromSample == 5_513)
+        #expect(tags.dropFirst(10).first?.fromSample == 16_538)
+        for (earlier, later) in zip(tags, tags.dropFirst(10)) {
+            #expect(later.fromSample - earlier.fromSample >= Int64(rate))
+        }
     }
 
     @Test func classificationLeavesAllPCMInputsIdentical() {

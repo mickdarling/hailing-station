@@ -4,15 +4,18 @@ extension SelfEchoClassifier {
     public struct Configuration: Sendable {
         public let enabled: Bool
 
-        // Starting values from #1225 design note v1. Calibrate thresholds and tracking on S0/S4 fixtures.
+        // Placeholder thresholds and tracking for #1225. Calibrate on S0/S4 fixtures.
         let referenceFloorDBFS = -50.0
         let coherenceThreshold = 0.75
         let nearEndThresholdDB = -15.0
         let residualHeadroomDB = 6.0
         let bootstrapCoherence = 0.90
         let minimumNoiseFloorDBFS = -96.0
-        let noiseFloorRiseDBPerHop = 0.1
-        let noiseFloorFallFraction = 0.2
+        let maximumNoiseFloorDBFS = -50.0
+        let noiseFloorWindowSeconds = 5
+        let noiseFloorEstablishmentSeconds = 1
+        let noiseFloorMinimumHeadroomDB = 3.0
+        let noiseFloorRiseDBPerSecond = 1.0
         let minimumBandPowerBelowPeakDB = -60.0
         let transferUpdateFraction = 0.125
         let nearEndConfidenceRangeDB = 15.0
@@ -29,6 +32,42 @@ extension SelfEchoClassifier {
 
         public init(enabled: Bool = false) {
             self.enabled = enabled
+        }
+    }
+}
+
+struct SelfEchoNoiseFloor {
+    private var levels: [(capture: Double, quiet: Double)] = []
+    private var quietHops = 0
+    private(set) var establishedDBFS: Double?
+
+    mutating func observe(
+        _ captureDBFS: Double?, referenceInactive: Bool, configuration: SelfEchoClassifier.Configuration
+    ) {
+        let hopsPerSecond = configuration.hopsPerSecond
+        let window = configuration.noiseFloorWindowSeconds * hopsPerSecond
+        if levels.count == window { levels.removeFirst() }
+        let level = captureDBFS.map { max(configuration.minimumNoiseFloorDBFS, $0) } ?? .infinity
+        let captureMinimum = levels.reduce(level) { min($0, $1.capture) }
+
+        // A sustained loud foreground signal can itself be the window minimum. Require quiet
+        // in absolute terms as well, then require a second of quiet evidence before bootstrap.
+        let nearMinimum = level <= captureMinimum + configuration.noiseFloorMinimumHeadroomDB
+        let qualified = referenceInactive && level <= configuration.maximumNoiseFloorDBFS && nearMinimum
+        levels.append((capture: level, quiet: qualified ? level : .infinity))
+        guard qualified else {
+            quietHops = 0
+            return
+        }
+        let quietMinimum = levels.reduce(level) { min($0, $1.quiet) }
+        let rise = configuration.noiseFloorRiseDBPerSecond / Double(hopsPerSecond)
+        if let floor = establishedDBFS {
+            establishedDBFS = min(quietMinimum, floor + rise)
+        } else {
+            quietHops += 1
+            if quietHops == configuration.noiseFloorEstablishmentSeconds * hopsPerSecond {
+                establishedDBFS = quietMinimum
+            }
         }
     }
 }
@@ -106,6 +145,8 @@ struct SelfEchoHop {
         guard let residualPower, let otherPower = other.residualPower else { return nil }
         return Self.decibels((residualPower + otherPower) / 2)
     }
+
+    var cleanedCaptureDBFS: Double? { residualPower.map(Self.decibels) }
 
     static func decibels(_ power: Double) -> Double {
         10 * log10(power)

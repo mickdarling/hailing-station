@@ -35,3 +35,26 @@ public struct SelfEchoTag: Equatable, Sendable {
         }
     }
 }
+
+struct SelfEchoTagRate {
+    private var recentStarts: [Int64] = []
+
+    mutating func admit(_ tag: SelfEchoTag, sampleRate: Int, limit: Int) -> SelfEchoTag? {
+        var admitted = tag
+        if recentStarts.count == limit, let oldest = recentStarts.first {
+            // Enforce the cap in every half-open capture-clock second. A clipped warm-up
+            // start can be a sample later than the corresponding hop boundary one second later.
+            if tag.fromSample - oldest < Int64(sampleRate) {
+                let (start, overflow) = oldest.addingReportingOverflow(Int64(sampleRate))
+                guard !overflow, let clipped = SelfEchoTag(replyID: tag.replyID, fromSample: start,
+                                                            toSample: tag.toSample,
+                                                            classification: tag.classification,
+                                                            confidence: tag.confidence) else { return nil }
+                admitted = clipped
+            }
+            recentStarts.removeFirst()
+        }
+        recentStarts.append(admitted.fromSample)
+        return admitted
+    }
+}
