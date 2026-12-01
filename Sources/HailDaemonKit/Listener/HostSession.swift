@@ -323,7 +323,7 @@ public actor HostSession {
     /// A final text frame with a paste (#608). Lockdown is checked first, so a paste during lockdown hears lockdown,
     /// never a paste-specific reason. The paste is framed here, once, so the authorized text is exactly the line the
     /// host sanitises, and within what the target's adapter takes (the id's kind prefix), so an oversized paste says
-    /// so. Only a known agent session takes a paste: a raw shell pane never does, and an unknown kind is refused.
+    /// so. Adapter kind determines paste support. Target authorization is enforced on delivery.
     private func admitPaste(
         _ pasted: PastedText, spoken: String, frame: Frame, device: String, version: Int
     ) async -> AdmittedFrame {

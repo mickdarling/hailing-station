@@ -134,7 +134,6 @@ extension TmuxAdapter {
     func attemptSubmit(
         _ session: Session, control: TmuxDeliveryControl, tail: PayloadTail, acceptance: TmuxSubmitProbe.Acceptance
     ) async throws -> TmuxSubmitOutcome {
-        // After a framed paste (#608) the Enter goes only to a pane still running an agent.
         try await pressEnter(session, control: control)
         let observe: TmuxSubmitProbe.Observe = { await self.observePane(session.paneID) }
         let before: PaneObservation?

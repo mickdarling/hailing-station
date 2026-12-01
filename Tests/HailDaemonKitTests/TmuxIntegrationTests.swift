@@ -25,7 +25,8 @@ struct TmuxIntegrationTests {
         let runner = ProcessCommandRunner()
         let fresh = TmuxAdapter(runner: runner, socket: socket, pollInterval: nil)
         #expect(try await fresh.listTargets().isEmpty, "a never-created socket lists nothing")
-        let create = ["-L", socket, "new-session", "-d", "-s", "hail-test", "-x", "200", "-y", "50", "cat"]
+        let create = ["-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "hail-test",
+                      "-x", "200", "-y", "50", "cat"]
         _ = try await runner.run("tmux", create)
         // The scratch server is killed on every exit path; a `defer` cannot await, so the failure is carried.
         var failure: (any Error)?

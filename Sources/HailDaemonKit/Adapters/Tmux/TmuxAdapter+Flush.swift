@@ -173,6 +173,14 @@ enum TmuxFlushKey: String {
 }
 
 extension TmuxAdapter {
+    /// Foreground commands whose prompt drafts can be read and flushed.
+    static let agentCommands = ["claude", "claude.exe", "codex"]
+
+    static var isAgentFormat: String {
+        let tests = agentCommands.map { "#{==:#{pane_current_command},\($0)}" }
+        return tests.dropFirst().reduce(tests[0]) { "#{||:\($0),\($1)}" }
+    }
+
     /// The draft in `target`'s prompt, read only (#894). Refused for a pane that is not an agent.
     public func promptDraft(_ target: String, binding: String?) async throws -> TmuxPromptDraft {
         let session = try await verified(target, binding: binding)
@@ -181,8 +189,8 @@ extension TmuxAdapter {
 
     /// Clears `draft` from `target`'s prompt, if it is still the draft there (#894): `End`, a fresh look that must
     /// show the same draft, then exactly one `BSpace` per character before the cursor, each step under the tmux
-    /// server's agent check (`isAgentFormat`, as for the Enter after a framed paste) and after the binding is checked
-    /// again. Never `Escape` or `C-c`. Looks then wait for the redraw (`redraw`) and report whether the prompt reads
+    /// server's agent check (`isAgentFormat`) and after the binding is checked again. Never `Escape` or `C-c`.
+    /// Looks then wait for the redraw (`redraw`) and report whether the prompt reads
     /// empty. This adapter's taint (a `haild` process's own memory) is untouched: a flush from the CLI cannot clear a
     /// running daemon's taint.
     public func flushPrompt(
@@ -226,7 +234,7 @@ extension TmuxAdapter {
     }
 
     /// `keys` to `pane` in one `send-keys`, only while its foreground command is an agent: the tmux server checks and
-    /// sends in one command, as `pressEnter` does after a framed paste, so nothing reaches a shell that took its place.
+    /// sends in one command, so nothing reaches a shell that took the agent's place.
     private func sendToAgent(_ pane: String, _ keys: [TmuxFlushKey]) async throws {
         guard pane.hasPrefix("%"), pane.dropFirst().allSatisfy(\.isNumber), !keys.isEmpty else {
             throw AdapterError.deliveryFailed("unexpected tmux pane name")

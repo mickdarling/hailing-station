@@ -1,4 +1,4 @@
-// The pane observation, the buffered paste and its agent gate (#608) stay together: the gate is part of the paste.
+// Pane observation and the buffered paste stay together with submission admission.
 // swiftlint:disable file_length
 import Foundation
 import Synchronization
@@ -204,6 +204,10 @@ final class DeliveryAbandonment: Sendable {
 
 /// A fixed command pair and a bounded completion budget for one delivery and one buffer.
 final class TmuxSubmissionTicket: Sendable {
+    // A login shell can be reported with a leading dash. Commas delimit tmux format arguments.
+    static let isRawShellFormat = "#{m/r:^[-]?(zsh|bash|sh|fish|dash|ksh|mksh|csh|tcsh)$,#{pane_current_command}}"
+    static let shellRefusalMarker = "hail-framed-shell-refused"
+
     let delivery: UUID
     let executable: String
     let base: [String]
@@ -230,10 +234,11 @@ final class TmuxSubmissionTicket: Sendable {
         self.payload = payload
         framed = payload.hasPrefix(PastedContent.begin(""))
         if framed {
-            paste = ["if-shell", "-F", "-t", pane, TmuxAdapter.isAgentFormat,
-                     "paste-buffer -p -d -b \(buffer) -t \(pane)", "display-message -p hail-paste-not-agent"]
-            enter = ["if-shell", "-F", "-t", pane, TmuxAdapter.isAgentFormat,
-                     "send-keys -t \(pane) Enter", "display-message -p hail-enter-not-agent"]
+            // The tmux server checks the foreground command in the same command as each write.
+            let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat,
+                         "display-message -p \(Self.shellRefusalMarker)"]
+            paste = probe + ["paste-buffer -p -d -b \(buffer) -t \(pane)"]
+            enter = probe + ["send-keys -t \(pane) Enter"]
         } else {
             paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
             enter = ["send-keys", "-t", pane, "Enter"]
@@ -289,7 +294,7 @@ extension TmuxAdapter {
             if launch.evidence == .possiblyExecuted { pasting() }
             throw error
         }
-        if ticket.framed, result.stdout.contains("hail-paste-not-agent") {
+        if ticket.framed, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
             throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         pasting()
@@ -311,7 +316,7 @@ extension TmuxAdapter {
             if launch.evidence == .possiblyExecuted { control.enterAttempted() }
             throw error
         }
-        if ticket.framed, result.stdout.contains("hail-enter-not-agent") {
+        if ticket.framed, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
             throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         control.enterAttempted()
@@ -335,14 +340,6 @@ extension TmuxAdapter {
         // Unguarded synthetic runners retain their ordinary asynchronous command contract.
         try launch.perform {}
         return try await runner.run(tmuxPath, arguments)
-    }
-
-    /// Foreground commands eligible for framed submissions.
-    static let agentCommands = ["claude", "claude.exe", "codex"]
-
-    static var isAgentFormat: String {
-        let tests = agentCommands.map { "#{==:#{pane_current_command},\($0)}" }
-        return tests.dropFirst().reduce(tests[0]) { "#{||:\($0),\($1)}" }
     }
 }
 

@@ -53,18 +53,24 @@ import Testing
         #expect(await harness.keys.isEmpty)
     }
 
-    @Test func currentAuthorityStillRefusesAgentOnlyPasteToAShell() async throws {
+    // Valid authority admits framed paste and Enter when the foreground command is allowed by the shell check.
+    @Test func currentAuthorityAdmitsFramedPasteAndEnter() async throws {
         let rig = try await TmuxAuthorityRig.make()
-        rig.runner.leaveAgent()
         let text = try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
         let adapter: any Adapter = rig.adapter
-        await #expect(throws: AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)) {
-            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
-        }
-        #expect(rig.runner.pasted.isEmpty)
-        #expect(rig.runner.enters == 0)
-        try await rig.send()
+        try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
+        #expect(rig.runner.pasted == [text])
         #expect(rig.runner.enters == 1)
+        let buffer = try #require(rig.runner.calls.first { $0.first == "set-buffer" }?[2])
+        let probe = ["if-shell", "-F", "-t", "%2", TmuxSubmissionTicket.isRawShellFormat,
+                     "display-message -p \(TmuxSubmissionTicket.shellRefusalMarker)"]
+        let writes = rig.runner.calls.filter { $0.first == "if-shell" }
+        #expect(writes == [probe + ["paste-buffer -p -d -b \(buffer) -t %2"], probe + ["send-keys -t %2 Enter"]])
+        #expect(!rig.runner.calls.contains { $0.first == "paste-buffer" || $0.first == "send-keys" })
+        try await rig.send()
+        #expect(rig.runner.enters == 2)
+        #expect(rig.runner.calls.filter { $0.first == "send-keys" } == [["send-keys", "-t", "%2", "Enter"]])
+        #expect(rig.runner.calls.filter { $0.first == "if-shell" } == writes)
     }
 
     @Test func unchangedAuthorityDeliversEverySanitizedLine() async throws {

@@ -40,6 +40,7 @@ import Testing
         #expect(!rig.log.all.contains { $0.event == "tmux_input_pending" })
     }
 
+    // The synthetic pane changes to a shell before the first Enter or its retry.
     @Test(arguments: [false, true])
     func retirementDuringDefinitiveEnterRefusalTracksPriorEnter(retry: Bool) async throws {
         let rig = try await TmuxAuthorityRig.make(.enterRefusal)
