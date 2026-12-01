@@ -1,3 +1,43 @@
+enum DeliveryClassification: Sendable, Equatable {
+    case ordinary
+    case framedPaste
+}
+
+/// Retained authority for one guarded dispatch, never a fresh grant.
+/// Validation and operation-bearing delivery admission are separate capabilities. Admission is ordered
+/// against retirement; check-only authority takes short locks only and performs no policy I/O.
+/// Guarded-delivery adapters check authority immediately before each target side effect.
+/// CheckedHandoffDelivering explicitly opts into a handoff-only check. Adapters supporting neither
+/// guarded delivery contract must refuse guarded delivery.
+public struct DeliveryAuthority: Sendable {
+    private let check: @Sendable () throws -> Void
+    private let admission: DeliveryAdmission?
+    /// Input classification captured with the operation-bearing delivery.
+    let classification: DeliveryClassification
+    init(check: @escaping @Sendable () throws -> Void) {
+        self.check = check
+        admission = nil
+        classification = .ordinary
+    }
+    init(admission: DeliveryAdmission, classification: DeliveryClassification = .ordinary) {
+        check = { try admission.validate() }
+        self.admission = admission
+        self.classification = classification
+    }
+    /// Operation-bearing authority validates without committing cancellation or an attempt.
+    /// Check-only authority preserves its existing handoff check.
+    public func requireCurrent() throws { try check() }
+    public var supportsAdmission: Bool { admission != nil }
+    /// Operation-bearing delivery admission is ordered against retirement. The operation is synchronous
+    /// and nonescaping; it must not suspend, wait for completion, retire or reacquire any authority gate.
+    /// Check-only authority, including authority used by CheckedHandoffDelivering, fails closed here.
+    /// An error does not prove the operation did not run. Callers rely on the attempt/cancellation
+    /// record and never retry on error.
+    public func admit<Value>(_ operation: () throws -> Value) throws -> Value {
+        guard let admission else { throw DeliveryAdmissionError.unsupported }
+        return try admission.admit(operation)
+    }
+}
 /// Operation-bearing delivery admission requires an explicit capability and exactly one operation.
 public enum DeliveryAdmissionError: Error, Sendable, Equatable {
     case unsupported

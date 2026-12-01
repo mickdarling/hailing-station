@@ -159,6 +159,11 @@ struct TmuxAuthorityRig {
         try await adapter.deliver("synthetic input", to: "codex", binding: Self.binding, authority: authority)
     }
 
+    func deliveryAuthority(classification: DeliveryClassification) -> DeliveryAuthority {
+        RetainedDeliveryStages().composed(policy: host.targetPolicy.snapshot(for: Self.target),
+                                          classification: classification)
+    }
+
     func retire() async throws {
         _ = try await host.setTier(.open, for: Self.target)
         #expect(throws: HostError.denied(.notAllowed(Self.target))) { try authority.requireCurrent() }

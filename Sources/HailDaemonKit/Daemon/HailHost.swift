@@ -60,6 +60,7 @@ private struct HostDispatchRequest: Sendable {
     let expectedBinding: String?
     let turn: ProviderTurnContext?
     let origin: DeliveryOrigin
+    let classification: DeliveryClassification
     var policyGeneration: TargetPolicyGeneration?
     let heldScope = HeldSendScope.current
     let taskHandoff = TaskProgressWakeScope.beforeHandoff
@@ -68,13 +69,13 @@ private struct HostDispatchRequest: Sendable {
 
     func deliveryAuthority(observingPolicy: Bool) throws -> DeliveryAuthority? {
         guard let policyGeneration else {
-            guard retained == nil, heldScope == nil, taskHandoff == nil else {
+            guard retained == nil, heldScope == nil, taskHandoff == nil, classification == .ordinary else {
                 throw HostError.denied(.notAllowed(target))
             }
             return nil
         }
         let authority = (retained ?? RetainedDeliveryStages()).composed(
-            policy: policyGeneration, handoff: taskHandoff, held: heldScope
+            policy: policyGeneration, handoff: taskHandoff, held: heldScope, classification: classification
         )
         guard observingPolicy else { return authority }
         // The Herdr preflight RPC can outlast a policy edit made by another process. Observe the
@@ -87,7 +88,7 @@ private struct HostDispatchRequest: Sendable {
                 policyGeneration.observePolicy()
                 try authority.admit(operation)
             })
-        ]))
+        ]), classification: classification)
     }
 }
 
@@ -106,9 +107,6 @@ public actor HailHost {
     @TaskLocal static var localDispatchIngress = false
     /// The line cap for a phone request that carries a paste (#608): the whole framed line from `PastedContent`.
     public static let pastedSanitizing = PastedContent.lineCap
-    /// Bound to true only by `HostSession` for a phone request whose text `PastedContent` framed, so that send alone
-    /// sanitises under `pasteSanitizing`. As with a dispatch, only the cap changes.
-    @TaskLocal static var pastedIngress = false
     public let registry: Registry
     private let sanitizing: SanitizePolicy
     private let dispatchSanitizing: SanitizePolicy
@@ -188,7 +186,7 @@ public actor HailHost {
     ) async throws -> SendOutcome {
         try await dispatch(text, request: HostDispatchRequest(
             target: id, device: device, confirmedHash: confirmedHash,
-            expectedBinding: expectedBinding, turn: nil, origin: .ordinary
+            expectedBinding: expectedBinding, turn: nil, origin: .ordinary, classification: .ordinary
         ))
     }
 
@@ -198,7 +196,7 @@ public actor HailHost {
     ) async throws -> SendOutcome {
         try await dispatch(text, request: HostDispatchRequest(
             target: context.binding.targetID, device: device, confirmedHash: confirmedHash,
-            expectedBinding: context.binding.sessionID, turn: context, origin: .ordinary
+            expectedBinding: context.binding.sessionID, turn: context, origin: .ordinary, classification: .ordinary
         ))
     }
 
@@ -246,14 +244,14 @@ extension HailHost {
         try await HeldPeerScope.requireCurrent()
         try requireSendPreflight()
         try dispatch.policyGeneration?.requireCurrent()
-        var lines = try sanitizedLines(text)
+        var lines = try sanitizedLines(text, classification: dispatch.classification)
         let listed = try await dispatchListing(dispatch, lineCount: lines.count)
         try pinLocalHerdrPolicy(for: listed, request: &dispatch)
         try dispatch.policyGeneration?.requireCurrent()
         // Commit the first dispatch attempt after policy I/O, before consuming one-shot confirmation.
         // No further cancellation observation occurs before its adapter handoff; later lines may stop.
         try Task.checkCancellation()
-        let guardLines = try screenPaste(&lines)
+        let guardLines = try screenPaste(&lines, classification: dispatch.classification)
         var request = DeliveryRequest(
             target: id, binding: listed.binding, lines: lines, device: dispatch.device, guardLines: guardLines,
             origin: dispatch.origin
@@ -338,12 +336,12 @@ extension HailHost {
     func sendAuthorized(
         _ text: String, policyGeneration: TargetPolicyGeneration, from device: String,
         expectedBinding: String?, context: ProviderTurnContext?, confirmedHash: String? = nil,
-        origin: DeliveryOrigin = .ordinary
+        origin: DeliveryOrigin = .ordinary, classification: DeliveryClassification = .ordinary
     ) async throws -> SendOutcome {
         try await dispatch(text, request: HostDispatchRequest(
             target: policyGeneration.target, device: device, confirmedHash: confirmedHash,
             expectedBinding: expectedBinding ?? policyGeneration.binding, turn: context,
-            origin: origin, policyGeneration: policyGeneration
+            origin: origin, classification: classification, policyGeneration: policyGeneration
         ))
     }
 
@@ -664,10 +662,10 @@ extension HailHost {
     }
 
     /// The sanitized lines under this ingress's caps: a local dispatch's, a framed paste's, or the host's own.
-    private func sanitizedLines(_ text: String) throws -> [String] {
+    private func sanitizedLines(_ text: String, classification: DeliveryClassification) throws -> [String] {
         do {
             let policy = Self.localDispatchIngress ? dispatchSanitizing
-                : Self.pastedIngress ? pasteSanitizing : sanitizing
+                : classification == .framedPaste ? pasteSanitizing : sanitizing
             return try Sanitizer.sanitize(text, policy: policy)
         } catch let error as SanitizeError {
             throw HostError.refused(error)
@@ -676,8 +674,8 @@ extension HailHost {
 
     /// A framed paste (#608) is screened, not guarded: the guard reads only its spoken part (returned), and the paste
     /// body's matches become a validation flag on the block, under the policy this dispatch evaluates. Nil otherwise.
-    private func screenPaste(_ lines: inout [String]) throws -> [String]? {
-        guard Self.pastedIngress else { return nil }
+    private func screenPaste(_ lines: inout [String], classification: DeliveryClassification) throws -> [String]? {
+        guard classification == .framedPaste else { return nil }
         let screened = try PastedContent.screen(lines, with: evaluator, spoken: sanitizing)
         lines = screened.lines
         return screened.guardLines

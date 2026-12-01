@@ -7,6 +7,7 @@ import Testing
 @Suite(.serialized, .timeLimit(.minutes(1))) struct TmuxSubmissionAdmissionTests {
     enum Retirement: CaseIterable { case peer, policy, caller }
 
+    // #1544: retirement coverage exercises both explicit classifications.
     @Test(arguments: Retirement.allCases, [false, true])
     func admittedPasteCompletesBeforeTheNextSubmissionIsRefused(retirement: Retirement, framed: Bool) async throws {
         let fixture = try SlowTmuxCommandFixture()
@@ -14,9 +15,10 @@ import Testing
         let rig = try submissionRig(fixture)
         let text = framed ? try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
             : "synthetic input"
+        let authority = rig.deliveryAuthority(classification: framed ? .framedPaste : .ordinary)
         let delivery = Task {
             try await rig.adapter.deliver(text, to: "codex", binding: SlowTmuxCommandFixture.binding,
-                                          authority: rig.authority)
+                                          authority: authority)
         }
         try await fixture.wait("paste-started")
         switch retirement {
@@ -48,6 +50,7 @@ import Testing
         #expect(!rig.log.all.contains { $0.event == "tmux_input_pending" })
     }
 
+    // #1544: the pre-launch barrier covers both explicit classifications.
     @Test(arguments: Retirement.allCases, [false, true])
     func retirementImmediatelyBeforeLaunchStartsNoWritingChild(retirement: Retirement, framed: Bool) async throws {
         let fixture = try SlowTmuxCommandFixture()
@@ -61,9 +64,10 @@ import Testing
         let rig = try submissionRig(fixture, runner: runner)
         let text = framed ? try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
             : "synthetic input"
+        let authority = rig.deliveryAuthority(classification: framed ? .framedPaste : .ordinary)
         let sending = Task {
             try await rig.adapter.deliver(text, to: "codex", binding: SlowTmuxCommandFixture.binding,
-                                          authority: rig.authority)
+                                          authority: authority)
         }
         try await gate.waitEntered()
         let launches = fixture.lines("launches").count
@@ -81,6 +85,7 @@ import Testing
         #expect(rig.log.all.isEmpty)
     }
 
+    // #1544: both explicit classifications exercise the admitted retry.
     @Test(arguments: [false, true])
     func admittedSubmissionKeepsItsConditionalRetryAfterRetirement(framed: Bool) async throws {
         let fixture = try SlowTmuxCommandFixture()
@@ -89,9 +94,10 @@ import Testing
         let rig = try submissionRig(fixture)
         let text = framed ? try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
             : "synthetic input"
+        let authority = rig.deliveryAuthority(classification: framed ? .framedPaste : .ordinary)
         let sending = Task {
             try await rig.adapter.deliver(text, to: "codex", binding: SlowTmuxCommandFixture.binding,
-                                          authority: rig.authority)
+                                          authority: authority)
         }
         try await fixture.wait("paste-started")
         rig.peer.retire()
@@ -139,15 +145,17 @@ import Testing
 
 extension TmuxSubmissionAdmissionTests {
     enum Failure: CaseIterable { case enter, dialog, binding }
+    // #1544: the sticky pending-input checks use framed-paste authority.
     @Test(arguments: Failure.allCases)
     func admittedFailuresKeepStickyPendingInput(failure: Failure) async throws {
         let fixture = try SlowTmuxCommandFixture()
         defer { fixture.release() }
         let rig = try submissionRig(fixture)
         let text = try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
+        let authority = rig.deliveryAuthority(classification: .framedPaste)
         let sending = Task {
             try await rig.adapter.deliver(text, to: "codex", binding: SlowTmuxCommandFixture.binding,
-                                          authority: rig.authority)
+                                          authority: authority)
         }
         try await fixture.wait("paste-started")
         let marker = switch failure {
@@ -166,35 +174,6 @@ extension TmuxSubmissionAdmissionTests {
         }
         #expect(fixture.lines("writes") == writes)
         #expect(rig.log.all.last?.event == "tmux_input_pending")
-    }
-
-    private struct Rig {
-        let adapter: TmuxAdapter
-        let policy: TargetPolicyAuthority
-        let peer: ReplyTransportLifecycle
-        let authority: DeliveryAuthority
-        let log: EvidenceLog
-    }
-
-    private func submissionRig(
-        _ fixture: SlowTmuxCommandFixture, runner: ProcessCommandRunner = .init()
-    ) throws -> Rig {
-        var policy = Policy()
-        try policy.allow("tmux:codex", binding: SlowTmuxCommandFixture.binding, tier: .open)
-        let owner = TargetPolicyAuthority(store: InMemoryPolicyStore(policy))
-        owner.update(policy)
-        let peer = ReplyTransportLifecycle()
-        let permit = try #require(peer.issuePermit())
-        let stages = RetainedDeliveryStages(gates: [.peerLifecycle: RetainedDeliveryStages.gate {
-            permit.performIfCurrent($0) == true
-        }])
-        let log = EvidenceLog()
-        let timing = TmuxSubmitTiming(settleFloor: .zero, pollInterval: .milliseconds(1), quiet: .milliseconds(1),
-                                      settleLimit: .seconds(1), confirmLimit: .seconds(1))
-        let adapter = TmuxAdapter(runner: runner, tmux: fixture.executable, socket: "synthetic-socket",
-                                  pollInterval: nil, submitTiming: timing, evidenceObserver: { log.append($0) })
-        return Rig(adapter: adapter, policy: owner, peer: peer,
-                   authority: stages.composed(policy: owner.snapshot(for: "tmux:codex")), log: log)
     }
 }
 #endif

@@ -87,7 +87,7 @@ struct RetainedDeliveryStages: Sendable {
 
     func composed(
         policy: TargetPolicyGeneration, handoff: (@Sendable () throws -> Void)? = nil,
-        held: HeldSendScope? = nil
+        held: HeldSendScope? = nil, classification: DeliveryClassification = .ordinary
     ) -> DeliveryAuthority {
         var stages = gates
         let matches = generation.map { $0.isSameGeneration(as: policy) } ?? true
@@ -120,7 +120,7 @@ struct RetainedDeliveryStages: Sendable {
                 try operation()
             }
         })
-        return DeliveryAuthority(admission: DeliveryAdmission(gates: stages))
+        return DeliveryAuthority(admission: DeliveryAdmission(gates: stages), classification: classification)
     }
 }
 

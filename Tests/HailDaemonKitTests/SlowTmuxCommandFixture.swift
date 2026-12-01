@@ -112,4 +112,42 @@ final class SlowTmuxCommandFixture: Sendable {
     esac
     """#
 }
+
+extension TmuxSubmissionAdmissionTests {
+    struct Rig {
+        let adapter: TmuxAdapter
+        let policy: TargetPolicyAuthority
+        let peer: ReplyTransportLifecycle
+        let generation: TargetPolicyGeneration
+        let stages: RetainedDeliveryStages
+        let log: EvidenceLog
+
+        var authority: DeliveryAuthority { deliveryAuthority(classification: .ordinary) }
+
+        func deliveryAuthority(classification: DeliveryClassification) -> DeliveryAuthority {
+            stages.composed(policy: generation, classification: classification)
+        }
+    }
+
+    func submissionRig(
+        _ fixture: SlowTmuxCommandFixture, runner: ProcessCommandRunner = .init()
+    ) throws -> Rig {
+        var policy = Policy()
+        try policy.allow("tmux:codex", binding: SlowTmuxCommandFixture.binding, tier: .open)
+        let owner = TargetPolicyAuthority(store: InMemoryPolicyStore(policy))
+        owner.update(policy)
+        let peer = ReplyTransportLifecycle()
+        let permit = try #require(peer.issuePermit())
+        let stages = RetainedDeliveryStages(gates: [.peerLifecycle: RetainedDeliveryStages.gate {
+            permit.performIfCurrent($0) == true
+        }])
+        let log = EvidenceLog()
+        let timing = TmuxSubmitTiming(settleFloor: .zero, pollInterval: .milliseconds(1), quiet: .milliseconds(1),
+                                      settleLimit: .seconds(1), confirmLimit: .seconds(1))
+        let adapter = TmuxAdapter(runner: runner, tmux: fixture.executable, socket: "synthetic-socket",
+                                  pollInterval: nil, submitTiming: timing, evidenceObserver: { log.append($0) })
+        return Rig(adapter: adapter, policy: owner, peer: peer, generation: owner.snapshot(for: "tmux:codex"),
+                   stages: stages, log: log)
+    }
+}
 #endif

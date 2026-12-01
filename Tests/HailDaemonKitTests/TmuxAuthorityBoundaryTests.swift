@@ -10,15 +10,17 @@ import Testing
         #expect(rig.runner.calls.isEmpty)
     }
 
+    // #1544: exercise pre-paste retirement with both explicit classifications.
     @Test(arguments: [false, true])
     func retirementDuringFinalPrePasteObservationPastesNothing(framed: Bool) async throws {
         let rig = try await TmuxAuthorityRig.make(.prePaste)
         defer { rig.runner.gate.fire() }
         let text = framed ? try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
             : "synthetic input"
+        let authority = rig.deliveryAuthority(classification: framed ? .framedPaste : .ordinary)
         let sending = Task {
             let adapter: any Adapter = rig.adapter
-            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
+            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: authority)
         }
         try await rig.runner.gate.waitUntilSuspended()
         try await rig.retire()
@@ -41,6 +43,7 @@ import Testing
         #expect(rig.runner.enters == 1)
     }
 
+    // #1544: retain the retry coverage for both explicit classifications.
     @Test(arguments: [false, true])
     func retirementBeforeRetryKeepsTheSingleRetryBudget(framed: Bool) async throws {
         let rig = try await TmuxAuthorityRig.make(.enter)
@@ -48,9 +51,10 @@ import Testing
         defer { rig.runner.gate.fire() }
         let text = framed ? try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
             : "synthetic input"
+        let authority = rig.deliveryAuthority(classification: framed ? .framedPaste : .ordinary)
         let sending = Task {
             let adapter: any Adapter = rig.adapter
-            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
+            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: authority)
         }
         try await rig.runner.gate.waitUntilSuspended()
         try await rig.retire()
@@ -62,13 +66,15 @@ import Testing
         #expect(!rig.log.all.contains { $0.event == "tmux_policy_retired_unsent" })
     }
 
+    // #1544: the explicit classification preserves the probed Enter after retirement.
     @Test func collapsedAgentPasteCompletesAfterRetirement() async throws {
         let rig = try await TmuxAuthorityRig.make(.paste)
         defer { rig.runner.gate.fire() }
         let text = try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
+        let authority = rig.deliveryAuthority(classification: .framedPaste)
         let sending = Task {
             try await rig.adapter.deliver(
-                text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority
+                text, to: "codex", binding: TmuxAuthorityRig.binding, authority: authority
             )
         }
         try await rig.runner.gate.waitUntilSuspended()

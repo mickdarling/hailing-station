@@ -40,16 +40,17 @@ import Testing
         #expect(!rig.log.all.contains { $0.event == "tmux_input_pending" })
     }
 
-    // The synthetic pane changes to a shell before the first Enter or its retry.
+    // #1544: explicitly framed input still refuses Enter when the pane changes to a shell.
     @Test(arguments: [false, true])
     func retirementDuringDefinitiveEnterRefusalTracksPriorEnter(retry: Bool) async throws {
         let rig = try await TmuxAuthorityRig.make(.enterRefusal)
         if retry { rig.runner.requireRetry() }
         defer { rig.runner.gate.fire() }
         let text = try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
+        let authority = rig.deliveryAuthority(classification: .framedPaste)
         let sending = Task {
             let adapter: any Adapter = rig.adapter
-            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
+            try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: authority)
         }
         try await rig.runner.gate.waitUntilSuspended()
         try await rig.retire()

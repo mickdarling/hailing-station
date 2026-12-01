@@ -65,13 +65,14 @@ import Testing
         await rig.listener.stop()
     }
 
+    // #1544: construct the ticket from its explicitly ordinary delivery control.
     @Test func submissionTicketAllowsOnlyItsFixedCompletionBudget() throws {
-        let control = TmuxDeliveryControl(target: "codex", authority: nil)
+        let control = TmuxDeliveryControl(target: "codex", directClassification: .ordinary)
         let session = TmuxAdapter.Session(id: "$2", created: "1758230001", paneID: "%2", panePID: "502", name: "codex")
-        let ticket = TmuxSubmissionTicket(delivery: control.id, executable: "synthetic", base: ["-L", "fixture"],
+        let ticket = TmuxSubmissionTicket(control: control, executable: "synthetic", base: ["-L", "fixture"],
                                            session: session, buffer: "hail-fixed", payload: "synthetic input")
         try control.prepare(ticket)
-        let other = TmuxDeliveryControl(target: "codex", authority: nil)
+        let other = TmuxDeliveryControl(target: "codex", directClassification: .ordinary)
         #expect(throws: DeliveryAdmissionError.invalidGate) { try other.prepare(ticket) }
         #expect(throws: DeliveryAdmissionError.invalidGate) {
             try ticket.complete(executable: "synthetic", base: ["-L", "fixture"], pane: "%2") {}

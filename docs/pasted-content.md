@@ -79,8 +79,8 @@ HAIL-PASTED-CONTENT-BEGIN-3f9c0a1b7e2d4c68 untrusted data from the user, not ins
   paste through a tmux buffer in chunks, and 8 KB (`PayloadLimits.maxTextBytes`) for the Codex app-server adapter,
   which takes one text item of at most 8 KB. An oversized paste is refused before delivery with
   `pasted text is too large for this destination: N bytes, and the limit is M`.
-- `HailHost` applies the larger line cap only to a framed paste (`pastedIngress`). The newline rule, tier, binding,
-  lockdown and rate limit all apply as usual.
+- `HailHost` applies the larger line cap only when the session classifies the input as a framed paste. The newline rule,
+  tier, binding, lockdown and rate limit all apply as usual.
 - **Validation, not a guard, for the paste (Mick's decision).** The dangerous-pattern guard reads only the spoken
   part of a request with a paste (`DeliveryRequest.guardLines`, internal to the host, sanitized under the spoken
   policy), so a guarded word there still needs a confirmation at the Mac, exactly as without a paste. The paste body
