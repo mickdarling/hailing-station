@@ -116,7 +116,8 @@ import Testing
         defer { rig.cleanUp() }
         let result = try await rig.runAsync(["send", "tmux:a", "guarded-token"])
         #expect(result.code == 8)
-        #expect(result.error.contains("guarded: synthetic"))
+        // #1510, owner privacy exception live-10; test update approved live-450
+        #expect(!result.error.contains("guarded: synthetic"))
         #expect(result.error.contains("confirmation needed; run from a terminal to read back"))
         #expect(!FileManager.default.fileExists(atPath: rig.directory.appendingPathComponent("delivered").path))
     }
