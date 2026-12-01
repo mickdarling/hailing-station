@@ -66,18 +66,28 @@ private struct HostDispatchRequest: Sendable {
 
     let retained = TaskProgressWakeScope.retained
 
-    var deliveryAuthority: DeliveryAuthority? {
-        get throws {
-            guard let policyGeneration else {
-                guard retained == nil, heldScope == nil, taskHandoff == nil else {
-                    throw HostError.denied(.notAllowed(target))
-                }
-                return nil
+    func deliveryAuthority(observingPolicy: Bool) throws -> DeliveryAuthority? {
+        guard let policyGeneration else {
+            guard retained == nil, heldScope == nil, taskHandoff == nil else {
+                throw HostError.denied(.notAllowed(target))
             }
-            return (retained ?? RetainedDeliveryStages()).composed(
-                policy: policyGeneration, handoff: taskHandoff, held: heldScope
-            )
+            return nil
         }
+        let authority = (retained ?? RetainedDeliveryStages()).composed(
+            policy: policyGeneration, handoff: taskHandoff, held: heldScope
+        )
+        guard observingPolicy else { return authority }
+        // The Herdr preflight RPC can outlast a policy edit made by another process. Observe the
+        // store before entering the retained gates, which hold through the first nonblocking write.
+        return DeliveryAuthority(admission: DeliveryAdmission(gates: [
+            .targetPolicy: .init(validate: {
+                policyGeneration.observePolicy()
+                try authority.requireCurrent()
+            }, perform: { operation in
+                policyGeneration.observePolicy()
+                try authority.admit(operation)
+            })
+        ]))
     }
 }
 
@@ -230,13 +240,15 @@ public actor HailHost {
 extension HailHost {
     // Confirmation consumption and first evaluation must share this actor turn.
     // swiftlint:disable:next function_body_length
-    private func dispatch(_ text: String, request dispatch: HostDispatchRequest) async throws -> SendOutcome {
+    private func dispatch(_ text: String, request: HostDispatchRequest) async throws -> SendOutcome {
+        var dispatch = request
         let id = dispatch.target
         try await HeldPeerScope.requireCurrent()
         try requireSendPreflight()
         try dispatch.policyGeneration?.requireCurrent()
         var lines = try sanitizedLines(text)
         let listed = try await dispatchListing(dispatch, lineCount: lines.count)
+        try pinLocalHerdrPolicy(for: listed, request: &dispatch)
         try dispatch.policyGeneration?.requireCurrent()
         // Commit the first dispatch attempt after policy I/O, before consuming one-shot confirmation.
         // No further cancellation observation occurs before its adapter handoff; later lines may stop.
@@ -447,6 +459,18 @@ extension HailHost {
         return listed
     }
 
+    /// Local Herdr sends need the same policy gate as voice sends. Pin the grant from the
+    /// refreshed host policy and refuse if a concurrent observer sees a different grant.
+    private func pinLocalHerdrPolicy(for listed: Registry.Listed, request: inout HostDispatchRequest) throws {
+        guard listed.info.kind == HerdrAdapter.adapterKind, request.policyGeneration == nil,
+              request.retained == nil, request.heldScope == nil, request.taskHandoff == nil else { return }
+        let generation = targetPolicy.snapshot(for: request.target)
+        guard generation.policy == policy.targets[request.target] else {
+            throw HostError.denied(.notAllowed(request.target))
+        }
+        request.policyGeneration = generation
+    }
+
     nonisolated func heldPolicyIsCurrent(_ revision: UUID) -> Bool {
         heldPolicyRevision.withLock { $0 == revision }
     }
@@ -483,7 +507,7 @@ extension HailHost {
             try await HeldPeerScope.requireCurrent()
             HeldSendScope.current?.failure.willHandoff()
             let adapter = try await registry.resolve(request.target).adapter
-            let authority = try request.deliveryAuthority
+            let authority = try request.deliveryAuthority(observingPolicy: adapter is HerdrAdapter)
             let handoff = adapter is any LaunchAdmittingDelivery
                 ? authority : authority.map(TaskProgressWakeScope.checkedHandoff)
             try await registry.deliver(line, to: request.target, binding: binding, context: request.turn,
