@@ -324,7 +324,7 @@ extension HostSession {
     private func deliveryRefusal(_ error: any Error) -> HostDeliveryOutcome {
         switch error {
         case AdapterError.deliveryFailed(let message) where message == PastedContent.agentOnlyRefusal:
-            // The tmux pane was not running an agent (#608): said plainly, as a paste refusal the device keeps.
+            // Preserve the plain #608 paste refusal reason if returned by an adapter.
             return .refused(.notAllowed, PastedContent.agentOnlyRefusal)
         case AdapterError.blockedByDialog(let block):
             return .blockedByDialog(block, earlierDelivered: 0)

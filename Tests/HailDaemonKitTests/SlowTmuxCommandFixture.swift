@@ -86,21 +86,14 @@ final class SlowTmuxCommandFixture: Sendable {
         touch "$root/filled" ;;
       delete-buffer) rm -f "$root/$3"; touch "$root/deleted" ;;
       capture-pane)
-        if [ -e "$root/retry" ] && [ -e "$root/paste-started" ] && [ ! -e "$root/retried" ]; then
+        if [ "$#" -eq 4 ] && [ -e "$root/dialog" ]; then
+          echo 'Esc to cancel'
+        elif [ -e "$root/retry" ] && [ -e "$root/paste-started" ] && [ ! -e "$root/retried" ]; then
           if [ -e "$root/entered" ]; then echo after; else echo before; fi
           input='> [Pasted text #1]'
           printf '%s\n%s,1,200\n' "$input" "${#input}"
         else printf '> \n2,0,200\n'; fi ;;
-      paste-buffer|if-shell|send-keys)
-        if [ "$1" = if-shell ]; then
-          command="$6"
-          if [ -e "$root/left-agent" ]; then
-            if [[ "$command" = paste* ]]; then echo hail-paste-not-agent
-            else echo hail-enter-not-agent; fi
-            exit 0
-          fi
-          set -- $command
-        fi
+      paste-buffer|send-keys)
         if [ "$1" = paste-buffer ]; then
           echo paste >> "$root/writes"
           touch "$root/paste-started"

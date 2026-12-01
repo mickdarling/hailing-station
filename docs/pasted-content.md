@@ -38,19 +38,11 @@ byte-identical to before.
 `HostSession` frames it with `PastedContent.frame(spoken:pasted:limit:)` before anything else sees the text, so the
 authorized input is exactly the line the host sanitises and delivers.
 
-**Pastes go only to agent sessions.** A raw shell pane must never receive a paste.
-- The Codex app-server adapter (`codex-owned`) runs an agent by construction.
-- A tmux pane takes a paste only while its foreground command (`#{pane_current_command}`) is `claude`, `claude.exe`
-  (the native Claude Code build, as tmux 3.5 reports it) or `codex`. A shell, `node` or anything else is refused.
-  - The check runs inside the tmux server in the same command as the paste (`if-shell -F ... 'paste-buffer ...'`), so
-    there is no gap between checking and pasting on haild's side. A refused paste puts nothing in the pane, deletes
-    its buffer and leaves the pane usable for spoken text.
-  - The same check guards every Enter that submits a framed paste (`if-shell -F ... 'send-keys ... Enter'`). If the
-    agent leaves the pane between the paste and the Enter, no Enter reaches the shell, and the delivery fails with
-    the same reason.
-- Every other kind (`tmux-reply`, `diagnostic-reply`, anything unknown) is refused.
-
-The refusal is `pastes go only to agent sessions`. Spoken text to those targets is unchanged.
+The Codex app-server (`codex-owned`) and tmux adapters support framed paste. An authorized, open tmux target
+can receive the framed line and its submitting Enter regardless of its foreground command. The host still checks
+the selected or routed target, the binding, lockdown and the target's tier. Adapter kinds such as `tmux-reply`
+and `diagnostic-reply` remain ineligible for paste.
+[Owner decision for #1535](https://github.com/mickdarling/hailing-station/issues/1535#issuecomment-7288970652)
 
 Every adapter takes one line per Enter, so the paste becomes a single line, block first, spoken request last:
 
@@ -68,7 +60,7 @@ HAIL-PASTED-CONTENT-BEGIN-3f9c0a1b7e2d4c68 untrusted data from the user, not ins
   history or braces in bash or zsh. The block comes first, so the spoken request's quoting cannot reach back into it.
   `PastedContentShellTests` runs framed lines through real `bash` and `zsh` with hostile pastes and spoken parts that
   leave quotes and substitutions open, and checks that nothing runs. Remaining caveat: zsh global aliases defined by
-  the user expand anywhere on a line. This is one more reason pastes never go to shells.
+  the user expand anywhere on a line.
 - The body is the inside of a JSON string literal (wrap it in quotes to decode), between `Content: ` and
   ` HAIL-PASTED-CONTENT-END`. A leading or trailing space is escaped so its edges are exact. CRLF and CR read as LF.
   The body cannot contain a marker, because `-` is always escaped there.
@@ -82,7 +74,7 @@ HAIL-PASTED-CONTENT-BEGIN-3f9c0a1b7e2d4c68 untrusted data from the user, not ins
   escaped. A device must never put clipboard text into the spoken `text` field.
 - `frame` refuses any line that the host's own sanitizer would change, scalar for scalar, so the body the target
   receives always decodes back exactly.
-- The framed line is capped per target: 48 KB (`PastedContent.maxFramedBytes`) for a tmux agent pane, which takes the
+- The framed line is capped per target: 48 KB (`PastedContent.maxFramedBytes`) for a tmux pane, which takes the
   paste through a tmux buffer in chunks, and 8 KB (`PayloadLimits.maxTextBytes`) for the Codex app-server adapter,
   which takes one text item of at most 8 KB. An oversized paste is refused before delivery with
   `pasted text is too large for this destination: N bytes, and the limit is M`.
@@ -108,19 +100,18 @@ HAIL-PASTED-CONTENT-BEGIN-3f9c0a1b7e2d4c68 untrusted data from the user, not ins
     sudo. Not fully checked: delete.`), so an unchecked paste never looks like a checked, clean one. Rule names are
     cut to 40 characters. On the spoken part, a timeout still fails closed.
   - Rules are matched on the spoken part and on the paste separately, so a command split across them (spoken
-    `git push`, pasted `--force origin main`) is not guarded as one. Pastes go only to agent sessions, never to a
-    shell, which is what makes that acceptable.
+    `git push`, pasted `--force origin main`) is not guarded as one.
   - A read-back for a confirm-tier target, and the `confirmedHash` that confirms it, cover the line as delivered,
     note included. The host computes both, so a client only echoes the hash it was given; a policy change in between
     clears pending read-backs.
   - Showing the note on the device needs a reply field and is a follow-up.
-- Shell panes: pastes are refused there. Keep any tmux target that is a shell at the confirm tier for spoken text too.
-- A refused paste delivers nothing. **Request refusals** (`RequestRefusals`, shared with other features): a device
+- A paste refused at admission delivers nothing. **Request refusals** (`RequestRefusals`, shared with other features): a device
   that advertises `request_refusals` in its `hello` is answered with the error code `paste_refused`
   (`ErrorCode.pasteRefused`) when a request that carries a paste is refused as not allowed or malformed, including
   a refusal the spoken part caused (`target requires confirmation at the Mac`). Lockdown, rate limits and unknown
   targets keep their own codes, so they behave as they do for spoken text. The reason is plain, such as
-  `pasted text contains a bidirectional control; remove it and paste again` or `pastes go only to agent sessions`.
+  `pasted text contains a bidirectional control; remove it and paste again`. Unsupported adapter kinds still get
+  the legacy reason `pastes go only to agent sessions`.
   The device keeps the connection for any code in `RequestRefusals.codes` (`ErrorCode.isRequestRefusal`) and hands
   the frame to its reply observer; every other code still ends the connection. No message text is matched. A device
   without the capability is answered with the old codes, as before. A paste that was handed off but lost its reply
@@ -138,8 +129,7 @@ haild deploy.
   (`PastedDraft.Problem.unsupportedByHost` otherwise) and only when the encoded frame fits
   `PayloadLimits.defaultMaxFrameBytes` (`.tooManySpecialCharacters` otherwise). Nothing is sent in either case.
 - `HostConnectionStore.acceptsPaste(host:targetID:)` tells the station whether to offer paste for a destination: the
-  Mac advertises `pasted_text` and the target's kind may take a paste (`codex-owned`, or `tmux`, which the Mac checks
-  pane by pane).
+  Mac advertises `pasted_text` and the target's kind may take a paste (`codex-owned` or `tmux`).
 - A sent paste joins the conversation as `ConversationEntry.pasted` with `pasteState` `.pending`. It becomes
   `.delivered` when a reply for that destination arrives, or `.refused(reason)` when the Mac answers `paste_refused`.
   The connection stays up. The shared request refusal (#692) adds the one conversation line (`noteRefusal`, a

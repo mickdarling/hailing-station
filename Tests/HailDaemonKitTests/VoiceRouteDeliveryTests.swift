@@ -129,9 +129,9 @@ import Testing
         #expect(await rig.adapter.deliveries.isEmpty)
     }
 
-    /// A name with nothing spoken after it routes when a paste goes with it (#608), and the paste gate judges the
-    /// routed target, not the selected one: a paste routed to the agent is delivered, one routed to a tmux pane refused.
-    @Test func aNameAloneWithAPasteRoutesAndTheRoutedTargetsPasteGateDecides() async throws {
+    // A name with nothing spoken after it routes when a paste goes with it (#608).
+    // #1535, owner direction 2026-11-30: a routed paste to an authorized tmux pane also reaches the destination.
+    @Test func aNameAloneWithAPasteRoutesToEitherSupportedTargetKind() async throws {
         let rig = try await VoiceRouteRig.make()
         let onScratch = try await rig.session(routes: try VoiceRouteRig.routes())
         let toAgent = sessionFrame(target: VoiceRouteRig.scratch, payload: .text(TextPayload(
@@ -144,10 +144,10 @@ import Testing
         let toDeck = sessionFrame(target: VoiceRouteRig.agent, payload: .text(TextPayload(
             text: "Deck:", pasted: PastedText(text: "synthetic pasted notes")
         )))
-        let refused = await onAgent.receive(toDeck)
-        // The tmux adapter's own agent gate refuses it (#675); this device does not take request refusals.
-        #expect(try onlyControl(refused) == .error(code: .notAllowed, message: PastedContent.agentOnlyRefusal))
-        #expect(await rig.adapter.deliveries.isEmpty)
+        #expect(await onAgent.receive(toDeck).frames.isEmpty)
+        #expect(await rig.adapter.deliveries.map(\.target) == ["deck"])
+        #expect(await rig.adapter.deliveries.last?.text.contains("synthetic pasted notes") == true)
+        #expect(await rig.agentAdapter.deliveries.map(\.target) == ["agent"])
     }
 
     /// Only a frame the host routed itself may name another route; a device cannot address one directly.

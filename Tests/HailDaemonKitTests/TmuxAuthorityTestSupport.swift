@@ -15,7 +15,6 @@ final class AuthorityTmuxRunner: GuardedCommandRunner {
         var stopped = false
         var rebound = false
         var collapsed = false
-        var agent = true
         var retry = false
         var enterFails = false
     }
@@ -36,7 +35,6 @@ final class AuthorityTmuxRunner: GuardedCommandRunner {
     var enters: Int { state.withLock { $0.entered } }
     func collapsePaste() { state.withLock { $0.collapsed = true } }
     func requireRetry() { state.withLock { $0.retry = true } }
-    func leaveAgent() { state.withLock { $0.agent = false } }
     func rebind() { state.withLock { $0.rebound = true } }
     func restoreBinding() { state.withLock { $0.rebound = false } }
     func setInput(_ text: String) { state.withLock { $0.input = text } }
@@ -47,31 +45,33 @@ final class AuthorityTmuxRunner: GuardedCommandRunner {
     }
 
     func run(_ executable: String, _ arguments: [String], launch: CommandLaunch) async throws -> CommandResult {
+        let argv = arguments.first == "-L" ? Array(arguments.dropFirst(2)) : arguments
+        if shouldRefuseEnter(argv) {
+            await Task(executorPreference: gate.executor) { self.gate.suspend() }.value
+            try launch.perform { throw AdapterError.deliveryFailed(Self.enterRefusal) }
+        }
         var reply = (CommandResult(exitCode: 0, stdout: ""), false)
         try launch.perform {
             reply = state.withLock { state -> (CommandResult, Bool) in
-            let argv = arguments.first == "-L" ? Array(arguments.dropFirst(2)) : arguments
-            state.calls.append(argv)
-            let refusesEnter = checkpoint == .enterRefusal && argv.first == "if-shell"
-                && argv[5].hasPrefix("send-keys") && (!state.retry || state.entered > 0)
-            if argv.first == "if-shell", !state.agent || refusesEnter {
-                let marker = argv.last?.components(separatedBy: " ").last ?? ""
-                let pause = refusesEnter && !state.stopped
+                state.calls.append(argv)
+                let response = respond(argv, state: &state)
+                let ordinal = state.pasted.count + ([Checkpoint.fill, .prePaste].contains(checkpoint) ? 1 : 0)
+                let pause = response.1 && !state.stopped && ordinal >= delivery
                 if pause { state.stopped = true }
-                return (CommandResult(exitCode: 0, stdout: marker), pause)
+                return (response.0, pause)
             }
-            let command = argv.first == "if-shell" ? argv[5].components(separatedBy: " ") : argv
-            let response = respond(command, state: &state)
-            let ordinal = state.pasted.count + ([Checkpoint.fill, .prePaste].contains(checkpoint) ? 1 : 0)
-            let pause = response.1 && !state.stopped && ordinal >= delivery
-            if pause { state.stopped = true }
-            return (response.0, pause)
-        }
         }
         if reply.1 {
             await Task(executorPreference: gate.executor) { self.gate.suspend() }.value
         }
         return reply.0
+    }
+
+    static let enterRefusal = "synthetic Enter launch failure"
+
+    private func shouldRefuseEnter(_ argv: [String]) -> Bool {
+        guard checkpoint == .enterRefusal, argv.first == "send-keys", argv.last == "Enter" else { return false }
+        return state.withLock { !$0.retry || $0.entered > 0 }
     }
 
     private func respond(_ arguments: [String], state: inout State) -> (CommandResult, Bool) {

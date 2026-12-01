@@ -54,7 +54,7 @@ import Testing
         let gate = RecipientPublicationGate(timeout: .seconds(15))
         defer { gate.release(); fixture.release() }
         let runner = ProcessCommandRunner(beforeLaunch: { arguments in
-            if arguments.contains("paste-buffer") || arguments.contains(where: { $0.hasPrefix("paste-buffer ") }) {
+            if arguments.first == "paste-buffer" || arguments.dropFirst(2).first == "paste-buffer" {
                 _ = gate.block(onDedicatedQueue: true)
             }
         })
@@ -138,7 +138,7 @@ import Testing
 }
 
 extension TmuxSubmissionAdmissionTests {
-    enum Failure: CaseIterable { case enter, agent, binding }
+    enum Failure: CaseIterable { case enter, dialog, binding }
     @Test(arguments: Failure.allCases)
     func admittedFailuresKeepStickyPendingInput(failure: Failure) async throws {
         let fixture = try SlowTmuxCommandFixture()
@@ -150,17 +150,17 @@ extension TmuxSubmissionAdmissionTests {
                                           authority: rig.authority)
         }
         try await fixture.wait("paste-started")
-        let marker: String
-        switch failure {
-        case .enter: marker = "enter-fails"
-        case .agent: marker = "left-agent"
-        case .binding: marker = "rebound"
+        let marker = switch failure {
+        case .enter: "enter-fails"
+        case .dialog: "dialog"
+        case .binding: "rebound"
         }
         try fixture.mark(marker)
         fixture.release()
         await #expect(throws: AdapterError.self) { try await sending.value }
         try FileManager.default.removeItem(at: fixture.directory.appendingPathComponent(marker))
         let writes = fixture.lines("writes")
+        #expect(writes == (failure == .enter ? ["paste", "enter"] : ["paste"]))
         await #expect(throws: AdapterError.inputPending(reason: .tainted)) {
             try await rig.adapter.deliver("later input", to: "codex", binding: SlowTmuxCommandFixture.binding)
         }

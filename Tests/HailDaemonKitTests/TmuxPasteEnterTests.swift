@@ -2,9 +2,7 @@ import Foundation
 import Testing
 @testable import HailDaemonKit
 
-/// #675 review: the Enter after a framed paste is checked like the paste. Here the "agent" takes the first bytes of
-/// the paste and then turns into a shell, as if the agent exited between the paste and the Enter. The delivery must
-/// fail with the agent-only reason and the shell must never receive an Enter. Against a real scratch tmux server.
+/// A scratch tmux pane changes foreground command between paste and Enter on the same target binding.
 @Suite(.enabled(if: TmuxProbe.available), .serialized, .timeLimit(.minutes(1)))
 struct TmuxPasteEnterTests {
     /// Reads one chunk without waiting for a line, then becomes /bin/sh, which keeps the rest of the line unsubmitted.
@@ -27,8 +25,9 @@ struct TmuxPasteEnterTests {
         return try await condition()
     }
 
-    @Test func noEnterReachesAPaneWhoseAgentLeftAfterThePaste() async throws {
-        let socket = "hail-enter-\(getpid())"
+    // #1535, owner direction 2026-11-30: a foreground command change alone no longer vetoes Enter.
+    @Test func enterReachesTheSamePaneAfterItsForegroundCommandChanges() async throws {
+        let socket = "hail-enter-\(UUID().uuidString)"
         let runner = ProcessCommandRunner()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hail-enter-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -38,8 +37,11 @@ struct TmuxPasteEnterTests {
         try Self.source.write(to: file, atomically: true, encoding: .utf8)
         let built = try await runner.run("/usr/bin/cc", ["-o", agent, file.path])
         try #require(built.exitCode == 0, "\(built.errorText)")
-        _ = try await runner.run("tmux", ["-L", socket, "new-session", "-d", "-s", "leaves", "-x", "200", "-y", "50",
-                                          agent])
+        let created = try await runner.run(
+            "tmux", ["-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "leaves",
+                     "-x", "200", "-y", "50", agent]
+        )
+        try #require(created.exitCode == 0, "\(created.errorText)")
         var failure: (any Error)?
         do {
             let adapter = TmuxAdapter(runner: runner, socket: socket, pollInterval: nil)
@@ -47,15 +49,16 @@ struct TmuxPasteEnterTests {
             let ready = try await eventually { try await runner.run("tmux", look).stdout.hasPrefix("claude") }
             try #require(ready, "the pane never ran claude")
             let framed = try PastedContent.frame(spoken: "summarise this", pasted: "synthetic notes")
-            await #expect(throws: AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)) {
-                try await adapter.deliver(framed, to: "leaves", binding: nil)
-            }
-            // The paste went to the agent before it left, and the shell never got an Enter to run anything.
-            try await Task.sleep(for: .milliseconds(500))
-            let screen = try await adapter.capture("leaves")
-            // With an Enter the shell would run the rest of the line and say "not found" (checked by removing the
-            // gate: this assertion and the refusal above both fail).
-            #expect(!screen.contains("not found"))
+            let binding = try #require(try await adapter.listTargets().first { $0.name == "leaves" }?.binding)
+            try await adapter.deliver(framed, to: "leaves", binding: binding)
+            // The shell reports the remaining part of the begin marker as a nonexistent command after Enter.
+            let markerTail = String(framed.prefix { !$0.isWhitespace }.dropFirst(16))
+            #expect(try await eventually {
+                let screen = try await adapter.capture("leaves")
+                return screen.split(whereSeparator: \.isNewline).contains {
+                    $0.contains(markerTail) && $0.hasSuffix("not found")
+                }
+            })
         } catch {
             failure = error
         }

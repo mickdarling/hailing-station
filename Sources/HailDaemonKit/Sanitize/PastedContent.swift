@@ -1,15 +1,14 @@
 import Foundation
 import HailProtocol
 
-/// Pasted text (#608) made into one inert line for an agent session: the user's own data, framed as untrusted and
+/// Pasted text (#608) made into one inert line for a target session: the user's own data, framed as untrusted and
 /// never as instructions.
 ///
 /// `HAIL-PASTED-CONTENT-BEGIN-<token> <notice> Content: <body> HAIL-PASTED-CONTENT-END-<token> User request: <spoken>`,
 /// with a random per-delivery token, shell-inert by construction (#628 review): everything up to the spoken request
 /// is letters, digits, spaces, `. , : / _ + @ %`, the host's own hyphens and the body's backslash-u escapes, which
 /// no bash or zsh quoting state can turn into syntax. The paste is cleaned like spoken text first, and `frame` refuses
-/// any line the host's sanitizer would change. Pastes go only to agent sessions; nothing in the host opens a link
-/// inside one. Full rules: docs/pasted-content.md.
+/// any line the host's sanitizer would change. The host leaves pasted links unopened. See docs/pasted-content.md.
 public enum PastedContent {
     /// The largest framed line, and the line cap `HailHost` applies to a paste.
     public static let maxFramedBytes = 48 * 1024
@@ -41,10 +40,7 @@ public enum PastedContent {
     )
     public static let agentOnlyRefusal = "pastes go only to agent sessions"
 
-    /// Whether a target of adapter `kind` may receive a paste: only a known agent session. The Codex app-server
-    /// adapter starts an agent by construction. A tmux pane may be a raw shell, so the tmux adapter pastes only when
-    /// the pane's foreground command is a known agent, checked in the same tmux command as the paste
-    /// (`TmuxAdapter.pasteBuffer`). Every other kind is refused (fail closed).
+    /// Which adapter kinds support framed paste. The host applies the target's policy separately.
     public static func acceptsPaste(targetKind kind: String) -> Bool {
         kind == "codex-owned" || kind == "tmux"
     }

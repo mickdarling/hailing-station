@@ -1,4 +1,4 @@
-// The pane observation, the buffered paste and its agent gate (#608) stay together: the gate is part of the paste.
+// Pane observation and the buffered paste stay together with submission admission.
 // swiftlint:disable file_length
 import Foundation
 import Synchronization
@@ -213,7 +213,6 @@ final class TmuxSubmissionTicket: Sendable {
     let payload: String
     let paste: [String]
     let enter: [String]
-    let framed: Bool
     private struct State { var admitted = false; var enters = 0 }
     private let state = Mutex(State())
 
@@ -228,16 +227,8 @@ final class TmuxSubmissionTicket: Sendable {
         binding = session.binding
         self.buffer = buffer
         self.payload = payload
-        framed = payload.hasPrefix(PastedContent.begin(""))
-        if framed {
-            paste = ["if-shell", "-F", "-t", pane, TmuxAdapter.isAgentFormat,
-                     "paste-buffer -p -d -b \(buffer) -t \(pane)", "display-message -p hail-paste-not-agent"]
-            enter = ["if-shell", "-F", "-t", pane, TmuxAdapter.isAgentFormat,
-                     "send-keys -t \(pane) Enter", "display-message -p hail-enter-not-agent"]
-        } else {
-            paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
-            enter = ["send-keys", "-t", pane, "Enter"]
-        }
+        paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
+        enter = ["send-keys", "-t", pane, "Enter"]
     }
 
     func admit(_ operation: () throws -> Void) throws {
@@ -289,9 +280,6 @@ extension TmuxAdapter {
             if launch.evidence == .possiblyExecuted { pasting() }
             throw error
         }
-        if ticket.framed, result.stdout.contains("hail-paste-not-agent") {
-            throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
-        }
         pasting()
         guard result.exitCode == 0 else { throw AdapterError.deliveryFailed(result.errorText) }
     }
@@ -310,9 +298,6 @@ extension TmuxAdapter {
         } catch {
             if launch.evidence == .possiblyExecuted { control.enterAttempted() }
             throw error
-        }
-        if ticket.framed, result.stdout.contains("hail-enter-not-agent") {
-            throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         control.enterAttempted()
         guard result.exitCode == 0 else { throw AdapterError.deliveryFailed(result.errorText) }
@@ -335,14 +320,6 @@ extension TmuxAdapter {
         // Unguarded synthetic runners retain their ordinary asynchronous command contract.
         try launch.perform {}
         return try await runner.run(tmuxPath, arguments)
-    }
-
-    /// Foreground commands eligible for framed submissions.
-    static let agentCommands = ["claude", "claude.exe", "codex"]
-
-    static var isAgentFormat: String {
-        let tests = agentCommands.map { "#{==:#{pane_current_command},\($0)}" }
-        return tests.dropFirst().reduce(tests[0]) { "#{||:\($0),\($1)}" }
     }
 }
 

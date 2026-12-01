@@ -11,6 +11,11 @@ import Testing
         return try await harness.clear(draft)
     }
 
+    @Test func theAgentFormatTestsEveryAgentCommand() {
+        #expect(TmuxAdapter.isAgentFormat == "#{||:#{||:#{==:#{pane_current_command},claude},"
+            + "#{==:#{pane_current_command},claude.exe}},#{==:#{pane_current_command},codex}}")
+    }
+
     @Test func theClearIsEndThenExactlyOneBackspacePerCharacterUnderTheAgentGate() async throws {
         let harness = FlushHarness(FlushPane("ZULIP", cursor: 2))
         let draft = try await harness.adapter.promptDraft(target, binding: FlushHarness.binding)

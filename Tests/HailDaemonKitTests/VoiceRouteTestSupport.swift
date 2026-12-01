@@ -4,7 +4,7 @@ import HailProtocol
 @testable import HailDaemonKit
 
 /// Routes `scratch`, `deck`, `voice` (not running) and `rogue` (running, never allowed), plus an allowed non-route
-/// `other`, on a fake tmux adapter; and an `agent` route on a fake `codex-owned` adapter, the one kind that takes a paste.
+/// `other`, on a fake tmux adapter; and an `agent` route on a fake `codex-owned` adapter, another kind that takes a paste.
 struct VoiceRouteRig {
     static let scratch = "tmux:scratch", deck = "tmux:deck", other = "tmux:other", agent = "codex-owned:agent"
     let host: HailHost
@@ -18,7 +18,7 @@ struct VoiceRouteRig {
         let adapter = FakeAdapter(kind: "tmux", targets: [
             AdapterTarget(name: "scratch", binding: "s"), AdapterTarget(name: "deck", binding: "d"),
             AdapterTarget(name: "other", binding: "o"), AdapterTarget(name: "rogue", binding: "r")
-        ], refusesFramedPastes: true) // its panes are not agents: a framed paste is refused in the adapter (#675)
+        ])
         let agentAdapter = FakeAdapter(kind: "codex-owned", targets: [AdapterTarget(name: "agent", binding: "a")])
         let registry = Registry()
         try await registry.register(adapter)

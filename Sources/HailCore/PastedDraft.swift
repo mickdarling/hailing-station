@@ -84,8 +84,7 @@ extension PastedDraft {
 }
 
 extension PastedDraft {
-    /// Target kinds a Mac may deliver a paste to (#608): the Codex app-server adapter, and tmux, whose pane the Mac
-    /// checks runs an agent. A refusal from either keeps the connection.
+    /// Target kinds a Mac may deliver a paste to (#608): the Codex app-server adapter and tmux.
     public static let pasteTargetKinds: Set<String> = ["codex-owned", "tmux"]
 }
 
