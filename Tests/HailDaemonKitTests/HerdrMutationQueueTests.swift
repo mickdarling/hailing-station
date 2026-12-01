@@ -21,7 +21,7 @@ import Testing
             release.finish()
             signalQueuedEntry.finish()
         }
-        let fake = FakeHerdrTransport(beforeReply: { request in
+        let fake = FakeHerdrTransport(timeout: .milliseconds(250), beforeReply: { request in
             guard request.params.target == "w1:p1" else { return }
             signalStart.yield(())
             signalStart.finish()
@@ -39,21 +39,25 @@ import Testing
         var iterator = started.makeAsyncIterator()
         try #require(await iterator.next() != nil)
 
-        queuedTimeout.withLock { $0 = cancel ? .seconds(60) : .milliseconds(250) }
+        queuedTimeout.withLock { $0 = cancel ? .seconds(60) : fake.timeout }
+        await expectQueuedMutationStops(cancel: cancel, entered: queuedEntered, on: adapter)
+        #expect(!watchdogFired.withLock { $0 })
+        #expect(fake.requests.map(\.params.target) == ["w1:p1"])
+        #expect(transport.enteredRequests.map(\.params.target) == ["w1:p1"])
+        release.finish()
+        _ = await first.result
+    }
+
+    private func expectQueuedMutationStops(cancel: Bool, entered: AsyncStream<Void>, on adapter: HerdrAdapter) async {
         let queued = Task { try await adapter.escape("w1:p2", binding: nil) }
         if cancel {
-            var iterator = queuedEntered.makeAsyncIterator()
+            var iterator = entered.makeAsyncIterator()
             _ = await iterator.next()
             await cancelQueuedMutation(queued, on: adapter)
             await #expect(throws: CancellationError.self) { try await queued.value }
         } else {
             await #expect(throws: AdapterError.deliveryFailed("socket_timeout")) { try await queued.value }
         }
-        #expect(!watchdogFired.withLock { $0 })
-        #expect(fake.requests.map(\.params.target) == ["w1:p1"])
-        #expect(transport.enteredRequests.map(\.params.target) == ["w1:p1"])
-        release.finish()
-        _ = await first.result
     }
 
     // Take the actor after the deadline read so cancellation happens after the waiter suspends.

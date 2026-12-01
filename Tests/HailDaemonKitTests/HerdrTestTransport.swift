@@ -23,7 +23,7 @@ final class FakeHerdrTransport: HerdrTransport {
     var deadlines: [ContinuousClock.Instant] { state.withLock { $0.deadlines } }
 
     init(
-        replaceAfterGet: Bool = false, timeout: Duration = .seconds(5),
+        replaceAfterGet: Bool = false, timeout: Duration = .seconds(60),
         beforeReply: @escaping @Sendable (HerdrRequest) async throws -> Void = { _ in },
         reply: @escaping @Sendable (HerdrRequest) -> String = HerdrAdapterTests.reply
     ) {

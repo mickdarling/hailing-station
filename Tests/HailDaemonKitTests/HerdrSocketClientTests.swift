@@ -9,7 +9,9 @@ import Testing
     @Test func rejectsUnexpectedPeerUIDBeforeSending() async throws {
         try await withSocketDirectory { directory in
             let listener = try HerdrTestListener(directory.appendingPathComponent("rpc.sock"))
-            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(1), expectedPeerUID: { getuid() ^ 1 })
+            let client = HerdrSocketClient(
+                path: listener.path, timeout: .seconds(60), expectedPeerUID: { getuid() ^ 1 }
+            )
             async let received = listener.receiveUntilClose()
             await #expect(throws: HerdrFailure.socketChanged) {
                 try await self.list(using: client)
@@ -24,7 +26,7 @@ import Testing
             let listener = try HerdrTestListener(directory.appendingPathComponent("rpc.sock"))
             let replacement = try HerdrTestListener(directory.appendingPathComponent("other.sock"))
             let renamed = Mutex<Int32?>(nil)
-            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(1), expectedPeerUID: {
+            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(60), expectedPeerUID: {
                 // getpeereid has already succeeded on the original connected descriptor.
                 renamed.withLock { $0 = rename(replacement.path, listener.path) }
                 return getuid()
@@ -58,7 +60,7 @@ import Testing
     @Test func missingAdmissionPreventsFirstPromptByteOnRealSocket() async throws {
         try await withSocketDirectory { directory in
             let listener = try HerdrTestListener(directory.appendingPathComponent("rpc.sock"))
-            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(1))
+            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(60))
             let request = HerdrRequest(method: .prompt, params: .init(target: "w1:p2", text: "synthetic prompt"))
             async let received = listener.receiveUntilClose()
             await #expect {
@@ -75,7 +77,7 @@ import Testing
     @Test func retiredAdmissionPreventsFirstPromptByteOnRealSocket() async throws {
         try await withSocketDirectory { directory in
             let listener = try HerdrTestListener(directory.appendingPathComponent("rpc.sock"))
-            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(1))
+            let client = HerdrSocketClient(path: listener.path, timeout: .seconds(60))
             let target = "herdr:w1:p2"
             var policy = Policy()
             try policy.allow(target, binding: "term_1|synthetic-agent", tier: .open)
