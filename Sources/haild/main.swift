@@ -33,6 +33,9 @@ func makeHost(
     if !bridges.isEmpty {
         try await registry.register(TmuxReplyAdapter(terminal: terminal, targets: bridges))
     }
+    try await HerdrConfiguration.registerIfEnabled(in: registry, environment: ProcessInfo.processInfo.environment) {
+        logNetworkEvent(WebSocketListenerEvent(event: $0, detail: $1))
+    }
     return try HailHost(registry: registry, sanitizing: sanitizing, store: PolicyFile.standard())
 }
 
@@ -176,10 +179,12 @@ func manageTargets(_ host: HailHost, _ arguments: ArraySlice<String>) async thro
 /// The read-back at the keyboard: print every line, then wait for the word `send`. Not a terminal, or any
 /// other answer, cancels. There is no flag that skips this; the read-back is the control (#41 item 2).
 func confirmAtKeyboard(_ host: HailHost, _ readBack: ReadBack, id: String, text: String) async throws {
+    guard isatty(STDIN_FILENO) == 1, isatty(STDERR_FILENO) == 1 else {
+        fail("confirmation needed; run from a terminal to read back", code: 8)
+    }
     note("\(id) needs confirmation: \(readBack.reason)")
     if !readBack.guardHits.isEmpty { note("guarded: \(readBack.guardHits.joined(separator: ", "))") }
     for line in readBack.lines { standardError.write(Data("  > \(line)\n".utf8)) }
-    guard isatty(STDIN_FILENO) == 1 else { fail("confirmation needed; run from a terminal to read back", code: 8) }
     standardError.write(Data("type send to deliver, anything else to cancel: ".utf8))
     guard readLine()?.trimmingCharacters(in: .whitespaces) == "send" else { fail("cancelled", code: 8) }
     switch try await host.send(text, to: id, confirmedHash: readBack.hash) {
