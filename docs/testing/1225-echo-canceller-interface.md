@@ -52,12 +52,13 @@ for the affected interval and retain timing. Privacy, tap-to-talk and explicit u
 
 ## Render alignment tolerance (S2a)
 
-S2a emits a reference only when each selected sample is within ±1 ms of true playout at the
-corresponding capture time (48 per-channel samples at 48 kHz nominal). This guarantee assumes
-first-sample timestamps on the same monotonic timebase, an elapsed timestamp quantization error
-of at most 1 ns, and render and capture rates within ±1,000 ppm of nominal. To choose a sample,
-alignment uses the measured rate between the two render anchors that bracket delayed capture
-or the last measured rate after the latest render anchor.
+Under continuous, bounded-drift playout, each sample in a reference emitted by S2a is within
+±1 ms of true playout at the corresponding capture time (48 per-channel samples at 48 kHz
+nominal). This guarantee assumes render and capture rates within ±1,000 ppm of nominal, no
+unobserved phase discontinuity, first-sample timestamps on the same monotonic timebase, and an
+elapsed timestamp quantization error of at most 1 ns. To choose a sample, alignment uses the
+measured rate between the two render anchors that bracket delayed capture or the last measured
+rate after the latest render anchor.
 
 Inside a bracket and after the latest anchor, the elapsed time from the preceding render anchor
 must fit within a horizon. The horizon divides the remaining sample error budget by the maximum
@@ -68,10 +69,14 @@ converted to samples at the fastest allowed render rate. The same bound applies 
 back from the first retained anchor. During warm-up with only one unmeasured render anchor,
 the timing range must also resolve to a single sample.
 
+An undetected phase step in a gap without a render anchor can add up to the size of that step
+to the alignment error if it is small enough to pass the anchor checks. At 48 kHz, an accepted
+one-sample step can add about 0.02 ms, bringing the worst case for that example to about 1.02 ms.
+
 If any sample falls outside its horizon or reference history is unavailable, S2a returns silence
-for the entire capture span with masking diagnostics. A canceller such as AEC3 estimates residual
-delay internally, so sub-millisecond offsets are within this interface's tolerance. S2a has no
-application capture call site.
+for the entire capture span with masking diagnostics. The tolerance leaves a small residual
+delay for cancellers with internal delay estimation, such as AEC3. S2a has no application capture
+call site.
 
 ## Verification
 
