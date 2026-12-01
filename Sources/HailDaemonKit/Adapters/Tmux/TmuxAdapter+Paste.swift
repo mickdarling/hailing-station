@@ -204,8 +204,8 @@ final class DeliveryAbandonment: Sendable {
 
 /// A fixed command pair and a bounded completion budget for one delivery and one buffer.
 final class TmuxSubmissionTicket: Sendable {
-    // A login shell can be reported with a leading dash.
-    static let isRawShellFormat = "#{m/r:^[-]?(zsh|bash|sh|fish|dash)$,#{pane_current_command}}"
+    // A login shell can be reported with a leading dash. Commas delimit tmux format arguments.
+    static let isRawShellFormat = "#{m/r:^[-]?(zsh|bash|sh|fish|dash|ksh|mksh|csh|tcsh)$,#{pane_current_command}}"
     static let shellRefusalMarker = "hail-framed-shell-refused"
 
     let delivery: UUID

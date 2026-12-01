@@ -40,10 +40,10 @@ authorized input is exactly the line the host sanitises and delivers.
 
 The Codex app-server (`codex-owned`) and tmux adapters support framed paste. For #1535, tmux checks the pane's
 foreground command in the same server-side command as each paste and submitting Enter. It refuses `zsh`, `bash`,
-`sh`, `fish`, and `dash`, including their leading-dash login forms. An authorized tmux target with another
-foreground command can receive the paste and Enter. A REPL or TUI may evaluate the submitted text. The host
-checks the selected or routed target, the binding, lockdown and the target's tier. Adapter kinds such as
-`tmux-reply` and `diagnostic-reply` remain ineligible for paste.
+`sh`, `fish`, `dash`, `ksh`, `mksh`, `csh`, and `tcsh`, including their leading-dash login forms. An authorized
+tmux target with another foreground command can receive the paste and Enter. A REPL or TUI may evaluate the
+submitted text. The host checks the selected or routed target, the binding, lockdown and the target's tier.
+Adapter kinds such as `tmux-reply` and `diagnostic-reply` remain ineligible for paste.
 
 Every adapter takes one line per Enter, so the paste becomes a single line, block first, spoken request last:
 

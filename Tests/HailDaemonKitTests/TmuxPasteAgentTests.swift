@@ -5,7 +5,8 @@ import Testing
 /// Framed paste and Enter against a scratch tmux server with synthetic input.
 @Suite(.enabled(if: TmuxProbe.available), .serialized, .timeLimit(.minutes(1)))
 struct TmuxPasteAgentTests {
-    @Test(arguments: ["claude", "agy", "cat", "python3", "node", "vim", "some-tui", "bashtop", "zshell-helper"])
+    @Test(arguments: ["claude", "agy", "cat", "python3", "node", "vim", "some-tui", "bashtop", "zshell-helper",
+                      "kshell-tool", "tcsh-helper"])
     func framedPasteSubmitsToAnAllowedPane(foreground: String) async throws {
         try await withPane(foreground) { adapter, pane in
             var policy = Policy()
@@ -30,7 +31,8 @@ struct TmuxPasteAgentTests {
     }
 
     // #1535, owner ruling live-98 (Option B): raw shells refuse framed paste and its Enter.
-    @Test(arguments: ["zsh", "bash", "sh", "fish", "dash", "-zsh", "-bash", "-sh", "-fish", "-dash"])
+    @Test(arguments: ["zsh", "bash", "sh", "fish", "dash", "-zsh", "-bash", "-sh", "-fish", "-dash"]
+          + TmuxPasteEchoFixture.additionalShells)
     func framedPasteAndEnterRefuseRawShellsWithoutWriting(foreground: String) async throws {
         try await withPane(foreground) { adapter, pane in
             let before = try #require(await adapter.observePane(pane.paneID))
@@ -95,14 +97,7 @@ struct TmuxPasteAgentTests {
             return ["/usr/bin/env", "ENV=/dev/null", "PS1=hail-scratch> ", "/bin/sh", "-i"]
         }
         if foreground == "cat" { return ["/bin/cat"] }
-        // Compile the echo fixture under the requested name so tmux reports it as the foreground command.
-        let path = directory.appendingPathComponent(foreground).path
-        let source = directory.appendingPathComponent("echo.c")
-        try "#include <unistd.h>\nint main(void){char b[4096];ssize_t n;while((n=read(0,b,sizeof b))>0)write(1,b,n);}\n"
-            .write(to: source, atomically: true, encoding: .utf8)
-        let built = try await runner.run("/usr/bin/cc", ["-o", path, source.path])
-        try #require(built.exitCode == 0, "\(built.errorText)")
-        return [path, "synthetic-echo"]
+        return [try await TmuxPasteEchoFixture.compile(foreground, in: directory, runner: runner), "synthetic-echo"]
     }
 
     /// Polls to a 10 s deadline instead of sleeping a fixed time, so a loaded runner is not a failure (#208).
@@ -138,5 +133,20 @@ struct TmuxPasteAgentTests {
                 #expect(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == match)
             }
         }
+    }
+}
+
+enum TmuxPasteEchoFixture {
+    static let additionalShells = ["ksh", "mksh", "csh", "tcsh", "-ksh", "-mksh", "-csh", "-tcsh"]
+
+    // Compile the echo fixture under the requested name so tmux reports it as the foreground command.
+    static func compile(_ foreground: String, in directory: URL, runner: ProcessCommandRunner) async throws -> String {
+        let path = directory.appendingPathComponent(foreground).path
+        let source = directory.appendingPathComponent("echo.c")
+        try "#include <unistd.h>\nint main(void){char b[4096];ssize_t n;while((n=read(0,b,sizeof b))>0)write(1,b,n);}\n"
+            .write(to: source, atomically: true, encoding: .utf8)
+        let built = try await runner.run("/usr/bin/cc", ["-o", path, source.path])
+        try #require(built.exitCode == 0, "\(built.errorText)")
+        return path
     }
 }
