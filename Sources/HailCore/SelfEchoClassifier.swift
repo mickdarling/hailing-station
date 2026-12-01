@@ -20,7 +20,8 @@ public final class SelfEchoClassifier {
     private var enabled: Bool
     private var spectrum: SelfEchoSpectrum?
     private var timeline: SelfEchoTimeline?
-    // The 100 ms overlap is a transient analysis window that never leaves the classifier.
+    /// The previous 100 ms of resampled reference and capture forms a private 200 ms window
+    /// with the current hop. It is never exposed and is cleared on reset or disable.
     private var previous: SelfEchoHop?
     private var pending: SelfEchoTag?
     private var noiseFloor = SelfEchoNoiseFloor()
@@ -134,7 +135,9 @@ public final class SelfEchoClassifier {
         let quiet = nearEnd <= configuration.nearEndThresholdDB
         let residualAtFloor = residual.map { $0 <= floor + configuration.residualHeadroomDB } ?? false
         let confidence = confidence(coherence: coherence, nearEndDB: nearEnd)
-        guard coherent, quiet, residualAtFloor else { return (.mixed, confidence) }
+        guard coherent, quiet, floor <= configuration.echoOnlyFloorCeilingDBFS, residualAtFloor else {
+            return (.mixed, confidence)
+        }
         spectrum.learn(bands)
         return (.echoOnly, confidence)
     }

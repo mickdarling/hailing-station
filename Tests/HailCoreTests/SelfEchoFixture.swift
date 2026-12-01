@@ -14,11 +14,11 @@ struct SelfEchoFixture {
     }
 
     enum Content {
-        case silence, echo, nearEnd(Double), foreground(Double), stopBurst
+        case silence, echo, nearEnd(Double), foreground(Double), foregroundDBFS(Double), wordLikeStopBurst
 
         var referenceActive: Bool {
             switch self {
-            case .silence, .foreground: false
+            case .silence, .foreground, .foregroundDBFS: false
             default: true
             }
         }
@@ -49,8 +49,8 @@ struct SelfEchoFixture {
     private static let echo = render.indices.map { sample in
         echoSample(render, at: sample)
     }
-    private static let stop: [Double] = (0..<analysisHop).map { sample in
-        // A short voiced burst with a smooth attack and release stands in for "stop".
+    /// A synthetic word-like stand-in for "stop", built from harmonics with a smooth envelope.
+    private static let wordLikeStopBurst: [Double] = (0..<analysisHop).map { sample in
         let progress = Double(sample) / Double(analysisHop)
         let envelope = pow(sin(.pi * progress), 2)
         let radiansPerSample = 2 * Double.pi * 175 / 16_000
@@ -64,7 +64,9 @@ struct SelfEchoFixture {
     static let quietLeadInHops = 10
 
     let mode: Mode
-    var vpioReplyNoisePowerRatio = 0.029
+    // The low-noise VPIO control puts both cleaned echo and quiet lead-in below -60 dBFS.
+    var vpioReplyNoisePowerRatio = 0.001
+    var vpioGain = 1.0 / 256
     var hopSize: Int64 { Int64(mode.format.sampleRate / 10) }
 
     func block(_ hop: Int, _ content: Content) -> Block {
@@ -76,7 +78,6 @@ struct SelfEchoFixture {
             return sin(2 * .pi * 6_000 * time) + 0.5 * sin(2 * .pi * 6_500 * time)
         }
         let echoRMS = Self.rms(echo)
-        let vpioGain = 1.0 / 64
         let vpioEchoRMS = echoRMS * vpioGain
         let quietRMS = Self.rms(Self.echo) * vpioGain * 1.12
         // Simulate a VPIO route whose residual echo sits at the tracked quiet floor.
@@ -97,23 +98,12 @@ struct SelfEchoFixture {
                      cleaned: frame(cleaned, hop: hop), mode: mode)
     }
 
-    func run(count: Int, replyID: (Int) -> String = { _ in "reply_1" }, content: (Int) -> Content) -> [SelfEchoTag] {
-        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
-        var tags = (0..<count).compactMap { hop in
-            let kind = content(hop)
-            let block = block(hop, kind)
-            return classifier.classify(replyID: kind.referenceActive ? replyID(hop) : nil,
-                                       reference: block.reference, route: block.route, alignment: .aligned)
-        }
-        if let final = classifier.finish() { tags.append(final) }
-        return tags
-    }
-
     private func speech(_ content: Content, positions: Range<Int>, echoRMS: Double) -> [Double] {
         let level: Double
         switch content {
         case .nearEnd(let ratioDB): level = echoRMS * pow(10, ratioDB / 20)
         case .foreground(let ratioDB): level = Self.rms(Self.echo) * pow(10, ratioDB / 20)
+        case .foregroundDBFS(let levelDBFS): level = Self.pcmRMS(levelDBFS)
         default: return Array(repeating: 0, count: positions.count)
         }
         let source = positions.map { sample in
@@ -153,13 +143,20 @@ struct SelfEchoFixture {
         sqrt(samples.reduce(0.0) { $0 + $1 * $1 } / Double(samples.count))
     }
 
+    private static func pcmRMS(_ levelDBFS: Double) -> Double {
+        32_768 * pow(10, levelDBFS / 20)
+    }
+
     private static func scaled(_ samples: [Double], toRMS target: Double) -> [Double] {
         let scale = target / rms(samples)
         return samples.map { $0 * scale }
     }
 
     private static func replySignals(_ content: Content, positions: Range<Int>) -> ([Double], [Double]) {
-        if case .stopBurst = content { return (stop, stop.indices.map { echoSample(stop, at: $0) }) }
+        if case .wordLikeStopBurst = content {
+            let burst = wordLikeStopBurst
+            return (burst, burst.indices.map { echoSample(burst, at: $0) })
+        }
         return (positions.map { content.referenceActive ? render[$0 % render.count] : 0 },
                 positions.map { content.referenceActive ? echo[$0 % echo.count] : 0 })
     }
@@ -169,5 +166,33 @@ struct SelfEchoFixture {
         let count = source.count
         return 0.67 * source[sample] + 0.15 * source[(sample + count - 3) % count]
             - 0.075 * source[(sample + count - 8) % count]
+    }
+}
+
+extension SelfEchoFixture {
+    /// Sets levels on the capture stream the classifier analyzes in each mode.
+    func levelControlledBlock(_ hop: Int, _ content: Content, echoDBFS: Double, renderGainDB: Double) -> Block {
+        let start = hop * Self.analysisHop
+        let positions = start..<(start + Self.analysisHop)
+        let (render, roomEcho) = Self.replySignals(content, positions: positions)
+        let echo = content.referenceActive ? Self.scaled(roomEcho, toRMS: Self.pcmRMS(echoDBFS)) : roomEcho
+        let speech = speech(content, positions: positions, echoRMS: Self.rms(echo))
+        let capture = zip(echo, speech).map(+)
+        let cleaned = mode == .voiceProcessing ? capture : speech
+        let renderGain = pow(10, renderGainDB / 20)
+        return Block(reference: frame(render.map { $0 * renderGain }, hop: hop), raw: frame(capture, hop: hop),
+                     cleaned: frame(cleaned, hop: hop), mode: mode)
+    }
+
+    func run(count: Int, replyID: (Int) -> String = { _ in "reply_1" }, content: (Int) -> Content) -> [SelfEchoTag] {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        var tags = (0..<count).compactMap { hop in
+            let kind = content(hop)
+            let block = block(hop, kind)
+            return classifier.classify(replyID: kind.referenceActive ? replyID(hop) : nil,
+                                       reference: block.reference, route: block.route, alignment: .aligned)
+        }
+        if let final = classifier.finish() { tags.append(final) }
+        return tags
     }
 }

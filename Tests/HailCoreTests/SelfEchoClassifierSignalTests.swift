@@ -15,7 +15,9 @@ struct SelfEchoClassifierSignalTests {
             .reduce(Int64(0)) { $0 + $1.toSample - $1.fromSample }
         #expect(tags.first?.fromSample == Int64(quietHops) * fixture.hopSize)
         #expect(allTagged == eligible)
-        #expect(Double(echoOnly) / Double(eligible) >= 0.95)
+        let fraction = Double(echoOnly) / Double(eligible)
+        print("SelfEcho echo_only fraction (\(mode)): \(echoOnly)/\(eligible) = \(fraction)")
+        #expect(fraction >= 0.95)
     }
 
     @Test(arguments: SelfEchoFixture.Mode.allCases, [0.0, -10.0, -20.0])
@@ -41,7 +43,7 @@ struct SelfEchoClassifierSignalTests {
     @Test(arguments: SelfEchoFixture.Mode.allCases, [2, 12])
     func foregroundBeforeReplyNeverMakesTalkOverEchoOnly(mode: SelfEchoFixture.Mode, foregroundHops: Int) {
         // Clean reply echo gives a contaminated floor a chance to admit -20 dB double-talk.
-        let fixture = SelfEchoFixture(mode: mode, vpioReplyNoisePowerRatio: 0)
+        let fixture = SelfEchoFixture(mode: mode, vpioReplyNoisePowerRatio: 0, vpioGain: 1.0 / 64)
         let talkOverStart = foregroundHops + 5
         let end = talkOverStart + 12
         let tags = fixture.run(count: end) { hop in
@@ -55,13 +57,13 @@ struct SelfEchoClassifierSignalTests {
     }
 
     @Test(arguments: SelfEchoFixture.Mode.allCases)
-    func echoedStopBurstIsEchoOnly(mode: SelfEchoFixture.Mode) {
+    func echoedSyntheticWordLikeStopBurstIsEchoOnly(mode: SelfEchoFixture.Mode) {
         let fixture = SelfEchoFixture(mode: mode, vpioReplyNoisePowerRatio: 0)
         // Let the broadband transfer estimate settle before changing the waveform.
         let stop = quietHops + 45
         let tags = fixture.run(count: stop + 3) { hop in
             if hop < quietHops || hop > stop { return .silence }
-            return hop == stop ? .stopBurst : .echo
+            return hop == stop ? .wordLikeStopBurst : .echo
         }
         let from = Int64(stop) * fixture.hopSize
         let to = from + fixture.hopSize
@@ -131,5 +133,52 @@ struct SelfEchoClassifierSignalTests {
         #expect(tags.last?.classification == .mixed)
         #expect(tags.last?.confidence == nil)
         #expect(tags.last?.toSample == Int64(end) * fixture.hopSize)
+    }
+}
+
+struct SelfEchoClassifierFloorTests {
+    @Test(arguments: SelfEchoFixture.Mode.allCases)
+    func steadyMinus55DBFSForegroundNeverMakesTalkOverEchoOnly(mode: SelfEchoFixture.Mode) {
+        assertTalkOverStaysMixed(mode: mode, floorDBFS: -55, replyEchoDBFS: -35)
+    }
+
+    @Test(arguments: SelfEchoFixture.Mode.allCases, Array(-80 ... -55))
+    func minus20DBTalkOverStaysMixedAcrossNoiseFloors(mode: SelfEchoFixture.Mode, floorDBFS: Int) {
+        let floor = Double(floorDBFS)
+        // Keep cleaned echo near the floor when Int16 resolution permits it.
+        let replyEchoDBFS = mode == .voiceProcessing ? max(-72, floor) : -50
+        assertTalkOverStaysMixed(mode: mode, floorDBFS: floor, replyEchoDBFS: replyEchoDBFS)
+    }
+
+    private func assertTalkOverStaysMixed(mode: SelfEchoFixture.Mode, floorDBFS: Double, replyEchoDBFS: Double) {
+        let fixture = SelfEchoFixture(mode: mode)
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        let replyStart = SelfEchoFixture.quietLeadInHops + 2
+        let talkOverStart = replyStart + 10
+        let end = talkOverStart + 10
+        let bootstrapEchoDBFS = mode == .voiceProcessing ? floorDBFS - 2 : replyEchoDBFS
+        var tags = (0..<end).compactMap { hop in
+            let hasReply = hop >= replyStart
+            let isTalkOver = hop >= talkOverStart
+            let content: SelfEchoFixture.Content = hasReply ? (isTalkOver ? .nearEnd(-20) : .echo)
+                : .foregroundDBFS(floorDBFS)
+            // Start below the tracked floor so clean VPIO echo can bootstrap H. Raise render
+            // and echo together at talk-over to preserve the same transfer path.
+            let echoLevel = isTalkOver ? replyEchoDBFS : bootstrapEchoDBFS
+            let block = fixture.levelControlledBlock(hop, content, echoDBFS: echoLevel,
+                                                     renderGainDB: echoLevel - replyEchoDBFS)
+            return classifier.classify(replyID: hasReply ? "reply" : nil, reference: block.reference,
+                                       route: block.route, alignment: .aligned)
+        }
+        if let tail = classifier.finish() { tags.append(tail) }
+        let start = Int64(talkOverStart) * fixture.hopSize
+        #expect(tags.contains { $0.toSample <= start && $0.confidence != nil })
+        let overlap = tags.filter { $0.toSample > start }
+        #expect(overlap.allSatisfy { $0.classification == .mixed })
+        let covered = overlap.reduce(Int64(0)) { $0 + $1.toSample - max(start, $1.fromSample) }
+        #expect(covered == Int64(end - talkOverStart) * fixture.hopSize)
+        if floorDBFS > -60 {
+            #expect(tags.allSatisfy { $0.classification == .mixed })
+        }
     }
 }

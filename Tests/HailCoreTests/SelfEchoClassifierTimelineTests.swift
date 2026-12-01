@@ -125,18 +125,24 @@ struct SelfEchoClassifierTimelineTests {
         }
     }
 
-    @Test func classificationLeavesAllPCMInputsIdentical() {
+    @Test(arguments: SelfEchoFixture.Mode.allCases)
+    func classificationLeavesAllPCMInputsIdentical(mode: SelfEchoFixture.Mode) {
+        let fixture = SelfEchoFixture(mode: mode)
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
-        for hop in 0..<11 {
-            let content: SelfEchoFixture.Content = hop < 2 ? .silence : .echo
+        let leadIn = SelfEchoFixture.quietLeadInHops
+        var sawEchoOnly = false
+        for hop in 0..<(leadIn + 11) {
+            let content: SelfEchoFixture.Content = hop < leadIn ? .silence : .echo
             let block = fixture.block(hop, content)
             let expected = fixture.block(hop, content)
-            _ = classifier.classify(replyID: "reply", reference: block.reference,
-                                    route: block.route, alignment: .aligned)
+            let tag = classifier.classify(replyID: "reply", reference: block.reference,
+                                          route: block.route, alignment: .aligned)
+            if tag?.classification == .echoOnly { sawEchoOnly = true }
             #expect(block.reference == expected.reference)
             #expect(block.raw == expected.raw)
             #expect(block.cleaned == expected.cleaned)
         }
+        #expect(sawEchoOnly)
     }
 
     private func feed(

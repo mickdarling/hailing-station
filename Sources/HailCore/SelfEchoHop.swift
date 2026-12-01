@@ -7,8 +7,9 @@ extension SelfEchoClassifier {
         // Placeholder thresholds and tracking for #1225. Calibrate on S0/S4 fixtures.
         let referenceFloorDBFS = -50.0
         let coherenceThreshold = 0.75
-        let nearEndThresholdDB = -15.0
-        let residualHeadroomDB = 6.0
+        let nearEndThresholdDB = -25.0
+        let echoOnlyFloorCeilingDBFS = -60.0
+        let residualHeadroomDB = 3.0
         let bootstrapCoherence = 0.90
         let minimumNoiseFloorDBFS = -96.0
         let maximumNoiseFloorDBFS = -50.0
