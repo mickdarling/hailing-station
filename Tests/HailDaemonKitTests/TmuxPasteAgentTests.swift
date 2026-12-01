@@ -12,7 +12,8 @@ struct TmuxPasteAgentTests {
             try policy.allow("tmux:target", binding: pane.binding, tier: .open)
             let targetPolicy = TargetPolicyAuthority(store: InMemoryPolicyStore(policy))
             targetPolicy.update(policy)
-            let authority = targetPolicy.snapshot(for: "tmux:target").deliveryAuthority
+            let generation = targetPolicy.snapshot(for: "tmux:target")
+            let authority = RetainedDeliveryStages().composed(policy: generation)
             let framed = try PastedContent.frame(spoken: "summarise this", pasted: "x'; touch PWNED #\nsecond line")
             try await adapter.deliver(framed, to: "target", binding: pane.binding, authority: authority)
             let marker = String(framed.prefix { !$0.isWhitespace })
