@@ -1,0 +1,142 @@
+import HailCore
+import Testing
+
+struct SelfEchoClassifierTimelineTests {
+    private let fixture = SelfEchoFixture(mode: .frameCanceller)
+
+    @Test func disabledByDefault() {
+        let classifier = SelfEchoClassifier()
+        #expect(feed(classifier, hops: 0..<13).isEmpty)
+        #expect(classifier.finish() == nil)
+    }
+
+    @Test func resetsRestartWarmupOnCaptureClock() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        #expect(!feed(classifier, hops: 0..<11).isEmpty)
+        classifier.reset()
+
+        #expect(feed(classifier, hops: 11..<16).isEmpty)
+        let tags = feed(classifier, hops: 16..<21)
+        #expect(tags.first?.fromSample == 16 * fixture.hopSize)
+        #expect(tags.first?.toSample == 21 * fixture.hopSize)
+    }
+
+    @Test func modeAndFormatChangeRestartsWarmup() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        #expect(!feed(classifier, hops: 0..<10).isEmpty)
+        let changed = SelfEchoFixture(mode: .voiceProcessing)
+        var tags: [SelfEchoTag] = []
+        for hop in 30..<40 {
+            let block = changed.block(hop, hop < 32 ? .silence : .echo)
+            let tag = classifier.classify(replyID: "route", reference: block.reference,
+                                          route: block.route, alignment: .aligned)
+            if hop < 35 { #expect(tag == nil) }
+            if let tag { tags.append(tag) }
+        }
+        #expect(tags.first?.fromSample == 35 * changed.hopSize)
+    }
+
+    @Test(arguments: [SelfEchoClassifier.Alignment.masked, .uncertain])
+    func maskedOrUncertainHopsAndTheirAnalysisWindowsMakeNoClaim(alignment: SelfEchoClassifier.Alignment) {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        let gap = 8..<11
+        var tags = (0..<17).compactMap { hop in
+            let block = fixture.block(hop, hop < 2 ? .silence : .echo)
+            return classifier.classify(replyID: "reply", reference: block.reference, route: block.route,
+                                       alignment: gap.contains(hop) ? alignment : .aligned)
+        }
+        if let tail = classifier.finish() { tags.append(tail) }
+        #expect(tags.contains { $0.toSample == 8 * fixture.hopSize })
+        #expect(tags.contains { $0.fromSample == 12 * fixture.hopSize })
+        #expect(tags.allSatisfy { $0.toSample <= 8 * fixture.hopSize || $0.fromSample >= 12 * fixture.hopSize })
+    }
+
+    @Test func mergesAdjacentSameClassInSpansUpToFiveHops() {
+        let tags = fixture.run(count: 18) { $0 < 2 ? .silence : .echo }
+        #expect(tags.map(\.fromSample) == [5, 10, 15].map { Int64($0) * fixture.hopSize })
+        #expect(tags.map(\.toSample) == [10, 15, 18].map { Int64($0) * fixture.hopSize })
+        #expect(tags.allSatisfy { $0.classification == .echoOnly })
+    }
+
+    @Test func neverExceedsTenTagsPerCaptureClockSecondWhenSpansCannotMerge() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        var tags = feed(classifier, hops: 0..<35, distinctReplies: true)
+        if let tail = classifier.finish() { tags.append(tail) }
+        #expect(tags.count == 30)
+        #expect(tags.allSatisfy { $0.toSample - $0.fromSample == fixture.hopSize })
+        let second = fixture.hopSize * 10
+        for index in 10..<tags.count {
+            #expect(tags[index].fromSample - tags[index - 10].fromSample >= second)
+        }
+    }
+
+    @Test func fractionalSourceHopsUseCapturePositionsAndRespectTheSpanLimit() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        let rate = 11_025
+        let format = EchoPCMFormat(sampleRate: rate, channels: 1)
+        let tags = (0..<18).compactMap { hop in
+            let from = hop * rate / 10
+            let to = (hop + 1) * rate / 10
+            let block = EchoPCMFrame(format: format, startSample: Int64(from),
+                                     samples: Array(repeating: 1_000, count: to - from))
+            return classifier.classify(replyID: "reply", reference: block,
+                                       route: .frameCanceller(raw: block, readyResidual: nil), alignment: .aligned)
+        }
+        #expect(tags.first?.fromSample == Int64((rate + 1) / 2))
+        #expect(tags.allSatisfy { $0.toSample - $0.fromSample <= rate / 2 })
+        #expect(classifier.finish()?.toSample == Int64(18 * rate / 10))
+    }
+
+    @Test func classificationLeavesAllPCMInputsIdentical() {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        for hop in 0..<11 {
+            let content: SelfEchoFixture.Content = hop < 2 ? .silence : .echo
+            let block = fixture.block(hop, content)
+            let expected = fixture.block(hop, content)
+            _ = classifier.classify(replyID: "reply", reference: block.reference,
+                                    route: block.route, alignment: .aligned)
+            #expect(block.reference == expected.reference)
+            #expect(block.raw == expected.raw)
+            #expect(block.cleaned == expected.cleaned)
+        }
+    }
+
+    private func feed(
+        _ classifier: SelfEchoClassifier, hops: Range<Int>, distinctReplies: Bool = false
+    ) -> [SelfEchoTag] {
+        hops.compactMap { hop in
+            let block = fixture.block(hop, hop < 2 ? .silence : .echo)
+            return classifier.classify(replyID: distinctReplies ? "reply_\(hop)" : "repeat",
+                                       reference: block.reference, route: block.route, alignment: .aligned)
+        }
+    }
+}
+
+struct SelfEchoTagTests {
+    @Test(arguments: ["", "white space", "slash/value", "é", String(repeating: "a", count: 65)])
+    func rejectsInvalidReplyID(_ id: String) {
+        #expect(SelfEchoTag(replyID: id, fromSample: 0, toSample: 1, classification: .echoOnly,
+                            confidence: nil) == nil)
+    }
+
+    @Test(arguments: [(Int64(-1), Int64(1)), (4, 4), (4, 3), (0, -1)])
+    func rejectsInvalidCaptureSpan(from: Int64, to: Int64) {
+        #expect(SelfEchoTag(replyID: "reply", fromSample: from, toSample: to, classification: .mixed,
+                            confidence: nil) == nil)
+    }
+
+    @Test func acceptsBoundedASCIITokenAndQuantizesConfidence() throws {
+        let reply = String(repeating: "aZ0_", count: 15) + "z9_-"
+        let tag = try #require(SelfEchoTag(replyID: reply, fromSample: 0, toSample: 1, classification: .echoOnly,
+                                            confidence: 0.626))
+        #expect(tag.replyID == reply)
+        #expect(tag.classification.rawValue == "echo_only")
+        #expect(tag.confidence == 0.65)
+    }
+
+    @Test(arguments: [-0.1, 1.1, Double.nan, .infinity])
+    func rejectsInvalidConfidence(_ confidence: Double) {
+        #expect(SelfEchoTag(replyID: "reply", fromSample: 0, toSample: 1, classification: .mixed,
+                            confidence: confidence) == nil)
+    }
+}

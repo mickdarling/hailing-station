@@ -1,0 +1,141 @@
+import Foundation
+import HailCore
+
+struct SelfEchoFixture {
+    enum Mode: CaseIterable {
+        case frameCanceller, voiceProcessing
+
+        var format: EchoPCMFormat {
+            switch self {
+            case .frameCanceller: EchoPCMFormat(sampleRate: 48_000, channels: 2)
+            case .voiceProcessing: EchoPCMFormat(sampleRate: 16_000, channels: 1)
+            }
+        }
+    }
+
+    enum Content {
+        case silence, echo, nearEnd(Double)
+
+        var referenceActive: Bool {
+            if case .silence = self { return false }
+            return true
+        }
+    }
+
+    struct Block {
+        let reference: EchoPCMFrame
+        let raw: EchoPCMFrame
+        let cleaned: EchoPCMFrame
+        let mode: Mode
+
+        var route: SelfEchoClassifier.Route {
+            switch mode {
+            case .frameCanceller: .frameCanceller(raw: raw, readyResidual: cleaned)
+            case .voiceProcessing: .voiceProcessing(cleaned: cleaned)
+            }
+        }
+    }
+
+    private static let analysisHop = 1_600
+    private static let render = (0..<512).map { sample in
+        // A repeatable broadband excitation with energy in every coherence bin.
+        (6...135).reduce(0.0) { sum, bin in
+            let phase = Double(bin * bin) * .pi / 130
+            return sum + 850 * sin(2 * .pi * Double(bin * sample) / 512 + phase)
+        }
+    }
+    private static let echo = render.indices.map { sample in
+        // Three taps, the longest delayed by half a millisecond.
+        0.67 * render[sample] + 0.15 * render[(sample + 509) % 512] - 0.075 * render[(sample + 504) % 512]
+    }
+
+    let mode: Mode
+    var hopSize: Int64 { Int64(mode.format.sampleRate / 10) }
+
+    func block(_ hop: Int, _ content: Content) -> Block {
+        let start = hop * Self.analysisHop
+        let positions = start..<(start + Self.analysisHop)
+        let render = positions.map { content.referenceActive ? Self.render[$0 % 512] : 0 }
+        let echo = positions.map { content.referenceActive ? Self.echo[$0 % 512] : 0 }
+        let ambient = positions.map {
+            let time = Double($0) / 16_000
+            return sin(2 * .pi * 6_000 * time) + 0.5 * sin(2 * .pi * 6_500 * time)
+        }
+        let echoRMS = Self.rms(echo)
+        let vpioGain = 0.125
+        let vpioEchoRMS = echoRMS * vpioGain
+        let quietRMS = Self.rms(Self.echo) * vpioGain * 1.12
+        // Simulate a VPIO route whose residual echo sits at the tracked quiet floor.
+        // Distinct spectral support keeps the low noise independent of the speech-like signal.
+        let cleanedNoiseRMS = content.referenceActive ? vpioEchoRMS * sqrt(0.0295) : quietRMS
+        let rawSpeech = speech(content, positions: positions, echoRMS: echoRMS)
+        let frameNoise = Self.scaled(ambient, toRMS: 3)
+        let vpioNoise = Self.scaled(ambient, toRMS: cleanedNoiseRMS)
+        let raw = echo.indices.map { echo[$0] + rawSpeech[$0] + frameNoise[$0] }
+        let cleaned: [Double]
+        switch mode {
+        case .frameCanceller:
+            cleaned = echo.indices.map { rawSpeech[$0] + frameNoise[$0] }
+        case .voiceProcessing:
+            cleaned = echo.indices.map { (echo[$0] + rawSpeech[$0]) * vpioGain + vpioNoise[$0] }
+        }
+        return Block(reference: frame(render, hop: hop), raw: frame(raw, hop: hop),
+                     cleaned: frame(cleaned, hop: hop), mode: mode)
+    }
+
+    func run(count: Int, content: (Int) -> Content) -> [SelfEchoTag] {
+        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+        var tags = (0..<count).compactMap { hop in
+            let kind = content(hop)
+            let block = block(hop, kind)
+            return classifier.classify(replyID: kind.referenceActive ? "reply_1" : nil,
+                                       reference: block.reference, route: block.route, alignment: .aligned)
+        }
+        if let final = classifier.finish() { tags.append(final) }
+        return tags
+    }
+
+    private func speech(_ content: Content, positions: Range<Int>, echoRMS: Double) -> [Double] {
+        guard case .nearEnd(let ratioDB) = content else { return Array(repeating: 0, count: positions.count) }
+        let source = positions.map { sample in
+            let time = Double(sample) / 16_000
+            let phase = 2 * .pi * 179 * time + 0.7 * sin(2 * .pi * 3 * time)
+            let envelope = 0.85 + 0.15 * sin(2 * .pi * 7 * time)
+            let harmonics = (1...8).reduce(0.0) { sum, harmonic in
+                sum + sin(Double(harmonic) * phase + 0.27 * Double(harmonic)) / sqrt(Double(harmonic))
+            }
+            return envelope * harmonics
+        }
+        return Self.scaled(source, toRMS: echoRMS * pow(10, ratioDB / 20))
+    }
+
+    private func frame(_ samples: [Double], hop: Int) -> EchoPCMFrame {
+        let format = mode.format
+        var interleaved: [Int16] = []
+        interleaved.reserveCapacity(Int(hopSize) * format.channels)
+        for sample in samples {
+            let value = Int16(clamping: Int(sample.rounded()))
+            switch mode {
+            case .frameCanceller:
+                // Each analysis sample occupies three source samples. A stereo side signal
+                // cancels on downmix, leaving the mono fixture at the original amplitude.
+                for _ in 0..<3 {
+                    interleaved.append(Int16(clamping: Int(value) + 13))
+                    interleaved.append(Int16(clamping: Int(value) - 13))
+                }
+            case .voiceProcessing:
+                interleaved.append(value)
+            }
+        }
+        return EchoPCMFrame(format: format, startSample: Int64(hop) * hopSize, samples: interleaved)
+    }
+
+    private static func rms(_ samples: [Double]) -> Double {
+        sqrt(samples.reduce(0.0) { $0 + $1 * $1 } / Double(samples.count))
+    }
+
+    private static func scaled(_ samples: [Double], toRMS target: Double) -> [Double] {
+        let scale = target / rms(samples)
+        return samples.map { $0 * scale }
+    }
+}
