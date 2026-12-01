@@ -5,9 +5,64 @@ import Testing
 /// Framed paste and Enter against a scratch tmux server with synthetic input.
 @Suite(.enabled(if: TmuxProbe.available), .serialized, .timeLimit(.minutes(1)))
 struct TmuxPasteAgentTests {
-    // #1535, owner direction 2026-11-30: a paste reaches an allowed pane regardless of its foreground command.
-    @Test(arguments: ["claude", "agy", "cat", "sh"])
+    @Test(arguments: ["claude", "agy", "cat", "python3", "node", "vim", "some-tui", "bashtop", "zshell-helper"])
     func framedPasteSubmitsToAnAllowedPane(foreground: String) async throws {
+        try await withPane(foreground) { adapter, pane in
+            var policy = Policy()
+            try policy.allow("tmux:target", binding: pane.binding, tier: .open)
+            let targetPolicy = TargetPolicyAuthority(store: InMemoryPolicyStore(policy))
+            targetPolicy.update(policy)
+            let authority = targetPolicy.snapshot(for: "tmux:target").deliveryAuthority
+            let framed = try PastedContent.frame(spoken: "summarise this", pasted: "x'; touch PWNED #\nsecond line")
+            try await adapter.deliver(framed, to: "target", binding: pane.binding, authority: authority)
+            let marker = String(framed.prefix { !$0.isWhitespace })
+            #expect(try await eventually {
+                let screen = try await adapter.capture("target")
+                // The terminal echoes once, and the foreground program echoes again after Enter.
+                return PastedContentTests.occurrences(of: marker, in: screen) == 2
+            })
+            if foreground == "cat" {
+                try await adapter.deliver("echo still-usable", to: "target", binding: pane.binding)
+                #expect(try await eventually { try await adapter.capture("target").contains("still-usable") })
+            }
+        }
+    }
+
+    // #1535, owner ruling live-98 (Option B): raw shells refuse framed paste and its Enter.
+    @Test(arguments: ["zsh", "bash", "sh", "fish", "dash", "-zsh", "-bash", "-sh", "-fish", "-dash"])
+    func framedPasteAndEnterRefuseRawShellsWithoutWriting(foreground: String) async throws {
+        try await withPane(foreground) { adapter, pane in
+            let before = try #require(await adapter.observePane(pane.paneID))
+            let framed = try PastedContent.frame(spoken: "summarise this", pasted: "synthetic notes")
+            let refusal = AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
+            await #expect(throws: refusal) {
+                try await adapter.deliver(framed, to: "target", binding: pane.binding)
+            }
+            #expect(await adapter.observePane(pane.paneID) == before)
+            #expect(await adapter.lastTails[pane.paneID] == nil)
+            try await expectEnterRefused(adapter, pane: pane, framed: framed, refusal: refusal)
+            #expect(await adapter.observePane(pane.paneID) == before)
+        }
+    }
+
+    private func expectEnterRefused(
+        _ adapter: TmuxAdapter, pane: TmuxAdapter.Session, framed: String, refusal: AdapterError
+    ) async throws {
+        // Isolate Enter with a previously admitted submission and leave the shell's input untouched.
+        let control = TmuxDeliveryControl(target: "target", authority: nil)
+        let ticket = await TmuxSubmissionTicket(
+            delivery: control.id, executable: adapter.tmuxPath, base: TmuxAdapter.baseArguments(socket: adapter.socket),
+            session: pane, buffer: "synthetic-buffer", payload: framed
+        )
+        try control.prepare(ticket)
+        try ticket.admit {}
+        await #expect(throws: refusal) { try await adapter.pressEnter(pane, control: control) }
+        #expect(!control.didEnter)
+    }
+
+    private func withPane(
+        _ foreground: String, exercise: (TmuxAdapter, TmuxAdapter.Session) async throws -> Void
+    ) async throws {
         let socket = "hail-paste-\(UUID().uuidString)"
         let runner = ProcessCommandRunner()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hail-paste-\(UUID().uuidString)")
@@ -16,12 +71,14 @@ struct TmuxPasteAgentTests {
         let command = try await executable(foreground, in: directory, runner: runner)
         let created = try await runner.run(
             "tmux", ["-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "target",
-                     "-x", "200", "-y", "50", command]
+                     "-x", "200", "-y", "50"] + command
         )
         try #require(created.exitCode == 0, "\(created.errorText)")
         var failure: (any Error)?
         do {
-            try await exercise(foreground, runner: runner, socket: socket)
+            let adapter = TmuxAdapter(runner: runner, socket: socket, pollInterval: nil)
+            try await waitForForeground(foreground, adapter: adapter)
+            try await exercise(adapter, adapter.verified("target", binding: nil))
         } catch {
             failure = error
         }
@@ -32,8 +89,11 @@ struct TmuxPasteAgentTests {
 
     private func executable(
         _ foreground: String, in directory: URL, runner: ProcessCommandRunner
-    ) async throws -> String {
-        if foreground == "cat" || foreground == "sh" { return "/bin/\(foreground)" }
+    ) async throws -> [String] {
+        if foreground == "sh" {
+            return ["/usr/bin/env", "ENV=/dev/null", "PS1=hail-scratch> ", "/bin/sh", "-i"]
+        }
+        if foreground == "cat" { return ["/bin/cat"] }
         // Compile the echo fixture under the requested name so tmux reports it as the foreground command.
         let path = directory.appendingPathComponent(foreground).path
         let source = directory.appendingPathComponent("echo.c")
@@ -41,7 +101,7 @@ struct TmuxPasteAgentTests {
             .write(to: source, atomically: true, encoding: .utf8)
         let built = try await runner.run("/usr/bin/cc", ["-o", path, source.path])
         try #require(built.exitCode == 0, "\(built.errorText)")
-        return path
+        return [path, "synthetic-echo"]
     }
 
     /// Polls to a 10 s deadline instead of sleeping a fixed time, so a loaded runner is not a failure (#208).
@@ -54,39 +114,28 @@ struct TmuxPasteAgentTests {
         return try await condition()
     }
 
-    private func exercise(_ foreground: String, runner: ProcessCommandRunner, socket: String) async throws {
+    private func waitForForeground(_ foreground: String, adapter: TmuxAdapter) async throws {
         // macOS's /bin/sh may report as `sh` or as the shell it runs (`bash`).
-        let commands = foreground == "sh" ? ["sh", "bash"] : [foreground]
-        let look = ["-L", socket, "display-message", "-p", "-t", "target", "#{pane_current_command}"]
+        let normalized = String(foreground.dropFirst(foreground.hasPrefix("-") ? 1 : 0))
+        let commands = foreground == "sh" ? ["sh", "bash"] : [foreground, normalized]
+        let format = "#{pane_current_command}"
         let running = try await eventually {
-            let result = try await runner.run("tmux", look)
+            let result = try await adapter.tmux(["display-message", "-p", "-t", "target", format],
+                                                failure: AdapterError.deliveryFailed)
             return commands.contains(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         try #require(running, "expected one of \(commands)")
-        let adapter = TmuxAdapter(runner: runner, socket: socket, pollInterval: nil)
-        let binding = try #require(try await adapter.listTargets().first { $0.name == "target" }?.binding)
-        var policy = Policy()
-        try policy.allow("tmux:target", binding: binding, tier: .open)
-        let targetPolicy = TargetPolicyAuthority(store: InMemoryPolicyStore(policy))
-        targetPolicy.update(policy)
-        let authority = targetPolicy.snapshot(for: "tmux:target").deliveryAuthority
-        let framed = try PastedContent.frame(spoken: "summarise this", pasted: "x'; touch PWNED #\nsecond line")
-        try await adapter.deliver(framed, to: "target", binding: binding, authority: authority)
-        let marker = String(framed.prefix { !$0.isWhitespace })
-        #expect(try await eventually {
-            let screen = try await adapter.capture("target")
-            if foreground == "sh" {
-                // The generated begin marker is an inert, nonexistent command. Its diagnostic proves Enter arrived.
-                return screen.split(whereSeparator: \.isNewline).contains {
-                    $0.contains(marker) && $0.hasSuffix("not found")
-                }
+        if foreground == "sh" {
+            try #require(try await eventually { try await adapter.capture("target").contains("hail-scratch>") })
+        }
+        if foreground.hasPrefix("-") {
+            // Some tmux versions strip the dash themselves. Exercise the literal reported form as well.
+            for (reported, match) in [(foreground, "1"), ("-" + foreground, "0")] {
+                let literal = TmuxSubmissionTicket.isRawShellFormat.replacingOccurrences(of: format, with: reported)
+                let result = try await adapter.tmux(["display-message", "-p", "-t", "target", literal],
+                                                    failure: AdapterError.deliveryFailed)
+                #expect(result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == match)
             }
-            // The terminal echoes the paste once. The foreground program echoes it again after the Enter.
-            return PastedContentTests.occurrences(of: marker, in: screen) == 2
-        })
-        if foreground == "cat" {
-            try await adapter.deliver("echo still-usable", to: "target", binding: binding)
-            #expect(try await eventually { try await adapter.capture("target").contains("still-usable") })
         }
     }
 }

@@ -40,7 +40,7 @@ import Testing
         #expect(!rig.log.all.contains { $0.event == "tmux_input_pending" })
     }
 
-    // #1535, owner direction 2026-11-30: the refusal fixture uses a launch failure to exercise the same accounting.
+    // The synthetic pane changes to a shell before the first Enter or its retry.
     @Test(arguments: [false, true])
     func retirementDuringDefinitiveEnterRefusalTracksPriorEnter(retry: Bool) async throws {
         let rig = try await TmuxAuthorityRig.make(.enterRefusal)
@@ -57,7 +57,7 @@ import Testing
             try await rig.runner.gate.finish(sending)
         } throws: { error in
             if retry { return (error as? PolicyRetiredDelivery) == .possiblySubmitted }
-            return (error as? AdapterError) == .deliveryFailed(AuthorityTmuxRunner.enterRefusal)
+            return (error as? AdapterError) == .deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         #expect(rig.runner.pasted == [text])
         #expect(rig.runner.input == text + (retry ? "\n  " : ""))

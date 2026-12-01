@@ -46,15 +46,17 @@ final class AuthorityTmuxRunner: GuardedCommandRunner {
 
     func run(_ executable: String, _ arguments: [String], launch: CommandLaunch) async throws -> CommandResult {
         let argv = arguments.first == "-L" ? Array(arguments.dropFirst(2)) : arguments
-        if shouldRefuseEnter(argv) {
-            await Task(executorPreference: gate.executor) { self.gate.suspend() }.value
-            try launch.perform { throw AdapterError.deliveryFailed(Self.enterRefusal) }
-        }
+        let framed = argv.first == "if-shell" && argv.count == 7
+        let command = framed ? argv[6].components(separatedBy: " ") : argv
         var reply = (CommandResult(exitCode: 0, stdout: ""), false)
         try launch.perform {
             reply = state.withLock { state -> (CommandResult, Bool) in
                 state.calls.append(argv)
-                let response = respond(argv, state: &state)
+                if framed, shouldRefuseEnter(command, state: state) {
+                    let marker = argv[5].components(separatedBy: " ").last ?? ""
+                    return (CommandResult(exitCode: 0, stdout: marker), true)
+                }
+                let response = respond(command, state: &state)
                 let ordinal = state.pasted.count + ([Checkpoint.fill, .prePaste].contains(checkpoint) ? 1 : 0)
                 let pause = response.1 && !state.stopped && ordinal >= delivery
                 if pause { state.stopped = true }
@@ -67,11 +69,9 @@ final class AuthorityTmuxRunner: GuardedCommandRunner {
         return reply.0
     }
 
-    static let enterRefusal = "synthetic Enter launch failure"
-
-    private func shouldRefuseEnter(_ argv: [String]) -> Bool {
-        guard checkpoint == .enterRefusal, argv.first == "send-keys", argv.last == "Enter" else { return false }
-        return state.withLock { !$0.retry || $0.entered > 0 }
+    private func shouldRefuseEnter(_ argv: [String], state: State) -> Bool {
+        checkpoint == .enterRefusal && argv.first == "send-keys" && argv.last == "Enter"
+            && (!state.retry || state.entered > 0)
     }
 
     private func respond(_ arguments: [String], state: inout State) -> (CommandResult, Bool) {

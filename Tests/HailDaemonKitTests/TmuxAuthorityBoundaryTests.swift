@@ -78,7 +78,8 @@ import Testing
         #expect(rig.runner.enters == 1)
         let keys = rig.runner.calls.filter { $0.joined(separator: " ").contains("send-keys") }
         #expect(keys.count == 1)
-        let expected = ["send-keys", "-t", "%2", "Enter"]
+        let expected = ["if-shell", "-F", "-t", "%2", TmuxSubmissionTicket.isRawShellFormat,
+                        "display-message -p \(TmuxSubmissionTicket.shellRefusalMarker)", "send-keys -t %2 Enter"]
         #expect(keys.only == expected)
         #expect(rig.runner.input.isEmpty)
         #expect(!rig.log.all.contains { $0.event == "tmux_policy_retired_unsent" })

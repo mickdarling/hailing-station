@@ -71,6 +71,8 @@ final class SlowTmuxCommandFixture: Sendable {
     root="${0%/*}"
     echo launch >> "$root/launches"
     if [ "${1:-}" = '-L' ]; then shift 2; fi
+    # The synthetic pane runs Codex and takes the false branch of the raw shell check.
+    if [ "$1" = if-shell ]; then set -- $7; fi
     case "$1" in
       warm-up) ;;
       list-sessions)

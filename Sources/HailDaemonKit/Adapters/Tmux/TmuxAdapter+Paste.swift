@@ -204,6 +204,10 @@ final class DeliveryAbandonment: Sendable {
 
 /// A fixed command pair and a bounded completion budget for one delivery and one buffer.
 final class TmuxSubmissionTicket: Sendable {
+    // A login shell can be reported with a leading dash.
+    static let isRawShellFormat = "#{m/r:^[-]?(zsh|bash|sh|fish|dash)$,#{pane_current_command}}"
+    static let shellRefusalMarker = "hail-framed-shell-refused"
+
     let delivery: UUID
     let executable: String
     let base: [String]
@@ -213,6 +217,7 @@ final class TmuxSubmissionTicket: Sendable {
     let payload: String
     let paste: [String]
     let enter: [String]
+    let framed: Bool
     private struct State { var admitted = false; var enters = 0 }
     private let state = Mutex(State())
 
@@ -227,8 +232,17 @@ final class TmuxSubmissionTicket: Sendable {
         binding = session.binding
         self.buffer = buffer
         self.payload = payload
-        paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
-        enter = ["send-keys", "-t", pane, "Enter"]
+        framed = payload.hasPrefix(PastedContent.begin(""))
+        if framed {
+            // The tmux server checks the foreground command in the same command as each write.
+            let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat,
+                         "display-message -p \(Self.shellRefusalMarker)"]
+            paste = probe + ["paste-buffer -p -d -b \(buffer) -t \(pane)"]
+            enter = probe + ["send-keys -t \(pane) Enter"]
+        } else {
+            paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
+            enter = ["send-keys", "-t", pane, "Enter"]
+        }
     }
 
     func admit(_ operation: () throws -> Void) throws {
@@ -280,6 +294,9 @@ extension TmuxAdapter {
             if launch.evidence == .possiblyExecuted { pasting() }
             throw error
         }
+        if ticket.framed, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
+            throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
+        }
         pasting()
         guard result.exitCode == 0 else { throw AdapterError.deliveryFailed(result.errorText) }
     }
@@ -298,6 +315,9 @@ extension TmuxAdapter {
         } catch {
             if launch.evidence == .possiblyExecuted { control.enterAttempted() }
             throw error
+        }
+        if ticket.framed, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
+            throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         control.enterAttempted()
         guard result.exitCode == 0 else { throw AdapterError.deliveryFailed(result.errorText) }

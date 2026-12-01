@@ -53,7 +53,7 @@ import Testing
         #expect(await harness.keys.isEmpty)
     }
 
-    // #1535, owner direction 2026-11-30: valid authority admits framed paste and Enter without a command gate.
+    // Valid authority admits framed paste and Enter when the foreground command is allowed by the shell check.
     @Test func currentAuthorityAdmitsFramedPasteAndEnter() async throws {
         let rig = try await TmuxAuthorityRig.make()
         let text = try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
@@ -61,13 +61,16 @@ import Testing
         try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
         #expect(rig.runner.pasted == [text])
         #expect(rig.runner.enters == 1)
-        let paste = try #require(rig.runner.calls.first { $0.first == "paste-buffer" })
-        let buffer = try #require(paste.dropFirst(4).first)
-        #expect(paste == ["paste-buffer", "-p", "-d", "-b", buffer, "-t", "%2"])
-        #expect(rig.runner.calls.filter { $0.first == "send-keys" } == [["send-keys", "-t", "%2", "Enter"]])
-        #expect(!rig.runner.calls.contains { $0.first == "if-shell" })
+        let buffer = try #require(rig.runner.calls.first { $0.first == "set-buffer" }?[2])
+        let probe = ["if-shell", "-F", "-t", "%2", TmuxSubmissionTicket.isRawShellFormat,
+                     "display-message -p \(TmuxSubmissionTicket.shellRefusalMarker)"]
+        let writes = rig.runner.calls.filter { $0.first == "if-shell" }
+        #expect(writes == [probe + ["paste-buffer -p -d -b \(buffer) -t %2"], probe + ["send-keys -t %2 Enter"]])
+        #expect(!rig.runner.calls.contains { $0.first == "paste-buffer" || $0.first == "send-keys" })
         try await rig.send()
         #expect(rig.runner.enters == 2)
+        #expect(rig.runner.calls.filter { $0.first == "send-keys" } == [["send-keys", "-t", "%2", "Enter"]])
+        #expect(rig.runner.calls.filter { $0.first == "if-shell" } == writes)
     }
 
     @Test func unchangedAuthorityDeliversEverySanitizedLine() async throws {

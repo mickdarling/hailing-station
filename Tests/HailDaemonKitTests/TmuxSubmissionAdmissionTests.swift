@@ -54,7 +54,7 @@ import Testing
         let gate = RecipientPublicationGate(timeout: .seconds(15))
         defer { gate.release(); fixture.release() }
         let runner = ProcessCommandRunner(beforeLaunch: { arguments in
-            if arguments.first == "paste-buffer" || arguments.dropFirst(2).first == "paste-buffer" {
+            if arguments.contains("paste-buffer") || arguments.last?.hasPrefix("paste-buffer ") == true {
                 _ = gate.block(onDedicatedQueue: true)
             }
         })
