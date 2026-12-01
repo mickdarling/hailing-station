@@ -129,15 +129,16 @@ struct SnapshotPeer {
     let hello: HelloInfo
     let modes: [FramePayload]
 
-    init(_ rig: RestoreRig, capable: Bool = true) async throws {
+    init(_ rig: RestoreRig, capable: Bool = true, deviceID: UUID? = nil, kind: String = "phone",
+         capabilities: [String] = []) async throws {
         let before = await RestoreRig.connections(of: rig.env.listener)
         (session, socket) = try recipientSocket(port: rig.env.port)
         let transportSession = session
         var completed = false
         defer { if !completed { transportSession.invalidateAndCancel() } }
         try await recipientSocketSend(sessionFrame(payload: .control(.hello(HelloInfo(
-            versions: [1], capabilities: capable ? [ModeSnapshot.capability] : [], deviceName: "synthetic",
-            deviceKind: "phone"
+            versions: [1], capabilities: (capable ? [ModeSnapshot.capability] : []) + capabilities,
+            deviceName: "synthetic", deviceKind: kind, deviceID: deviceID
         )))), on: socket)
         let first = try await receiveFrame(on: socket, step: "snapshot hello")
         guard case .control(.hello(let hello)) = first.payload else {

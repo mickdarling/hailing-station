@@ -23,7 +23,8 @@ extension HostConnection {
                                RequestRefusals.capability, HeardTurns.capability, ReplySegments.capability,
                                DuckMode.capability, SessionUpdateCard.capability, SessionUpdateCard.audioCapability],
                 // The device's class only (#366), so a host can say "moved to iPad"; never its name.
-                deviceName: deviceName, deviceKind: AmbientHandoff.localDeviceKind
+                deviceName: deviceName, deviceKind: AmbientHandoff.localDeviceKind,
+                deviceID: TerminalInstallIdentity.current
             )),
             generation: token
         )
