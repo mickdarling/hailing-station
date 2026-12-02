@@ -107,34 +107,6 @@ public enum AdapterInputShape: Sendable, Equatable {
 public enum AdapterInputShapeError: Error, Sendable, Equatable {
     case contextRequired, singleLineRequired
 }
-/// Retained authority for one guarded dispatch, never a fresh grant.
-/// Validation and operation-bearing delivery admission are separate capabilities. Admission is ordered
-/// against retirement; check-only authority takes short locks only and performs no policy I/O.
-/// Guarded-delivery adapters check authority immediately before each target side effect.
-/// CheckedHandoffDelivering explicitly opts into a handoff-only check. Adapters supporting neither
-/// guarded delivery contract must refuse guarded delivery.
-public struct DeliveryAuthority: Sendable {
-    private let check: @Sendable () throws -> Void
-    private let admission: DeliveryAdmission?
-    init(check: @escaping @Sendable () throws -> Void) { self.check = check; admission = nil }
-    init(admission: DeliveryAdmission) {
-        check = { try admission.validate() }
-        self.admission = admission
-    }
-    /// Operation-bearing authority validates without committing cancellation or an attempt.
-    /// Check-only authority preserves its existing handoff check.
-    public func requireCurrent() throws { try check() }
-    public var supportsAdmission: Bool { admission != nil }
-    /// Operation-bearing delivery admission is ordered against retirement. The operation is synchronous
-    /// and nonescaping; it must not suspend, wait for completion, retire or reacquire any authority gate.
-    /// Check-only authority, including authority used by CheckedHandoffDelivering, fails closed here.
-    /// An error does not prove the operation did not run. Callers rely on the attempt/cancellation
-    /// record and never retry on error.
-    public func admit<Value>(_ operation: () throws -> Value) throws -> Value {
-        guard let admission else { throw DeliveryAdmissionError.unsupported }
-        return try admission.admit(operation)
-    }
-}
 /// The adapter interface (#10 item 2). Implementations are actors or otherwise `Sendable`; every call is
 /// async because adapters shell out, poll, or talk to another process. `events` is optional: the default
 /// is an already-finished stream, so the registry can treat every adapter alike.

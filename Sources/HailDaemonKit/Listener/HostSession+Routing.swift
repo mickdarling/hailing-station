@@ -419,22 +419,19 @@ extension HostSession {
     private func send(
         _ input: borrowing AuthorizedInput, owner: HostReplyOwnership?, origin: DeliveryOrigin
     ) async throws -> SendOutcome {
-        let (text, device) = (input.text, input.device)
+        let (text, device, classification) = (input.text, input.device, input.classification)
         let expectedBinding = owner?.context.binding.sessionID ?? input.expectedBinding
         let policyGeneration = input.policyGeneration
         let finalAuthority = finalDeliveryAuthority(owner: owner, target: input.target)
         do {
-            // A framed paste (#608) gets the paste line cap; every other gate is the same.
-            return try await HailHost.$pastedIngress.withValue(input.carriesPaste) {
-                // Keep the authorization generation and exact binding across host preflight suspensions (#1028).
-                return try await TaskProgressWakeScope.$retained.withValue(finalAuthority) {
-                    try await host.sendAuthorized(
-                        text, policyGeneration: policyGeneration, from: device, expectedBinding: expectedBinding,
-                        context: owner.flatMap { $0.contextual ? $0.context : nil },
-                        confirmedHash: HeldSendScope.current.flatMap { $0.renewOnly ? nil : $0.entry.readBack.hash },
-                        origin: origin
-                    )
-                }
+            // Keep the authorization generation and exact binding across host preflight suspensions (#1028).
+            return try await TaskProgressWakeScope.$retained.withValue(finalAuthority) {
+                try await host.sendAuthorized(
+                    text, policyGeneration: policyGeneration, from: device, expectedBinding: expectedBinding,
+                    context: owner.flatMap { $0.contextual ? $0.context : nil },
+                    confirmedHash: HeldSendScope.current.flatMap { $0.renewOnly ? nil : $0.entry.readBack.hash },
+                    origin: origin, classification: classification
+                )
             }
         } catch {
             if let owner { dropUncommitted(owner.context.id) }

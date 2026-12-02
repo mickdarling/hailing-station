@@ -101,29 +101,31 @@ public actor TmuxAdapter: Adapter {
     }
 
     public func deliver(_ text: String, to target: String, binding: String?) async throws {
-        try await enqueueDelivery(text, to: target, binding: binding, authority: nil)
+        let control = TmuxDeliveryControl(target: target, directClassification: .ordinary)
+        try await enqueueDelivery(text, binding: binding, control: control)
     }
 
     public func deliver(
         _ text: String, to target: String, binding: String?, authority: DeliveryAuthority
     ) async throws {
         try authority.requireCurrent()
-        try await enqueueDelivery(text, to: target, binding: binding, authority: authority)
+        try await enqueueDelivery(text, binding: binding,
+                                  control: TmuxDeliveryControl(target: target, authority: authority))
     }
 
-    private func enqueueDelivery(
-        _ text: String, to target: String, binding: String?, authority: DeliveryAuthority?
+    func enqueueDelivery(
+        _ text: String, binding: String?, control: TmuxDeliveryControl
     ) async throws {
+        try control.requirePasteAuthority()
         guard !text.contains(where: \.isNewline) else {
             throw AdapterError.deliveryFailed("text contains a line break")
         }
         // A bare Enter would accept whatever prompt is pending in an agent's pane.
         guard text.contains(where: { !$0.isWhitespace }) else { throw AdapterError.deliveryFailed("empty text") }
         let previous = lastDelivery
-        let control = TmuxDeliveryControl(target: target, authority: authority)
         let delivery = Task<Void, any Error> {
             await previous?.value
-            try await self.performDelivery(text, to: target, binding: binding, control: control)
+            try await self.performDelivery(text, binding: binding, control: control)
         }
         lastDelivery = Task { _ = await delivery.result }
         // The caller's cancellation (a timed-out socket submission, #200) abandons a delivery not yet committed to
@@ -161,11 +163,11 @@ public actor TmuxAdapter: Adapter {
 
 extension TmuxAdapter {
     private func performDelivery(
-        _ text: String, to target: String, binding: String?, control: TmuxDeliveryControl
+        _ text: String, binding: String?, control: TmuxDeliveryControl
     ) async throws {
         // A delivery abandoned or retired while queued pastes nothing.
         try control.check()
-        let session = try await verified(target, binding: binding)
+        let session = try await verified(control.target, binding: binding)
         guard !tainted.contains(session.paneID) else {
             // Named, not generic (#894); clearing the pane by hand still needs a haild restart to lift the taint.
             evidence.inputPending(.tainted, in: session.paneID, seen: nil, own: lastTails[session.paneID])
@@ -174,7 +176,7 @@ extension TmuxAdapter {
         let tail = PayloadTail(text)
         let pending = [tail, lastTails[session.paneID]]
         let baseline = try await clearedBaseline(
-            session, target: target, pending: pending, abandoned: control.abandoned
+            session, target: control.target, pending: pending, abandoned: control.abandoned
         )
         var typed = false
         do {

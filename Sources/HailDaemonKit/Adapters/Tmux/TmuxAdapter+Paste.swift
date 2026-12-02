@@ -147,6 +147,7 @@ extension TmuxAdapter {
     func paste(
         _ text: String, into session: Session, control: TmuxDeliveryControl, pasting: () -> Void
     ) async throws -> PaneObservation? {
+        try control.requirePasteAuthority()
         let pending = [PayloadTail(text), lastTails[session.paneID]]
         let buffer = "hail-\(UUID().uuidString)"
         do {
@@ -217,23 +218,23 @@ final class TmuxSubmissionTicket: Sendable {
     let payload: String
     let paste: [String]
     let enter: [String]
-    let framed: Bool
+    let classification: DeliveryClassification
     private struct State { var admitted = false; var enters = 0 }
     private let state = Mutex(State())
 
     init(
-        delivery: UUID, executable: String, base: [String], session: TmuxAdapter.Session,
+        control: TmuxDeliveryControl, executable: String, base: [String], session: TmuxAdapter.Session,
         buffer: String, payload: String
     ) {
-        self.delivery = delivery
+        delivery = control.id
         self.executable = executable
         self.base = base
         pane = session.paneID
         binding = session.binding
         self.buffer = buffer
         self.payload = payload
-        framed = payload.hasPrefix(PastedContent.begin(""))
-        if framed {
+        classification = control.classification
+        if classification == .framedPaste {
             // The tmux server checks the foreground command in the same command as each write.
             let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat,
                          "display-message -p \(Self.shellRefusalMarker)"]
@@ -273,7 +274,7 @@ extension TmuxAdapter {
               session.paneID.hasPrefix("%"), session.paneID.dropFirst().allSatisfy(\.isNumber) else {
             throw AdapterError.deliveryFailed("unexpected tmux buffer or pane name")
         }
-        let ticket = TmuxSubmissionTicket(delivery: control.id, executable: tmuxPath,
+        let ticket = TmuxSubmissionTicket(control: control, executable: tmuxPath,
                                            base: Self.baseArguments(socket: socket),
                                            session: session, buffer: buffer, payload: text)
         try control.prepare(ticket)
@@ -294,7 +295,7 @@ extension TmuxAdapter {
             if launch.evidence == .possiblyExecuted { pasting() }
             throw error
         }
-        if ticket.framed, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
+        if ticket.classification == .framedPaste, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
             throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         pasting()
@@ -316,7 +317,7 @@ extension TmuxAdapter {
             if launch.evidence == .possiblyExecuted { control.enterAttempted() }
             throw error
         }
-        if ticket.framed, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
+        if ticket.classification == .framedPaste, result.stdout.contains(TmuxSubmissionTicket.shellRefusalMarker) {
             throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
         }
         control.enterAttempted()
@@ -348,18 +349,33 @@ final class TmuxDeliveryControl: Sendable {
     let id = UUID()
     let target: String
     let authority: DeliveryAuthority?
+    let classification: DeliveryClassification
     let abandoned = DeliveryAbandonment()
     private let ticket = Mutex<TmuxSubmissionTicket?>(nil)
     private let entered = Mutex(false)
     var didEnter: Bool { entered.withLock { $0 } }
     func enterAttempted() { entered.withLock { $0 = true } }
 
-    init(target: String, authority: DeliveryAuthority?) {
+    init(target: String, authority: DeliveryAuthority) {
         self.target = target
         self.authority = authority
+        classification = authority.classification
+    }
+
+    init(target: String, directClassification: DeliveryClassification) {
+        self.target = target
+        authority = nil
+        classification = directClassification
+    }
+
+    func requirePasteAuthority() throws {
+        guard classification != .framedPaste || authority?.supportsAdmission == true else {
+            throw AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)
+        }
     }
 
     func prepare(_ submission: TmuxSubmissionTicket) throws {
+        try requirePasteAuthority()
         try ticket.withLock {
             guard $0 == nil, submission.delivery == id else { throw DeliveryAdmissionError.invalidGate }
             $0 = submission

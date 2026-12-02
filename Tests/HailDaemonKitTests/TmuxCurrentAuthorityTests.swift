@@ -53,12 +53,13 @@ import Testing
         #expect(await harness.keys.isEmpty)
     }
 
-    // Valid authority admits framed paste and Enter when the foreground command is allowed by the shell check.
+    // #1544: valid framed-paste authority still admits paste and Enter in an allowed pane.
     @Test func currentAuthorityAdmitsFramedPasteAndEnter() async throws {
         let rig = try await TmuxAuthorityRig.make()
         let text = try PastedContent.frame(spoken: "synthetic input", pasted: "synthetic data")
         let adapter: any Adapter = rig.adapter
-        try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: rig.authority)
+        let authority = rig.deliveryAuthority(classification: .framedPaste)
+        try await adapter.deliver(text, to: "codex", binding: TmuxAuthorityRig.binding, authority: authority)
         #expect(rig.runner.pasted == [text])
         #expect(rig.runner.enters == 1)
         let buffer = try #require(rig.runner.calls.first { $0.first == "set-buffer" }?[2])

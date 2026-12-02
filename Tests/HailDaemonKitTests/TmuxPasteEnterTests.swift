@@ -38,6 +38,7 @@ struct TmuxPasteEnterTests {
         return try await condition()
     }
 
+    // #1544: the admitted framed-paste authority binds the later probe to the same pane.
     @Test(arguments: ["sh", "cat"] + TmuxPasteEchoFixture.additionalShells)
     func enterRechecksTheSamePaneAfterItsForegroundCommandChanges(_ foreground: String) async throws {
         let framed = try PastedContent.frame(spoken: "summarise this", pasted: "synthetic notes")
@@ -81,7 +82,8 @@ struct TmuxPasteEnterTests {
             return try await adapter.capture("leaves").contains("reader ready")
         })
         let pane = try await adapter.verified("leaves", binding: nil)
-        let control = TmuxDeliveryControl(target: "leaves", authority: nil)
+        let authority = try TmuxPasteEchoFixture.framedAuthority(for: pane)
+        let control = TmuxDeliveryControl(target: "leaves", authority: authority)
         _ = try await adapter.paste(framed, into: pane, control: control) {}
         let normalized = String(foreground.dropFirst(foreground.hasPrefix("-") ? 1 : 0))
         let commands = foreground == "sh" ? ["sh", "bash"] : [foreground, normalized]

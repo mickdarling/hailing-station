@@ -132,17 +132,17 @@ struct AuthorizedInput: ~Copyable, Sendable {
     let version: Int
     /// A caller's listing pin, not part of the authorized identity; a changed binding refuses, never follows.
     var expectedBinding: String?
-    /// True when `text` is a spoken request framed with a paste by `PastedContent` (#608): the host then applies the
-    /// paste line cap, and nothing else changes.
-    let carriesPaste: Bool
+    /// A framed paste is marked only after `PastedContent.frame` succeeds.
+    let classification: DeliveryClassification
+    var carriesPaste: Bool { classification == .framedPaste }
     let policyGeneration: TargetPolicyGeneration
 
     fileprivate init(
         text: String, policyGeneration: TargetPolicyGeneration, frame: Frame, device: String,
-        version: Int, carriesPaste: Bool = false
+        version: Int, classification: DeliveryClassification = .ordinary
     ) {
         self.text = text
-        self.carriesPaste = carriesPaste
+        self.classification = classification
         target = policyGeneration.target
         self.policyGeneration = policyGeneration
         utteranceID = frame.id
@@ -334,9 +334,10 @@ public actor HostSession {
         guard PastedContent.acceptsPaste(targetKind: kind) else { return .refusedPaste(PastedContent.agentOnlyRefusal) }
         do {
             let limit = PastedContent.maxFramedBytes(forTargetKind: kind)
+            let framed = try PastedContent.frame(spoken: spoken, pasted: pasted.text, limit: limit)
             return .input(AuthorizedInput(
-                text: try PastedContent.frame(spoken: spoken, pasted: pasted.text, limit: limit),
-                policyGeneration: policyGeneration, frame: frame, device: device, version: version, carriesPaste: true
+                text: framed, policyGeneration: policyGeneration, frame: frame, device: device, version: version,
+                classification: .framedPaste
             ))
         } catch {
             return .refusedPaste(PastedContent.refusal(error))
