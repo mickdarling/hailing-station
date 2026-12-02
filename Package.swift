@@ -24,6 +24,13 @@ let package = Package(
         .executable(name: "hail-protocol-gen", targets: ["hail-protocol-gen"]),
     ],
     targets: [
+        .binaryTarget(
+            name: "HailAEC3",
+            url: "https://github.com/mickdarling/hailing-station/releases/download/aec3-v1-daa2350f/HailAEC3.xcframework.zip",
+            checksum: "daa2350fbe527534cd13a6215fbe40e68b654e09c99010daefd3c43cad716920"
+        ),
+        .testTarget(name: "HailAEC3LinkTests", dependencies: ["HailAEC3"], swiftSettings: strict),
+
         .target(name: "HailProtocol", swiftSettings: strict),
         .target(
             name: "HailProtocolFixtures", dependencies: ["HailProtocol"],

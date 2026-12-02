@@ -1,9 +1,15 @@
-# Standalone AEC3 package (#1225, S1a)
+# AEC3 package (#1225, S1a and S1b)
 
 S1a produces the static C library, public header, module map and redistribution notices in
-`HailAEC3.xcframework.zip`. S1b will publish that zip as a release asset on the Hailing Station
-GitHub repository and pin its URL and SHA-256 in a SwiftPM binary target. S2b will adapt
-the fixed 10 ms C calls to HailCore’s canceller-neutral `FrameEchoCanceller` timeline.
+`HailAEC3.xcframework.zip`. S1b pins the published ZIP in the SwiftPM binary target
+`HailAEC3`. Only `HailAEC3LinkTests` depends on it. S2b will adapt the fixed 10 ms C calls
+to HailCore’s canceller-neutral `FrameEchoCanceller` timeline.
+
+- Release asset for [`aec3-v1-daa2350f`](https://github.com/mickdarling/hailing-station/releases/download/aec3-v1-daa2350f/HailAEC3.xcframework.zip)
+- SHA-256 `daa2350fbe527534cd13a6215fbe40e68b654e09c99010daefd3c43cad716920`
+
+On a downloaded copy, run `swift package compute-checksum HailAEC3.xcframework.zip`
+or `shasum -a 256 HailAEC3.xcframework.zip` and compare with the SHA-256 above.
 
 ## Reproduce
 
@@ -130,7 +136,7 @@ same install name, one `_aec3_probe` export, `-dead_strip`, `strip -x`, with/wit
 the C shim/APM dependency. This follows the spike's reachable-linked-code proxy;
 it is not app download size. iOS/simulator outputs are cross-built/linked only.
 
-The printed SHA-256 hashes `out/HailAEC3.xcframework.zip`, the future SwiftPM
+The printed SHA-256 hashes `out/HailAEC3.xcframework.zip`, the SwiftPM
 artifact (a directory has no SwiftPM checksum). Zip order/timestamps/permissions
 and archive dates are normalized; source paths are remapped. Compiler/SDK and
 Python/zlib remain build inputs, so cross-toolchain byte equality is not promised.
