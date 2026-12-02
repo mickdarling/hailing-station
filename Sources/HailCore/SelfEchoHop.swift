@@ -78,43 +78,65 @@ struct SelfEchoHop {
     }
 
     func passesSubBlocks(
-        after previous: SelfEchoHop, impulse: [Double], residualLimit: Double,
+        after previous: SelfEchoHop, route: SelfEchoClassifier.Route, impulse: [Double], residualLimit: Double,
         configuration: SelfEchoClassifier.Configuration
     ) -> Bool {
         let blockSize = sampleRate / 100
-        guard blockSize > 0 else { return false }
-        let scale = Double(sampleRate) / Double(configuration.analysisRate)
+        guard blockSize > 0, let prediction = predictionPowers(after: previous, impulse: impulse,
+                                                                analysisRate: configuration.analysisRate)
+        else { return false }
+        let output: [Double]
+        switch route {
+        case .frameCanceller(_, let readyResidual):
+            guard let readyResidual else { return false }
+            output = Self.downmix(readyResidual)
+        case .voiceProcessing:
+            output = nativeCapture
+        }
+        func passes(_ span: Range<Int>) -> Bool {
+            let powers = prediction[span].reduce(.zero, +)
+            let count = Double(span.count)
+            let outputPower = output[span].reduce(0) { $0 + $1 * $1 } / count
+            return powers.x > 0 && powers.x.isFinite
+                && Self.decibels(powers.y / powers.x) <= configuration.nearEndThresholdDB
+                && (isVoiceProcessing || Self.decibels(powers.y / count) <= residualLimit)
+                && Self.decibels(outputPower) <= residualLimit
+        }
+        for start in stride(from: 0, to: nativeCapture.count, by: blockSize) {
+            let end = min(start + blockSize, nativeCapture.count)
+            guard passes(start..<end) else { return false }
+            // Keep the original blocks, including the partial tail. A half-block shift
+            // covers bursts up to 4 ms crossing any original boundary, even at the tail.
+            if blockSize > 1, end < nativeCapture.count {
+                let shifted = start + blockSize / 2
+                guard passes(shifted..<min(shifted + blockSize, nativeCapture.count)) else { return false }
+            }
+        }
+        return true
+    }
+
+    private func predictionPowers(
+        after previous: SelfEchoHop, impulse: [Double], analysisRate: Int
+    ) -> [SIMD2<Double>]? {
+        let scale = Double(sampleRate) / Double(analysisRate)
         let taps = impulse.enumerated().map { index, coefficient in
             let delay = Double(index) * scale
             let lag = Int(delay)
             return (lag: lag, fraction: delay - Double(lag), coefficient: coefficient)
         }
         let history = previous.nativeReference.suffix((taps.last?.lag ?? 0) + 1)
-        guard let last = taps.last, history.count > last.lag else { return false }
+        guard let last = taps.last, history.count > last.lag else { return nil }
         let render = Array(history) + nativeReference
-        for start in stride(from: 0, to: nativeCapture.count, by: blockSize) {
-            let end = min(start + blockSize, nativeCapture.count)
-            var echo = 0.0
-            var error = 0.0
-            var output = 0.0
-            for sample in start..<end {
-                let index = history.count + sample
-                let predicted = taps.reduce(0.0) { sum, tap in
-                    let older = render[index - tap.lag - 1]
-                    let newer = render[index - tap.lag]
-                    return sum + tap.coefficient * (newer + tap.fraction * (older - newer))
-                }
-                let observed = nativeCapture[sample]
-                let difference = observed - predicted
-                echo += predicted * predicted
-                error += difference * difference
-                output += observed * observed
+        return nativeCapture.indices.map { sample in
+            let index = history.count + sample
+            let predicted = taps.reduce(0.0) { sum, tap in
+                let older = render[index - tap.lag - 1]
+                let newer = render[index - tap.lag]
+                return sum + tap.coefficient * (newer + tap.fraction * (older - newer))
             }
-            let residual = isVoiceProcessing ? output : error
-            guard echo > 0, echo.isFinite, Self.decibels(error / echo) <= configuration.nearEndThresholdDB,
-                  Self.decibels(residual / Double(end - start)) <= residualLimit else { return false }
+            let difference = nativeCapture[sample] - predicted
+            return SIMD2(predicted * predicted, difference * difference)
         }
-        return true
     }
 
     func residualDBFS(with other: SelfEchoHop) -> Double? {
@@ -123,7 +145,7 @@ struct SelfEchoHop {
     }
 
     var cleanedCaptureDBFS: Double? { residualPower.map(Self.decibels) }
-
+    var nativeReferenceDBFS: Double { Self.decibels(Self.power(nativeReference)) }
     func meetsBootstrapFloor(_ floor: Double, configuration: SelfEchoClassifier.Configuration) -> Bool {
         Self.decibels(referencePower) >= configuration.referenceFloorDBFS
             && (cleanedCaptureDBFS ?? .infinity) <= floor

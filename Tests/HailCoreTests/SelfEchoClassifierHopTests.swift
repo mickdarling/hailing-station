@@ -4,6 +4,25 @@ import Testing
 
 struct SelfEchoClassifierHopTests {
     @Test(arguments: SelfEchoFixture.Mode.allCases)
+    func minus49DBFSReferenceAfterSilenceReceivesMixedTag(mode: SelfEchoFixture.Mode) {
+        let scenario = UnityScenario(mode: mode, fractional: false)
+        let silence = scenario.quiet(scenario.firstProbe)
+        let active = scenario.reply(scenario.firstProbe + 1, echoDBFS: -49)
+        let tags = scenario.run([silence, active])
+        scenario.expect(nil, covering: silence, in: tags)
+        scenario.expect(.mixed, covering: active, in: tags)
+    }
+
+    @Test func readyCancellerOutputBurstStaysMixedDespiteQuietAverages() {
+        let scenario = UnityScenario(mode: .frameCanceller, fractional: false, floorDBFS: -69)
+        let clean = scenario.reply(scenario.firstProbe, echoDBFS: -44)
+        let span = (2 * scenario.blockSamples)..<(3 * scenario.blockSamples)
+        let burst = scenario.readyOutputBurst(in: clean, span: span, dbFS: -57)
+        scenario.expect(.echoOnly, covering: clean, in: scenario.run([clean]))
+        scenario.expect(.mixed, covering: burst, in: scenario.run([burst]))
+    }
+
+    @Test(arguments: SelfEchoFixture.Mode.allCases)
     func fallingReplyCannotHideNearEnd(mode: SelfEchoFixture.Mode) {
         let fixture = SelfEchoFixture(mode: mode)
         // Give the VPIO bootstrap enough render energy while keeping the -24 dBFS probe unclipped.

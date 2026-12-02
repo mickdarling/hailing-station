@@ -3,7 +3,6 @@ public final class SelfEchoClassifier {
     public enum Alignment: Sendable {
         case aligned, masked, uncertain
     }
-
     public enum Route: Sendable {
         /// Supply cleaned output for the same span only when the frame canceller reports ready.
         case frameCanceller(raw: EchoPCMFrame, readyResidual: EchoPCMFrame?)
@@ -15,13 +14,12 @@ public final class SelfEchoClassifier {
             return false
         }
     }
-
     private let configuration: Configuration
     private var enabled: Bool
     private var spectrum: SelfEchoSpectrum?
     private var timeline: SelfEchoTimeline?
-    /// The previous 100 ms of resampled reference and capture forms a private 200 ms window
-    /// with the current hop. It is never exposed and is cleared on reset or disable.
+    /// Retains one private 100 ms hop of native and resampled mono reference and capture.
+    /// It is never exposed and is cleared on reset or disable.
     private var previous: (hop: SelfEchoHop, classification: SelfEchoTag.Classification?)?
     private var pending: SelfEchoTag?
     private var noiseFloor = SelfEchoNoiseFloor()
@@ -76,13 +74,11 @@ public final class SelfEchoClassifier {
             noiseFloor.observe(nil, referenceInactive: false, configuration: configuration)
             return emit(append(nil))
         }
-
-        let referenceActive = SelfEchoHop.decibels(current.referencePower) >= configuration.referenceFloorDBFS
-        noiseFloor.observe(current.cleanedCaptureDBFS, referenceInactive: !referenceActive,
-                           configuration: configuration)
-        let tag = evaluate(current, active: referenceActive, replyID: replyID, start: eligibleStart, end: end)
-        previous = (current, tag?.classification)
-        return emit(append(tag))
+        let active = current.nativeReferenceDBFS >= configuration.referenceFloorDBFS
+        let quiet = SelfEchoHop.decibels(current.referencePower) < configuration.referenceFloorDBFS
+        noiseFloor.observe(current.cleanedCaptureDBFS, referenceInactive: quiet, configuration: configuration)
+        return emit(append(evaluate(current, route: route, replyID: active ? replyID : nil,
+                                    start: eligibleStart, end: end)))
     }
 
     /// Returns the final pending span and ends the run. Call before a run ends if its last tag is still useful.
@@ -100,9 +96,7 @@ public final class SelfEchoClassifier {
             timeline = SelfEchoTimeline(format: format, isVoiceProcessing: route.isVoiceProcessing, end: start)
         }
         let eligibleStart = timeline?.eligibleStart(configuration: configuration)
-        if timeline?.advance(to: end, configuration: configuration) != true {
-            reset()
-        }
+        if timeline?.advance(to: end, configuration: configuration) != true { reset() }
         return eligibleStart
     }
 
@@ -112,20 +106,27 @@ public final class SelfEchoClassifier {
     }
 
     private func evaluate(
-        _ current: SelfEchoHop, active: Bool, replyID: String?, start: Int64?, end: Int64
+        _ current: SelfEchoHop, route: Route, replyID: String?, start: Int64?, end: Int64
     ) -> SelfEchoTag? {
-        guard active, let previous, let start, let replyID, SelfEchoTag.isValidReplyID(replyID),
-              let decision = assess(previous: previous.hop, current: current, priorClass: previous.classification)
-        else { return nil }
-        return SelfEchoTag(replyID: replyID, fromSample: start, toSample: end,
-                           classification: decision.classification, confidence: decision.confidence)
+        let prior = previous
+        previous = (current, nil)
+        guard let prior, let start, let replyID, SelfEchoTag.isValidReplyID(replyID) else { return nil }
+        let windowPower = (prior.hop.referencePower + current.referencePower) / 2
+        // Keep both resampled activity gates for echo-only eligibility and bootstrap.
+        let threshold = configuration.referenceFloorDBFS
+        let analysisActive = SelfEchoHop.decibels(current.referencePower) >= threshold
+            && SelfEchoHop.decibels(windowPower) >= threshold
+        let decision = analysisActive ? assess(previous: prior.hop, current: current, route: route,
+                                               priorClass: prior.classification) : (.mixed, nil)
+        let tag = SelfEchoTag(replyID: replyID, fromSample: start, toSample: end,
+                              classification: decision.classification, confidence: decision.confidence)
+        if analysisActive { previous?.classification = tag?.classification }
+        return tag
     }
 
     private func assess(
-        previous: SelfEchoHop, current: SelfEchoHop, priorClass: SelfEchoTag.Classification?
-    ) -> (classification: SelfEchoTag.Classification, confidence: Double?)? {
-        let referenceWindowDBFS = SelfEchoHop.decibels((previous.referencePower + current.referencePower) / 2)
-        guard referenceWindowDBFS >= configuration.referenceFloorDBFS else { return nil }
+        previous: SelfEchoHop, current: SelfEchoHop, route: Route, priorClass: SelfEchoTag.Classification?
+    ) -> (classification: SelfEchoTag.Classification, confidence: Double?) {
         let residual = current.residualDBFS(with: previous)
         guard let spectrum, let floor = noiseFloor.establishedDBFS else { return (.mixed, nil) }
         let bands = spectrum.measure(reference: previous.reference + current.reference,
@@ -137,19 +138,19 @@ public final class SelfEchoClassifier {
             }
             return (.mixed, nil)
         }
-
-        let coherent = coherence >= configuration.coherenceThreshold
-        let quiet = nearEnd <= configuration.nearEndThresholdDB
         let residualLimit = floor + configuration.residualHeadroomDB
-        let residualAtFloor = residual.map { $0 <= residualLimit } ?? false
         let confidence = confidence(coherence: coherence, nearEndDB: nearEnd)
-        guard coherent, quiet, floor <= configuration.echoOnlyFloorCeilingDBFS, residualAtFloor else {
+        guard coherence >= configuration.coherenceThreshold, nearEnd <= configuration.nearEndThresholdDB,
+              floor <= configuration.echoOnlyFloorCeilingDBFS, (residual ?? .infinity) <= residualLimit else {
             return (.mixed, confidence)
         }
         guard let hopResidual = current.cleanedCaptureDBFS, hopResidual <= residualLimit,
-              current.passesSubBlocks(after: previous, impulse: spectrum.impulse,
+              current.passesSubBlocks(after: previous, route: route, impulse: spectrum.impulse,
                                       residualLimit: min(residualLimit, configuration.echoOnlyFloorCeilingDBFS),
                                       configuration: configuration) else { return (.mixed, confidence) }
+        let hopBands = spectrum.measure(reference: current.reference, capture: current.capture)
+        let hopNearEnd = spectrum.nearEndRatioDB(hopBands) ?? .infinity
+        guard hopNearEnd <= configuration.nearEndThresholdDB else { return (.mixed, confidence) }
         // Train only on two tagged echo-only hops (or two bootstrap-qualified tagged hops).
         // Each training frame is wholly inside one such hop, so rejected and untagged hops
         // cannot enter H through an overlapping window.

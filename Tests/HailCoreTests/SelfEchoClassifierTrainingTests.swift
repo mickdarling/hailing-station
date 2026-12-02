@@ -3,6 +3,25 @@ import Testing
 @testable import HailCore
 
 struct SelfEchoClassifierTrainingTests {
+    @Test(arguments: SelfEchoFixture.Mode.allCases)
+    func burstRelativeFourMillisecondOnsetsStayMixedAcrossHop(mode: SelfEchoFixture.Mode) {
+        let scenario = UnityScenario(mode: mode, fractional: false, floorDBFS: -69,
+                                     calibrationEchoDBFS: -44, vpioGainDB: -26)
+        let samplesPerMS = scenario.format.sampleRate / 1_000
+        let offsets = 0...96
+        let probes = offsets.map { offset in
+            let burst = (offset * samplesPerMS)..<((offset + 4) * samplesPerMS)
+            return scenario.reply(scenario.firstProbe + 2 * offset + 1,
+                                  echoDBFS: -44, speech: burst, burstRatioDB: -20)
+        }
+        let clean = (0..<(2 * offsets.count)).map { scenario.reply(scenario.firstProbe + $0, echoDBFS: -44) }
+        let cleanTags = scenario.run(clean)
+        for block in clean { scenario.expect(.echoOnly, covering: block, in: cleanTags) }
+        // Each burst follows a clean hop, with one calibration per run.
+        let tags = scenario.run(probes.enumerated().flatMap { [clean[2 * $0.offset], $0.element] })
+        for block in probes { scenario.expect(.mixed, covering: block, in: tags) }
+    }
+
     @Test(arguments: SelfEchoFixture.Mode.allCases, Array(0...10))
     func fourMillisecondOnsetsStayMixed(mode: SelfEchoFixture.Mode, offset: Int) {
         let scenario = UnityScenario(mode: mode, fractional: offset == 10)
@@ -11,9 +30,12 @@ struct SelfEchoClassifierTrainingTests {
         let onset = offset == 10 ? scenario.hopSamples - burstCount : offset * scenario.blockSamples
         let burst = onset..<(onset + burstCount)
         let loud = scenario.reply(scenario.firstProbe, echoDBFS: -30)
-        let clean = scenario.reply(scenario.firstProbe + 1, echoDBFS: -44)
+        let afterDrop = scenario.reply(scenario.firstProbe + 1, echoDBFS: -44)
         let talkOver = scenario.reply(scenario.firstProbe + 1, echoDBFS: -44, speech: burst)
-        let control = scenario.run([loud, clean])
+        // Give the VPIO control two quieter hops while still probing talk-over at the drop.
+        let vpio = mode == .voiceProcessing
+        let clean = vpio ? scenario.reply(scenario.firstProbe + 2, echoDBFS: -44) : afterDrop
+        let control = scenario.run(vpio ? [loud, afterDrop, clean] : [loud, clean])
         let tags = scenario.run([loud, talkOver])
         scenario.expect(.echoOnly, covering: clean, in: control)
         scenario.expect(.echoOnly, covering: loud, in: tags)
@@ -60,9 +82,12 @@ struct SelfEchoClassifierTrainingTests {
     }
 }
 
-private struct UnityScenario {
+struct UnityScenario {
     let mode: SelfEchoFixture.Mode
     let fractional: Bool
+    var floorDBFS = -63.0
+    var calibrationEchoDBFS = -37.0
+    var vpioGainDB = -31.0
     let firstProbe = 20
 
     var format: EchoPCMFormat {
@@ -72,7 +97,9 @@ private struct UnityScenario {
     var hopSamples: Int { format.sampleRate / 10 }
     var blockSamples: Int { format.sampleRate / 100 }
 
-    func reply(_ hop: Int, echoDBFS: Double, speech: Range<Int>? = nil) -> SelfEchoFixture.Block {
+    func reply(
+        _ hop: Int, echoDBFS: Double, speech: Range<Int>? = nil, burstRatioDB: Double? = nil
+    ) -> SelfEchoFixture.Block {
         let rate = Double(format.sampleRate)
         let broadband = SelfEchoFixture.render
         // Keep the fractional clean control's nine-sample tail above PCM quantization.
@@ -83,15 +110,34 @@ private struct UnityScenario {
         let echo = scaled(render, dbFS: echoDBFS)
         var nearEnd = Array(repeating: 0.0, count: hopSamples)
         if let speech {
-            let burst = speech.map { sin(2 * .pi * 731 * (Double($0 - speech.lowerBound) + 0.5) / rate) }
-            let burstDBFS = -64 + 10 * log10(Double(hopSamples) / Double(speech.count))
+            let burst = tone(speech)
+            let burstDBFS = burstRatioDB.map { 20 * log10(rms(echo[speech]) / 32_768) + $0 }
+                ?? (-64 + 10 * log10(Double(hopSamples) / Double(speech.count)))
             nearEnd.replaceSubrange(speech, with: scaled(burst, dbFS: burstDBFS))
         }
         let raw = zip(echo, nearEnd).map(+)
         // VPIO simulates an attenuated version of the same echo and near-end signals.
-        let cleaned = mode == .voiceProcessing ? raw.map { $0 * pow(10, -31.0 / 20) } : nearEnd
+        let cleaned = mode == .voiceProcessing ? raw.map { $0 * pow(10, vpioGainDB / 20) } : nearEnd
         return .init(reference: frame(echo, hop: hop), raw: frame(raw, hop: hop),
                      cleaned: frame(cleaned, hop: hop), mode: mode)
+    }
+
+    func quiet(_ hop: Int) -> SelfEchoFixture.Block {
+        let rms = 32_768 * pow(10, floorDBFS / 20)
+        let low = rms.rounded(.down)
+        // Mix adjacent PCM levels so rounding a single constant cannot shift the floor.
+        let highFraction = (rms * rms - low * low) / (2 * low + 1)
+        let highCount = Int((Double(hopSamples) * highFraction).rounded())
+        let quiet = frame((0..<hopSamples).map { $0 < highCount ? low + 1 : low }, hop: hop)
+        let silence = frame(Array(repeating: 0, count: hopSamples), hop: hop)
+        return .init(reference: silence, raw: quiet, cleaned: quiet, mode: mode)
+    }
+
+    func readyOutputBurst(in block: SelfEchoFixture.Block, span: Range<Int>, dbFS: Double) -> SelfEchoFixture.Block {
+        var output = Array(repeating: 0.0, count: hopSamples)
+        output.replaceSubrange(span, with: scaled(tone(span), dbFS: dbFS))
+        let cleaned = frame(output, hop: Int(block.reference.startSample) / hopSamples)
+        return .init(reference: block.reference, raw: block.raw, cleaned: cleaned, mode: mode)
     }
 
     func submit(_ block: SelfEchoFixture.Block, to classifier: SelfEchoClassifier, replyID: String?) -> SelfEchoTag? {
@@ -101,11 +147,10 @@ private struct UnityScenario {
     func calibrate(_ classifier: SelfEchoClassifier) -> [SelfEchoTag] {
         let quietHops = SelfEchoFixture.quietLeadInHops
         return (0..<firstProbe).compactMap { hop in
-            if hop >= quietHops { return submit(reply(hop, echoDBFS: -37), to: classifier, replyID: "reply") }
-            let quiet = frame(Array(repeating: 32_768 * pow(10, -63.0 / 20), count: hopSamples), hop: hop)
-            let silence = frame(Array(repeating: 0, count: hopSamples), hop: hop)
-            return submit(.init(reference: silence, raw: quiet, cleaned: quiet, mode: mode), to: classifier,
-                          replyID: nil)
+            if hop >= quietHops {
+                return submit(reply(hop, echoDBFS: calibrationEchoDBFS), to: classifier, replyID: "reply")
+            }
+            return submit(quiet(hop), to: classifier, replyID: nil)
         }
     }
 
@@ -137,9 +182,17 @@ private struct UnityScenario {
         return EchoPCMFrame(format: format, startSample: Int64(hop * hopSamples), samples: samples)
     }
 
+    private func tone(_ span: Range<Int>) -> [Double] {
+        let step = 2 * Double.pi * 731 / Double(format.sampleRate)
+        return span.map { sin(step * (Double($0 - span.lowerBound) + 0.5)) }
+    }
+
+    private func rms(_ samples: some Collection<Double>) -> Double {
+        sqrt(samples.reduce(0) { $0 + $1 * $1 } / Double(samples.count))
+    }
+
     private func scaled(_ samples: [Double], dbFS: Double) -> [Double] {
-        let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Double(samples.count))
-        let gain = 32_768 * pow(10, dbFS / 20) / rms
+        let gain = 32_768 * pow(10, dbFS / 20) / rms(samples)
         return samples.map { $0 * gain }
     }
 }
