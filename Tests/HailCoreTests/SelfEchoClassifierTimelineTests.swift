@@ -21,7 +21,7 @@ struct SelfEchoClassifierTimelineTests {
         #expect(tags.first?.toSample == 21 * fixture.hopSize)
     }
 
-    @Test func disableClearsOverlapAndRestartsWarmup() {
+    @Test func disableClearsPendingSpanAndRestartsWarmup() {
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
         #expect(!feed(classifier, hops: 0..<11).isEmpty)
         classifier.setEnabled(false)
@@ -49,8 +49,11 @@ struct SelfEchoClassifierTimelineTests {
         #expect(tags.first?.fromSample == 35 * changed.hopSize)
     }
 
-    @Test(arguments: [SelfEchoClassifier.Alignment.masked, .uncertain])
-    func maskedOrUncertainHopsAndTheirAnalysisWindowsMakeNoClaim(alignment: SelfEchoClassifier.Alignment) {
+    @Test(arguments: SelfEchoFixture.Mode.allCases, [SelfEchoClassifier.Alignment.masked, .uncertain])
+    func firstAlignedActiveHopAfterMaskedOrUncertainStretchIsMixed(
+        mode: SelfEchoFixture.Mode, alignment: SelfEchoClassifier.Alignment
+    ) {
+        let fixture = SelfEchoFixture(mode: mode)
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
         let gap = 8..<11
         var tags = (0..<17).compactMap { hop in
@@ -59,9 +62,11 @@ struct SelfEchoClassifierTimelineTests {
                                        alignment: gap.contains(hop) ? alignment : .aligned)
         }
         if let tail = classifier.finish() { tags.append(tail) }
-        #expect(tags.contains { $0.toSample == 8 * fixture.hopSize })
-        #expect(tags.contains { $0.fromSample == 12 * fixture.hopSize })
-        #expect(tags.allSatisfy { $0.toSample <= 8 * fixture.hopSize || $0.fromSample >= 12 * fixture.hopSize })
+        let start = Int64(gap.lowerBound) * fixture.hopSize
+        let end = Int64(gap.upperBound) * fixture.hopSize
+        #expect(tags.contains { $0.toSample == start })
+        #expect(tags.allSatisfy { $0.toSample <= start || $0.fromSample >= end })
+        expectMixedCoverage(in: tags, over: end..<(end + fixture.hopSize))
     }
 
     @Test func mergesAdjacentSameClassInSpansUpToFiveHops() {
@@ -72,7 +77,7 @@ struct SelfEchoClassifierTimelineTests {
         ).filter { $0.replyID == "reply" }
         #expect(tags.map(\.fromSample) == [5, 10, 15].map { Int64(leadIn + $0) * fixture.hopSize })
         #expect(tags.map(\.toSample) == [10, 15, 18].map { Int64(leadIn + $0) * fixture.hopSize })
-        #expect(tags.allSatisfy { $0.classification == .echoOnly })
+        #expect(tags.allSatisfy { $0.classification == .mixed && $0.confidence == nil })
     }
 
     @Test func neverExceedsTenTagsPerCaptureClockSecondWhenSpansCannotMerge() {
@@ -130,19 +135,19 @@ struct SelfEchoClassifierTimelineTests {
         let fixture = SelfEchoFixture(mode: mode)
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
         let leadIn = SelfEchoFixture.quietLeadInHops
-        var sawEchoOnly = false
+        var sawMixed = false
         for hop in 0..<(leadIn + 11) {
             let content: SelfEchoFixture.Content = hop < leadIn ? .silence : .echo
             let block = fixture.block(hop, content)
             let expected = fixture.block(hop, content)
             let tag = classifier.classify(replyID: "reply", reference: block.reference,
                                           route: block.route, alignment: .aligned)
-            if tag?.classification == .echoOnly { sawEchoOnly = true }
+            if tag?.classification == .mixed { sawMixed = true }
             #expect(block.reference == expected.reference)
             #expect(block.raw == expected.raw)
             #expect(block.cleaned == expected.cleaned)
         }
-        #expect(sawEchoOnly)
+        #expect(sawMixed)
     }
 
     private func feed(

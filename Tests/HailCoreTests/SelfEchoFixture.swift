@@ -40,7 +40,7 @@ struct SelfEchoFixture {
 
     private static let analysisHop = 1_600
     static let render = (0..<512).map { sample in
-        // A repeatable broadband excitation with energy in every coherence bin.
+        // Repeatable broadband reply audio.
         (6...135).reduce(0.0) { sum, bin in
             let phase = Double(bin * bin) * .pi / 130
             return sum + 850 * sin(2 * .pi * Double(bin * sample) / 512 + phase)
@@ -50,7 +50,6 @@ struct SelfEchoFixture {
     /// A synthetic word-like stand-in for "stop", built from harmonics with a smooth envelope.
     private static let wordLikeStopBurst: [Double] = (0..<analysisHop).map { sample in
         let progress = Double(sample) / Double(analysisHop)
-        // Keep enough echo in the tapered edges for a local NER measurement above quantization.
         let envelope = 0.45 + 0.55 * pow(sin(.pi * progress), 2)
         let phase = 2 * Double.pi * 175 / 16_000 * Double(sample)
         let harmonics = (2...23).reduce(0.0) { sum, harmonic in
@@ -61,7 +60,6 @@ struct SelfEchoFixture {
     }
     static let quietLeadInHops = 10
     let mode: Mode
-    // The low-noise VPIO control puts both cleaned echo and quiet lead-in below -60 dBFS.
     var vpioReplyNoisePowerRatio = 0.001
     var vpioGain = 1.0 / 256
     var hopSize: Int64 { Int64(mode.format.sampleRate / 10) }
@@ -77,8 +75,7 @@ struct SelfEchoFixture {
         let echoRMS = Self.rms(echo)
         let vpioEchoRMS = echoRMS * vpioGain
         let quietRMS = Self.rms(Self.echo) * vpioGain * 1.12
-        // Simulate a VPIO route whose residual echo sits at the tracked quiet floor.
-        // Distinct spectral support keeps the low noise independent of the speech-like signal.
+        // Use an independent background signal to simulate low noise on the VPIO route.
         let cleanedNoiseRMS = content.referenceActive ? vpioEchoRMS * sqrt(vpioReplyNoisePowerRatio) : quietRMS
         let rawSpeech = speech(content, positions: positions, echoRMS: echoRMS)
         let frameNoise = Self.scaled(ambient, toRMS: 3)
@@ -189,9 +186,8 @@ extension SelfEchoFixture {
     func run(count: Int, replyID: (Int) -> String = { _ in "reply_1" }, content: (Int) -> Content) -> [SelfEchoTag] {
         let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
         var tags = (0..<count).compactMap { hop in
-            let kind = content(hop)
-            let block = block(hop, kind)
-            return classifier.classify(replyID: kind.referenceActive ? replyID(hop) : nil,
+            let block = block(hop, content(hop))
+            return classifier.classify(replyID: replyID(hop),
                                        reference: block.reference, route: block.route, alignment: .aligned)
         }
         if let final = classifier.finish() { tags.append(final) }

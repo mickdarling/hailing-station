@@ -1,6 +1,7 @@
 /// A content-free claim about a half-open span on the capture stream's per-channel sample clock.
 public struct SelfEchoTag: Equatable, Sendable {
     public enum Classification: String, Sendable {
+        /// Contract-v1 value reserved for future classification. The current classifier emits only mixed.
         case echoOnly = "echo_only"
         case mixed
     }
@@ -20,11 +21,11 @@ public struct SelfEchoTag: Equatable, Sendable {
         self.fromSample = fromSample
         self.toSample = toSample
         self.classification = classification
-        let steps = SelfEchoClassifier.Configuration.confidenceSteps
+        let steps = 20.0
         self.confidence = confidence.map { ($0 * steps).rounded() / steps }
     }
 
-    static func isValidReplyID(_ id: String) -> Bool {
+    private static func isValidReplyID(_ id: String) -> Bool {
         let bytes = id.utf8
         // Limit the scan even when validating an untrusted id.
         return !bytes.isEmpty && bytes.prefix(65).count <= 64 && bytes.allSatisfy {
@@ -106,70 +107,13 @@ extension SelfEchoClassifier {
     public struct Configuration: Sendable {
         public let enabled: Bool
 
-        // Placeholder thresholds and tracking for #1225. Calibrate on S0/S4 fixtures.
-        let referenceFloorDBFS = -50.0
-        let coherenceThreshold = 0.75
-        let nearEndThresholdDB = -25.0
-        let echoOnlyFloorCeilingDBFS = -60.0
-        let residualHeadroomDB = 3.0
-        let bootstrapCoherence = 0.90
-        let minimumNoiseFloorDBFS = -96.0
-        let maximumNoiseFloorDBFS = -50.0
-        let noiseFloorWindowSeconds = 5
-        let noiseFloorEstablishmentSeconds = 1
-        let noiseFloorMinimumHeadroomDB = 3.0
-        let noiseFloorRiseDBPerSecond = 1.0
-        let minimumBandPowerBelowPeakDB = -60.0
-        let transferUpdateFraction = 0.125
-        let nearEndConfidenceRangeDB = 15.0
-        static let confidenceSteps = 20.0
-
-        let analysisRate = 16_000
+        let referenceFloorPower = 1e-5 // -50 dBFS in full-scale-normalized mean square power.
         let hopsPerSecond = 10
-        let welchFrameMilliseconds = 32
-        let coherenceBandHz = 300...3_400
         let warmupHops = 5
         let maximumSpanHops = 5
-        var hopSamples: Int { analysisRate / hopsPerSecond }
 
         public init(enabled: Bool = false) {
             self.enabled = enabled
-        }
-    }
-}
-
-struct SelfEchoNoiseFloor {
-    private var levels: [(capture: Double, quiet: Double)] = []
-    private var quietHops = 0
-    private(set) var establishedDBFS: Double?
-
-    mutating func observe(
-        _ captureDBFS: Double?, referenceInactive: Bool, configuration: SelfEchoClassifier.Configuration
-    ) {
-        let hopsPerSecond = configuration.hopsPerSecond
-        let window = configuration.noiseFloorWindowSeconds * hopsPerSecond
-        if levels.count == window { levels.removeFirst() }
-        let level = captureDBFS.map { max(configuration.minimumNoiseFloorDBFS, $0) } ?? .infinity
-        let captureMinimum = levels.reduce(level) { min($0, $1.capture) }
-
-        // A sustained loud foreground signal can itself be the window minimum. Require quiet
-        // in absolute terms as well, then require a second of quiet evidence before bootstrap.
-        let nearMinimum = level <= captureMinimum + configuration.noiseFloorMinimumHeadroomDB
-        let qualified = referenceInactive && level <= configuration.maximumNoiseFloorDBFS && nearMinimum
-        levels.append((capture: level, quiet: qualified ? level : .infinity))
-        guard qualified else {
-            quietHops = 0
-            return
-        }
-        let quietMinimum = levels.reduce(level) { min($0, $1.quiet) }
-        let rise = configuration.noiseFloorRiseDBPerSecond / Double(hopsPerSecond)
-        if let floor = establishedDBFS {
-            establishedDBFS = min(quietMinimum, floor + rise)
-        } else {
-            quietHops += 1
-            if quietHops == configuration.noiseFloorEstablishmentSeconds * hopsPerSecond {
-                establishedDBFS = quietMinimum
-            }
         }
     }
 }
