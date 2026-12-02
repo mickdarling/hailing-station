@@ -39,7 +39,7 @@ struct SelfEchoFixture {
     }
 
     private static let analysisHop = 1_600
-    private static let render = (0..<512).map { sample in
+    static let render = (0..<512).map { sample in
         // A repeatable broadband excitation with energy in every coherence bin.
         (6...135).reduce(0.0) { sum, bin in
             let phase = Double(bin * bin) * .pi / 130

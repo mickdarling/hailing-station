@@ -1,117 +1,44 @@
 import Foundation
 
-extension SelfEchoClassifier {
-    public struct Configuration: Sendable {
-        public let enabled: Bool
+struct SelfEchoBand {
+    var renderPower = 0.0
+    var capturePower = 0.0
+    var crossReal = 0.0
+    var crossImaginary = 0.0
 
-        // Placeholder thresholds and tracking for #1225. Calibrate on S0/S4 fixtures.
-        let referenceFloorDBFS = -50.0
-        let coherenceThreshold = 0.75
-        let nearEndThresholdDB = -25.0
-        let echoOnlyFloorCeilingDBFS = -60.0
-        let residualHeadroomDB = 3.0
-        let bootstrapCoherence = 0.90
-        let minimumNoiseFloorDBFS = -96.0
-        let maximumNoiseFloorDBFS = -50.0
-        let noiseFloorWindowSeconds = 5
-        let noiseFloorEstablishmentSeconds = 1
-        let noiseFloorMinimumHeadroomDB = 3.0
-        let noiseFloorRiseDBPerSecond = 1.0
-        let minimumBandPowerBelowPeakDB = -60.0
-        let transferUpdateFraction = 0.125
-        let nearEndConfidenceRangeDB = 15.0
-        static let confidenceSteps = 20.0
-
-        let analysisRate = 16_000
-        let hopsPerSecond = 10
-        let welchFrameMilliseconds = 32
-        let coherenceBandHz = 300...3_400
-        let warmupHops = 5
-        let maximumSpanHops = 5
-        var hopSamples: Int { analysisRate / hopsPerSecond }
-
-        public init(enabled: Bool = false) {
-            self.enabled = enabled
-        }
-    }
-}
-
-struct SelfEchoNoiseFloor {
-    private var levels: [(capture: Double, quiet: Double)] = []
-    private var quietHops = 0
-    private(set) var establishedDBFS: Double?
-
-    mutating func observe(
-        _ captureDBFS: Double?, referenceInactive: Bool, configuration: SelfEchoClassifier.Configuration
-    ) {
-        let hopsPerSecond = configuration.hopsPerSecond
-        let window = configuration.noiseFloorWindowSeconds * hopsPerSecond
-        if levels.count == window { levels.removeFirst() }
-        let level = captureDBFS.map { max(configuration.minimumNoiseFloorDBFS, $0) } ?? .infinity
-        let captureMinimum = levels.reduce(level) { min($0, $1.capture) }
-
-        // A sustained loud foreground signal can itself be the window minimum. Require quiet
-        // in absolute terms as well, then require a second of quiet evidence before bootstrap.
-        let nearMinimum = level <= captureMinimum + configuration.noiseFloorMinimumHeadroomDB
-        let qualified = referenceInactive && level <= configuration.maximumNoiseFloorDBFS && nearMinimum
-        levels.append((capture: level, quiet: qualified ? level : .infinity))
-        guard qualified else {
-            quietHops = 0
-            return
-        }
-        let quietMinimum = levels.reduce(level) { min($0, $1.quiet) }
-        let rise = configuration.noiseFloorRiseDBPerSecond / Double(hopsPerSecond)
-        if let floor = establishedDBFS {
-            establishedDBFS = min(quietMinimum, floor + rise)
-        } else {
-            quietHops += 1
-            if quietHops == configuration.noiseFloorEstablishmentSeconds * hopsPerSecond {
-                establishedDBFS = quietMinimum
-            }
-        }
-    }
-}
-
-struct SelfEchoTimeline {
-    let format: EchoPCMFormat
-    let isVoiceProcessing: Bool
-    private(set) var end: Int64
-    private var warmupHops = 0
-    private var phase = 0
-    private let start: Int64
-
-    init(format: EchoPCMFormat, isVoiceProcessing: Bool, end: Int64) {
-        self.format = format
-        self.isVoiceProcessing = isVoiceProcessing
-        self.end = end
-        start = end
+    var coherence: Double {
+        let denominator = renderPower * capturePower
+        guard denominator > 0 else { return 0 }
+        return min(1, (crossReal * crossReal + crossImaginary * crossImaginary) / denominator)
     }
 
-    func eligibleStart(configuration: SelfEchoClassifier.Configuration) -> Int64? {
-        guard warmupHops == configuration.warmupHops else { return nil }
-        let hops = configuration.hopsPerSecond
-        let rate = format.sampleRate
-        // A fractional sample at the warm-up boundary still belongs to warm-up.
-        let duration = rate / hops * warmupHops + (rate % hops * warmupHops + hops - 1) / hops
-        let (warmupEnd, overflow) = start.addingReportingOverflow(Int64(duration))
-        return overflow ? nil : max(warmupEnd, end)
+    mutating func accumulate(render: SIMD2<Double>, capture: SIMD2<Double>) {
+        renderPower += render.x * render.x + render.y * render.y
+        capturePower += capture.x * capture.x + capture.y * capture.y
+        // S_mr = M * conjugate(R).
+        crossReal += capture.x * render.x + capture.y * render.y
+        crossImaginary += capture.y * render.x - capture.x * render.y
     }
 
-    mutating func advance(to nextEnd: Int64, configuration: SelfEchoClassifier.Configuration) -> Bool {
-        let hops = configuration.hopsPerSecond
-        let nextPhase = phase + format.sampleRate % hops
-        let count = format.sampleRate / hops + nextPhase / hops
-        guard nextEnd - end == count else { return false }
-        phase = nextPhase % hops
-        end = nextEnd
-        warmupHops = min(warmupHops + 1, configuration.warmupHops)
-        return true
+    mutating func updateTransferStatistics(from observed: Self, fraction: Double) {
+        renderPower += fraction * (observed.renderPower - renderPower)
+        crossReal += fraction * (observed.crossReal - crossReal)
+        crossImaginary += fraction * (observed.crossImaginary - crossImaginary)
     }
 
-    func spanLimit(configuration: SelfEchoClassifier.Configuration) -> Int64 {
-        let hops = configuration.hopsPerSecond
-        let span = configuration.maximumSpanHops
-        return Int64(format.sampleRate / hops * span + format.sampleRate % hops * span / hops)
+    func combined(with other: Self) -> Self {
+        Self(renderPower: renderPower + other.renderPower, capturePower: capturePower + other.capturePower,
+             crossReal: crossReal + other.crossReal, crossImaginary: crossImaginary + other.crossImaginary)
+    }
+
+    func prediction(using learned: Self, minimumRenderPower: Double) -> (echo: Double, error: Double) {
+        guard learned.renderPower > minimumRenderPower else { return (0, capturePower) }
+        let real = learned.crossReal / learned.renderPower
+        let imaginary = learned.crossImaginary / learned.renderPower
+        let predicted = (real * real + imaginary * imaginary) * renderPower
+        // E[|M - H R|²] using the window's Welch statistics and earlier hops' H.
+        let error = capturePower + predicted - 2 * (real * crossReal + imaginary * crossImaginary)
+        return (predicted, max(0, error))
     }
 }
 
@@ -120,25 +47,74 @@ struct SelfEchoHop {
     let capture: [Double]
     let referencePower: Double
     private let residualPower: Double?
+    private let nativeReference: [Double]
+    private let nativeCapture: [Double]
+    private let sampleRate: Int
+    private let isVoiceProcessing: Bool
 
     init?(reference: EchoPCMFrame, route: SelfEchoClassifier.Route, count: Int) {
+        sampleRate = reference.format.sampleRate
+        nativeReference = Self.downmix(reference)
+        let analysisCapture: EchoPCMFrame
+        let residual: EchoPCMFrame?
         switch route {
         case .frameCanceller(let raw, let readyResidual):
-            guard Self.matches(raw, reference) else { return nil }
-            capture = Self.mono(raw, count: count)
-            if let readyResidual {
-                guard Self.matches(readyResidual, reference) else { return nil }
-                residualPower = Self.power(Self.mono(readyResidual, count: count))
-            } else {
-                residualPower = nil
-            }
+            analysisCapture = raw
+            residual = readyResidual
+            isVoiceProcessing = false
         case .voiceProcessing(let cleaned):
-            guard Self.matches(cleaned, reference) else { return nil }
-            capture = Self.mono(cleaned, count: count)
-            residualPower = Self.power(capture)
+            analysisCapture = cleaned
+            residual = cleaned
+            isVoiceProcessing = true
         }
-        self.reference = Self.mono(reference, count: count)
+        guard Self.matches(analysisCapture, reference),
+              residual.map({ Self.matches($0, reference) }) ?? true else { return nil }
+        nativeCapture = Self.downmix(analysisCapture)
+        capture = Self.resample(nativeCapture, count: count)
+        residualPower = isVoiceProcessing ? Self.power(capture)
+            : residual.map { Self.power(Self.resample(Self.downmix($0), count: count)) }
+        self.reference = Self.resample(nativeReference, count: count)
         referencePower = Self.power(self.reference)
+    }
+
+    func passesSubBlocks(
+        after previous: SelfEchoHop, impulse: [Double], residualLimit: Double,
+        configuration: SelfEchoClassifier.Configuration
+    ) -> Bool {
+        let blockSize = sampleRate / 100
+        guard blockSize > 0 else { return false }
+        let scale = Double(sampleRate) / Double(configuration.analysisRate)
+        let taps = impulse.enumerated().map { index, coefficient in
+            let delay = Double(index) * scale
+            let lag = Int(delay)
+            return (lag: lag, fraction: delay - Double(lag), coefficient: coefficient)
+        }
+        let history = previous.nativeReference.suffix((taps.last?.lag ?? 0) + 1)
+        guard let last = taps.last, history.count > last.lag else { return false }
+        let render = Array(history) + nativeReference
+        for start in stride(from: 0, to: nativeCapture.count, by: blockSize) {
+            let end = min(start + blockSize, nativeCapture.count)
+            var echo = 0.0
+            var error = 0.0
+            var output = 0.0
+            for sample in start..<end {
+                let index = history.count + sample
+                let predicted = taps.reduce(0.0) { sum, tap in
+                    let older = render[index - tap.lag - 1]
+                    let newer = render[index - tap.lag]
+                    return sum + tap.coefficient * (newer + tap.fraction * (older - newer))
+                }
+                let observed = nativeCapture[sample]
+                let difference = observed - predicted
+                echo += predicted * predicted
+                error += difference * difference
+                output += observed * observed
+            }
+            let residual = isVoiceProcessing ? output : error
+            guard echo > 0, echo.isFinite, Self.decibels(error / echo) <= configuration.nearEndThresholdDB,
+                  Self.decibels(residual / Double(end - start)) <= residualLimit else { return false }
+        }
+        return true
     }
 
     func residualDBFS(with other: SelfEchoHop) -> Double? {
@@ -147,6 +123,11 @@ struct SelfEchoHop {
     }
 
     var cleanedCaptureDBFS: Double? { residualPower.map(Self.decibels) }
+
+    func meetsBootstrapFloor(_ floor: Double, configuration: SelfEchoClassifier.Configuration) -> Bool {
+        Self.decibels(referencePower) >= configuration.referenceFloorDBFS
+            && (cleanedCaptureDBFS ?? .infinity) <= floor
+    }
 
     static func decibels(_ power: Double) -> Double {
         10 * log10(power)
@@ -161,16 +142,14 @@ struct SelfEchoHop {
         samples.reduce(0) { $0 + $1 * $1 } / Double(samples.count)
     }
 
-    /// Average channels, then integrate a piecewise-constant source over each destination sample.
+    /// Integrate a piecewise-constant source over each destination sample.
     /// This is an area-weighted box resampler with limited stopband attenuation. Each hop is
     /// mapped to exactly 1,600 samples, so fractional source-hop boundaries never accumulate drift.
-    private static func mono(_ frame: EchoPCMFrame, count: Int) -> [Double] {
-        let channels = frame.format.channels
-        let sourceCount = frame.samples.count / channels
+    private static func resample(_ samples: [Double], count: Int) -> [Double] {
+        let sourceCount = samples.count
+        guard sourceCount != count else { return samples }
         let width = Double(sourceCount) / Double(count)
-        let scale = 1 / (32_768 * Double(channels) * width)
         var index = 0
-        var sample = downmix(frame.samples[0..<channels])
         return (0..<count).map { destination in
             let end = Double(destination + 1) * width
             var position = Double(destination) * width
@@ -178,20 +157,22 @@ struct SelfEchoHop {
             while position < end {
                 let boundary = Double(index + 1)
                 let limit = min(end, boundary)
-                sum += sample * (limit - position)
+                sum += samples[index] * (limit - position)
                 position = limit
                 if position == boundary {
                     index += 1
                     if index == sourceCount { break }
-                    let offset = index * channels
-                    sample = downmix(frame.samples[offset..<(offset + channels)])
                 }
             }
-            return sum * scale
+            return sum / width
         }
     }
 
-    private static func downmix(_ group: ArraySlice<Int16>) -> Double {
-        group.reduce(0) { $0 + Double($1) }
+    private static func downmix(_ frame: EchoPCMFrame) -> [Double] {
+        let channels = frame.format.channels
+        let scale = 1 / (32_768 * Double(channels))
+        return stride(from: 0, to: frame.samples.count, by: channels).map { start in
+            frame.samples[start..<(start + channels)].reduce(0) { $0 + Double($1) } * scale
+        }
     }
 }

@@ -1,46 +1,8 @@
 import Accelerate
 import Foundation
 
-struct SelfEchoBand {
-    var renderPower = 0.0
-    var capturePower = 0.0
-    var crossReal = 0.0
-    var crossImaginary = 0.0
-
-    var coherence: Double {
-        let denominator = renderPower * capturePower
-        guard denominator > 0 else { return 0 }
-        return min(1, (crossReal * crossReal + crossImaginary * crossImaginary) / denominator)
-    }
-
-    mutating func accumulate(render: SIMD2<Double>, capture: SIMD2<Double>) {
-        renderPower += render.x * render.x + render.y * render.y
-        capturePower += capture.x * capture.x + capture.y * capture.y
-        // S_mr = M * conjugate(R).
-        crossReal += capture.x * render.x + capture.y * render.y
-        crossImaginary += capture.y * render.x - capture.x * render.y
-    }
-
-    mutating func updateTransferStatistics(from observed: Self, fraction: Double) {
-        renderPower += fraction * (observed.renderPower - renderPower)
-        crossReal += fraction * (observed.crossReal - crossReal)
-        crossImaginary += fraction * (observed.crossImaginary - crossImaginary)
-    }
-
-    func prediction(using learned: Self, minimumRenderPower: Double) -> (echo: Double, error: Double) {
-        guard learned.renderPower > minimumRenderPower else { return (0, capturePower) }
-        let real = learned.crossReal / learned.renderPower
-        let imaginary = learned.crossImaginary / learned.renderPower
-        let predicted = (real * real + imaginary * imaginary) * renderPower
-        // E[|M - H R|²] using the current hop's Welch statistics and earlier hops' H.
-        let error = capturePower + predicted - 2 * (real * crossReal + imaginary * crossImaginary)
-        return (predicted, max(0, error))
-    }
-}
-
 /// Holds private spectral statistics for one classifier run. macOS and iOS both provide Accelerate.
-/// Per active hop this performs 22 length-512 FFTs and accumulates 11 × 257 bins for the window
-/// and 5 × 257 for the tagged hop. Resampling adds O(input PCM count + 1,600) work per supplied stream.
+/// Window checks use the original right-aligned Welch grid. Training uses complete frames within each hop.
 final class SelfEchoSpectrum {
     private let configuration: SelfEchoClassifier.Configuration
     private let setup: FFTSetupD
@@ -49,6 +11,9 @@ final class SelfEchoSpectrum {
     private let coherenceBins: ClosedRange<Int>
     private let minimumRenderFraction: Double
     private var learned: [SelfEchoBand]?
+    private var fit = SelfEchoTransferFit()
+    private(set) var impulse: [Double] = []
+    private(set) var updateCount = 0
 
     init?(configuration: SelfEchoClassifier.Configuration) {
         let length = configuration.analysisRate * configuration.welchFrameMilliseconds / 1_000
@@ -69,31 +34,26 @@ final class SelfEchoSpectrum {
 
     var hasTransferModel: Bool { learned != nil }
 
-    func reset() { learned = nil }
+    func reset() {
+        learned = nil
+        fit = SelfEchoTransferFit()
+        impulse = []
+        updateCount = 0
+    }
 
-    func measure(previous: SelfEchoHop, current: SelfEchoHop) -> (window: [SelfEchoBand], hop: [SelfEchoBand]) {
-        let reference = previous.reference + current.reference
-        let capture = previous.capture + current.capture
+    func measure(reference: [Double], capture: [Double]) -> [SelfEchoBand] {
         let length = taper.count
-        let last = reference.count - length
-        let step = length / 2
-        let count = length / 2 + 1
-        var window = Array(repeating: SelfEchoBand(), count: count)
-        var hop = Array(repeating: SelfEchoBand(), count: count)
-        // Right-align complete Welch frames with the end shared by the window and hop.
-        // Only frames entirely inside the tagged hop contribute to its NER.
-        for start in stride(from: last % step, through: last, by: step) {
+        var bands = Array(repeating: SelfEchoBand(), count: length / 2 + 1)
+        for start in frameStarts(sampleCount: reference.count) {
             let renderFFT = transform(reference, start: start)
             let captureFFT = transform(capture, start: start)
-            let insideHop = start >= previous.reference.count
-            for bin in window.indices {
+            for bin in bands.indices {
                 let renderBin = SIMD2(renderFFT.real[bin], renderFFT.imaginary[bin])
                 let captureBin = SIMD2(captureFFT.real[bin], captureFFT.imaginary[bin])
-                window[bin].accumulate(render: renderBin, capture: captureBin)
-                if insideHop { hop[bin].accumulate(render: renderBin, capture: captureBin) }
+                bands[bin].accumulate(render: renderBin, capture: captureBin)
             }
         }
-        return (window, hop)
+        return bands
     }
 
     func coherence(_ bands: [SelfEchoBand]) -> Double? {
@@ -117,14 +77,39 @@ final class SelfEchoSpectrum {
         return echo > 0 ? SelfEchoHop.decibels(error / echo) : nil
     }
 
-    func learn(_ bands: [SelfEchoBand]) {
-        if learned == nil {
-            learned = bands
-            return
+    func learn(previous: SelfEchoHop, current: SelfEchoHop, bootstrapFloor: Double?) {
+        let first = measure(reference: previous.reference, capture: previous.capture)
+        let second = measure(reference: current.reference, capture: current.capture)
+        if let floor = bootstrapFloor {
+            guard previous.meetsBootstrapFloor(floor, configuration: configuration),
+                  current.meetsBootstrapFloor(floor, configuration: configuration),
+                  meetsBootstrapCoherence(first), meetsBootstrapCoherence(second) else { return }
         }
-        for bin in bands.indices {
-            learned?[bin].updateTransferStatistics(from: bands[bin], fraction: configuration.transferUpdateFraction)
+        let observed = zip(first, second).map { $0.combined(with: $1) }
+        let fraction = updateCount == 0 ? 1 : configuration.transferUpdateFraction
+        var updated = learned ?? observed
+        if learned != nil {
+            for bin in observed.indices {
+                updated[bin].updateTransferStatistics(from: observed[bin], fraction: fraction)
+            }
         }
+        learned = updated
+        fit.decay(by: 1 - fraction)
+        let starts = frameStarts(sampleCount: current.reference.count)
+        fit.accumulate(previous, starts: starts, length: taper.count, weight: fraction)
+        fit.accumulate(current, starts: starts, length: taper.count, weight: fraction)
+        impulse = fit.impulse()
+        updateCount += 1
+    }
+
+    func meetsBootstrapCoherence(_ bands: [SelfEchoBand]) -> Bool {
+        (coherence(bands) ?? 0) >= configuration.bootstrapCoherence
+    }
+
+    private func frameStarts(sampleCount: Int) -> StrideThrough<Int> {
+        let last = sampleCount - taper.count
+        let step = taper.count / 2
+        return stride(from: last % step, through: last, by: step)
     }
 
     private func transform(_ samples: [Double], start: Int) -> (real: [Double], imaginary: [Double]) {
@@ -140,5 +125,76 @@ final class SelfEchoSpectrum {
             }
         }
         return (real, imaginary)
+    }
+}
+
+/// The causal representation of H for sample-domain prediction. Fit the same qualified
+/// frames as the Welch estimate, using untapered lagged samples to avoid taper bias.
+private struct SelfEchoTransferFit {
+    private static let tapCount = 16
+    private var gram = Array(repeating: Array(repeating: 0.0, count: SelfEchoTransferFit.tapCount),
+                             count: SelfEchoTransferFit.tapCount)
+    private var cross = Array(repeating: 0.0, count: SelfEchoTransferFit.tapCount)
+
+    mutating func decay(by weight: Double) {
+        for row in cross.indices {
+            cross[row] *= weight
+            for column in 0...row { gram[row][column] *= weight }
+        }
+    }
+
+    mutating func accumulate(_ hop: SelfEchoHop, starts: StrideThrough<Int>, length: Int, weight: Double) {
+        hop.reference.withUnsafeBufferPointer { render in
+            hop.capture.withUnsafeBufferPointer { capture in
+                guard let input = render.baseAddress, let output = capture.baseAddress else { return }
+                for start in starts {
+                    // Every training target and all its predictor samples lie within this frame.
+                    let first = start + Self.tapCount - 1
+                    let count = vDSP_Length(length - Self.tapCount + 1)
+                    accumulateFrame(input: input + first, output: output + first, count: count, weight: weight)
+                }
+            }
+        }
+    }
+
+    private mutating func accumulateFrame(
+        input: UnsafePointer<Double>, output: UnsafePointer<Double>, count: vDSP_Length, weight: Double
+    ) {
+        var dot = 0.0
+        for row in cross.indices {
+            vDSP_dotprD(input - row, 1, output, 1, &dot, count)
+            cross[row] += weight * dot
+            for column in 0...row {
+                vDSP_dotprD(input - row, 1, input - column, 1, &dot, count)
+                gram[row][column] += weight * dot
+            }
+        }
+    }
+
+    func impulse() -> [Double] {
+        var lower = gram
+        var solution = cross
+        let loading = gram[0][0] * 1e-8
+        // Cholesky factorization and forward substitution.
+        for row in cross.indices {
+            for column in 0...row {
+                let product = (0..<column).reduce(0.0) { $0 + lower[row][$1] * lower[column][$1] }
+                let value = gram[row][column] - product
+                if row == column {
+                    guard value + loading > 0, value.isFinite else { return [] }
+                    lower[row][column] = sqrt(value + loading)
+                } else {
+                    lower[row][column] = value / lower[column][column]
+                    solution[row] -= lower[row][column] * solution[column]
+                }
+            }
+            solution[row] /= lower[row][row]
+        }
+        // Back substitution through the transposed factor.
+        for row in cross.indices.reversed() {
+            for column in (row + 1)..<cross.count { solution[row] -= lower[column][row] * solution[column] }
+            solution[row] /= lower[row][row]
+        }
+        return solution
     }
 }

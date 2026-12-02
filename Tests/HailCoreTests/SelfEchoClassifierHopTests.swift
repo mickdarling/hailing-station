@@ -1,3 +1,4 @@
+import Foundation
 import HailCore
 import Testing
 
@@ -7,7 +8,7 @@ struct SelfEchoClassifierHopTests {
         let fixture = SelfEchoFixture(mode: mode)
         // Give the VPIO bootstrap enough render energy while keeping the -24 dBFS probe unclipped.
         let scenario = mode == .frameCanceller
-            ? Scenario(fixture: fixture, floor: -69, calibrationEcho: -44, renderAnchor: -24)
+            ? Scenario(fixture: fixture, floor: -69, calibrationEcho: -24, renderAnchor: -24)
             : Scenario(fixture: fixture, floor: -68.2, calibrationEcho: -68.7, renderAnchor: -32.4)
         let clean = scenario.reply(scenario.firstProbe, echo: -24)
         let talkOver = scenario.reply(scenario.firstProbe + 1, echo: -44, content: .nearEnd(-20))
@@ -70,6 +71,7 @@ struct SelfEchoClassifierHopTests {
             scenario.expectMixed(tags, from: start, hops: 1)
             #expect(echoOnly.allSatisfy { $0.toSample <= start || $0.fromSample >= start + fixture.hopSize })
         }
+        scenario.expectOnlyPassingSubBlocks(in: echoOnly, probes: probes)
     }
 
     private struct Scenario {
@@ -107,6 +109,35 @@ struct SelfEchoClassifierHopTests {
             #expect(overlap.allSatisfy { $0.classification == .mixed })
             let mixedSamples = overlap.reduce(Int64(0)) { $0 + min($1.toSample, end) - max($1.fromSample, start) }
             #expect(mixedSamples == end - start)
+        }
+
+        func expectOnlyPassingSubBlocks(in spans: [SelfEchoTag], probes: [SelfEchoFixture.Block]) {
+            let hopSize = fixture.hopSize
+            for span in spans {
+                #expect(span.fromSample.isMultiple(of: hopSize) && span.toSample.isMultiple(of: hopSize))
+                for hop in Int(span.fromSample / hopSize)..<Int(span.toSample / hopSize) {
+                    let clean = reply(hop, echo: calibrationEcho)
+                    let actual = hop < firstProbe ? clean : probes[hop - firstProbe]
+                    expectSubBlocks(actual, predictedBy: clean)
+                }
+            }
+        }
+
+        private func expectSubBlocks(_ block: SelfEchoFixture.Block, predictedBy clean: SelfEchoFixture.Block) {
+            let voiceProcessing = fixture.mode == .voiceProcessing
+            let observed = voiceProcessing ? block.cleaned : block.raw
+            let predicted = voiceProcessing ? clean.cleaned : clean.raw
+            let count = observed.format.sampleRate / 100 * observed.format.channels
+            for start in stride(from: 0, to: observed.samples.count, by: count) {
+                let span = start..<min(start + count, observed.samples.count)
+                let echo = span.reduce(0.0) { $0 + pow(Double(predicted.samples[$1]), 2) }
+                let error = span.reduce(0.0) {
+                    $0 + pow(Double(observed.samples[$1]) - Double(predicted.samples[$1]), 2)
+                }
+                let residual = voiceProcessing ? span.reduce(0.0) { $0 + pow(Double(observed.samples[$1]), 2) } : error
+                #expect(echo > 0 && 10 * log10(error / echo) <= -25)
+                #expect(10 * log10(residual / (Double(span.count) * 32_768 * 32_768)) <= min(floor + 3, -60))
+            }
         }
     }
 }
