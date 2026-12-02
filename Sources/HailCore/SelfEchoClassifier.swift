@@ -120,25 +120,30 @@ public final class SelfEchoClassifier {
         guard referenceWindowDBFS >= configuration.referenceFloorDBFS else { return nil }
         let residual = current.residualDBFS(with: previous)
         guard let spectrum, let floor = noiseFloor.establishedDBFS else { return (.mixed, nil) }
-        let bands = spectrum.measure(reference: previous.reference + current.reference,
-                                     capture: previous.capture + current.capture)
-        guard let coherence = spectrum.coherence(bands) else { return (.mixed, nil) }
-        guard let nearEnd = spectrum.nearEndRatioDB(bands) else {
+        let bands = spectrum.measure(previous: previous, current: current)
+        guard let coherence = spectrum.coherence(bands.window) else { return (.mixed, nil) }
+        guard let nearEnd = spectrum.nearEndRatioDB(bands.window) else {
             if !spectrum.hasTransferModel, coherence >= configuration.bootstrapCoherence,
                let residual, residual <= floor {
-                spectrum.learn(bands)
+                spectrum.learn(bands.window)
             }
             return (.mixed, nil)
         }
 
         let coherent = coherence >= configuration.coherenceThreshold
         let quiet = nearEnd <= configuration.nearEndThresholdDB
-        let residualAtFloor = residual.map { $0 <= floor + configuration.residualHeadroomDB } ?? false
+        let residualLimit = floor + configuration.residualHeadroomDB
+        let residualAtFloor = residual.map { $0 <= residualLimit } ?? false
         let confidence = confidence(coherence: coherence, nearEndDB: nearEnd)
         guard coherent, quiet, floor <= configuration.echoOnlyFloorCeilingDBFS, residualAtFloor else {
             return (.mixed, confidence)
         }
-        spectrum.learn(bands)
+        // The tag covers only current. A louder preceding hop can dilute its near-end energy.
+        guard let hopNearEnd = spectrum.nearEndRatioDB(bands.hop), let hopResidual = current.cleanedCaptureDBFS,
+              hopNearEnd <= configuration.nearEndThresholdDB,
+              hopResidual <= residualLimit else { return (.mixed, confidence) }
+
+        spectrum.learn(bands.window)
         return (.echoOnly, confidence)
     }
 

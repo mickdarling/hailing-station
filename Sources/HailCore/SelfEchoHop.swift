@@ -24,7 +24,6 @@ extension SelfEchoClassifier {
 
         let analysisRate = 16_000
         let hopsPerSecond = 10
-        let windowHops = 2
         let welchFrameMilliseconds = 32
         let coherenceBandHz = 300...3_400
         let warmupHops = 5

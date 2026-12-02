@@ -39,8 +39,8 @@ struct SelfEchoBand {
 }
 
 /// Holds private spectral statistics for one classifier run. macOS and iOS both provide Accelerate.
-/// Per active hop this performs 22 length-512 FFTs, 11 × 257 spectral accumulations and O(257)
-/// decision/model work. Resampling adds O(input PCM count + 1,600) work per supplied stream.
+/// Per active hop this performs 22 length-512 FFTs and accumulates 11 × 257 bins for the window
+/// and 5 × 257 for the tagged hop. Resampling adds O(input PCM count + 1,600) work per supplied stream.
 final class SelfEchoSpectrum {
     private let configuration: SelfEchoClassifier.Configuration
     private let setup: FFTSetupD
@@ -71,23 +71,29 @@ final class SelfEchoSpectrum {
 
     func reset() { learned = nil }
 
-    func measure(reference: [Double], capture: [Double]) -> [SelfEchoBand] {
+    func measure(previous: SelfEchoHop, current: SelfEchoHop) -> (window: [SelfEchoBand], hop: [SelfEchoBand]) {
+        let reference = previous.reference + current.reference
+        let capture = previous.capture + current.capture
         let length = taper.count
-        let last = configuration.hopSamples * configuration.windowHops - length
+        let last = reference.count - length
         let step = length / 2
         let count = length / 2 + 1
-        var bands = Array(repeating: SelfEchoBand(), count: count)
-        // Right-align complete Welch frames so the 8 ms remainder precedes, rather than trails,
-        // the analysed frames. The time-domain level checks still use the full 200 ms.
+        var window = Array(repeating: SelfEchoBand(), count: count)
+        var hop = Array(repeating: SelfEchoBand(), count: count)
+        // Right-align complete Welch frames with the end shared by the window and hop.
+        // Only frames entirely inside the tagged hop contribute to its NER.
         for start in stride(from: last % step, through: last, by: step) {
             let renderFFT = transform(reference, start: start)
             let captureFFT = transform(capture, start: start)
-            for bin in bands.indices {
-                bands[bin].accumulate(render: SIMD2(renderFFT.real[bin], renderFFT.imaginary[bin]),
-                                      capture: SIMD2(captureFFT.real[bin], captureFFT.imaginary[bin]))
+            let insideHop = start >= previous.reference.count
+            for bin in window.indices {
+                let renderBin = SIMD2(renderFFT.real[bin], renderFFT.imaginary[bin])
+                let captureBin = SIMD2(captureFFT.real[bin], captureFFT.imaginary[bin])
+                window[bin].accumulate(render: renderBin, capture: captureBin)
+                if insideHop { hop[bin].accumulate(render: renderBin, capture: captureBin) }
             }
         }
-        return bands
+        return (window, hop)
     }
 
     func coherence(_ bands: [SelfEchoBand]) -> Double? {
