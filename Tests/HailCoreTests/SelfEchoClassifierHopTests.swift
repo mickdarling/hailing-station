@@ -77,6 +77,18 @@ struct SelfEchoClassifierHopTests {
 }
 
 struct SelfEchoClassifierBurstTests {
+    @Test func readyCancellerOutputBurstStaysMixedDespiteQuietAverages() {
+        let fixture = BurstFixture(mode: .frameCanceller, fractional: false)
+        let clean = fixture.reply(6, echoDBFS: -44)
+        let span = (2 * fixture.blockSamples)..<(3 * fixture.blockSamples)
+        let residual = fixture.reply(6, echoDBFS: -44, speech: span, burstDBFS: -57).cleaned
+        let burst = SelfEchoFixture.Block(reference: clean.reference, raw: clean.raw,
+                                         cleaned: residual, mode: .frameCanceller)
+        let tags = run([fixture.reply(5, echoDBFS: -44), burst], warmup: fixture.warmup)
+        #expect(!tags.contains { $0.classification == .echoOnly })
+        expectMixedCoverage(in: tags, over: fixture.span(startingAt: 5, count: 2))
+    }
+
     @Test(arguments: SelfEchoFixture.Mode.allCases)
     func burstRelativeFourMillisecondOnsetsStayMixedAcrossHop(mode: SelfEchoFixture.Mode) {
         let fixture = BurstFixture(mode: mode, fractional: false)
@@ -137,7 +149,8 @@ struct SelfEchoClassifierBurstTests {
         }
 
         func reply(
-            _ hop: Int, echoDBFS: Double, speech: Range<Int>? = nil, burstRatioDB: Double? = nil
+            _ hop: Int, echoDBFS: Double, speech: Range<Int>? = nil, burstRatioDB: Double? = nil,
+            burstDBFS: Double? = nil
         ) -> SelfEchoFixture.Block {
             let rate = Double(format.sampleRate)
             let broadband = SelfEchoFixture.render
@@ -150,9 +163,9 @@ struct SelfEchoClassifierBurstTests {
             if let speech {
                 let step = 2 * Double.pi * 731 / rate
                 let burst = speech.map { sin(step * (Double($0 - speech.lowerBound) + 0.5)) }
-                let burstDBFS = burstRatioDB.map { 20 * log10(rms(echo[speech]) / 32_768) + $0 }
+                let levelDBFS = burstDBFS ?? burstRatioDB.map { 20 * log10(rms(echo[speech]) / 32_768) + $0 }
                     ?? (-64 + 10 * log10(Double(hopSamples) / Double(speech.count)))
-                nearEnd.replaceSubrange(speech, with: scaled(burst, dbFS: burstDBFS))
+                nearEnd.replaceSubrange(speech, with: scaled(burst, dbFS: levelDBFS))
             }
             let raw = zip(echo, nearEnd).map(+)
             let cleaned = mode == .voiceProcessing ? raw.map { $0 * pow(10, -26.0 / 20) } : nearEnd

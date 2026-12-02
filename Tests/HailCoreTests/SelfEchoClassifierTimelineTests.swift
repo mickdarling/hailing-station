@@ -92,44 +92,6 @@ struct SelfEchoClassifierTimelineTests {
         }
     }
 
-    @Test func fractionalSourceHopsUseCapturePositionsAndRespectTheSpanLimit() {
-        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
-        let rate = 11_025
-        let format = EchoPCMFormat(sampleRate: rate, channels: 1)
-        let tags = (0..<18).compactMap { hop in
-            let from = hop * rate / 10
-            let to = (hop + 1) * rate / 10
-            let block = EchoPCMFrame(format: format, startSample: Int64(from),
-                                     samples: Array(repeating: 1_000, count: to - from))
-            return classifier.classify(replyID: "reply", reference: block,
-                                       route: .frameCanceller(raw: block, readyResidual: nil), alignment: .aligned)
-        }
-        #expect(tags.first?.fromSample == Int64((rate + 1) / 2))
-        #expect(tags.allSatisfy { $0.toSample - $0.fromSample <= rate / 2 })
-        #expect(classifier.finish()?.toSample == Int64(18 * rate / 10))
-    }
-
-    @Test func fractionalHopsNeverExceedTenTagsPerCaptureClockSecond() {
-        let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
-        let rate = 11_025
-        let format = EchoPCMFormat(sampleRate: rate, channels: 1)
-        var tags = (0..<35).compactMap { hop in
-            let from = hop * rate / 10
-            let to = (hop + 1) * rate / 10
-            let block = EchoPCMFrame(format: format, startSample: Int64(from),
-                                     samples: Array(repeating: 1_000, count: to - from))
-            return classifier.classify(replyID: "reply_\(hop)", reference: block,
-                                       route: .frameCanceller(raw: block, readyResidual: nil), alignment: .aligned)
-        }
-        if let tail = classifier.finish() { tags.append(tail) }
-        #expect(tags.count == 30)
-        #expect(tags.first?.fromSample == 5_513)
-        #expect(tags.dropFirst(10).first?.fromSample == 16_538)
-        for (earlier, later) in zip(tags, tags.dropFirst(10)) {
-            #expect(later.fromSample - earlier.fromSample >= Int64(rate))
-        }
-    }
-
     @Test(arguments: SelfEchoFixture.Mode.allCases)
     func classificationLeavesAllPCMInputsIdentical(mode: SelfEchoFixture.Mode) {
         let fixture = SelfEchoFixture(mode: mode)

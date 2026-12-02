@@ -31,7 +31,6 @@ public final class SelfEchoClassifier {
     private var enabled: Bool
     private var timeline: SelfEchoTimeline?
     private var pending: SelfEchoTag?
-    private var tagRate = SelfEchoTagRate()
 
     public init(configuration: Configuration = Configuration()) {
         self.configuration = configuration
@@ -50,11 +49,11 @@ public final class SelfEchoClassifier {
     public func reset() {
         timeline = nil
         pending = nil
-        tagRate = SelfEchoTagRate()
     }
 
-    /// Submit one 100 ms block. Every usable frame must match the reference's format and span.
-    /// At rates with fractional hop sizes, use boundaries floor(n × rate / 10) relative to the run start.
+    /// Submit one nominal 100 ms block. Every usable frame must match the reference's format and span.
+    /// Use boundaries n × rate / 10 relative to the run start. Round down until a block reaches the
+    /// warm-up end (500 ms rounded up to a sample), then round subsequent boundaries up.
     /// The reference supplies the capture clock even for masked blocks, whose sample values are ignored.
     /// Use nil replyID when the reference does not belong to a reply.
     ///
@@ -71,19 +70,19 @@ public final class SelfEchoClassifier {
         let eligibleStart = accept(reference, end: end, route: route)
         guard alignment == .aligned, let start = eligibleStart, let replyID, route.matches(reference),
               referenceIsActive(reference) else {
-            return emit(append(nil))
+            return append(nil)
         }
         // echo_only is deferred to a v2 calibrated on S0 lab recordings.
         // Until then every active, aligned hop that passes the gates is mixed to preserve possible near-end speech.
         let tag = SelfEchoTag(replyID: replyID, fromSample: start, toSample: end, classification: .mixed,
                               confidence: nil)
-        return emit(append(tag))
+        return append(tag)
     }
 
     /// Returns the final pending span and ends the run. Call before a run ends if its last tag is still useful.
     public func finish() -> SelfEchoTag? {
         defer { reset() }
-        return emit(pending)
+        return pending
     }
 
     private func accept(_ reference: EchoPCMFrame, end: Int64, route: Route) -> Int64? {
@@ -92,9 +91,10 @@ public final class SelfEchoClassifier {
         if timeline?.end != start || timeline?.format != format
             || timeline?.isVoiceProcessing != route.isVoiceProcessing {
             reset()
-            timeline = SelfEchoTimeline(format: format, isVoiceProcessing: route.isVoiceProcessing, end: start)
+            timeline = SelfEchoTimeline(format: format, isVoiceProcessing: route.isVoiceProcessing, end: start,
+                                        configuration: configuration)
         }
-        let eligibleStart = timeline?.eligibleStart(configuration: configuration)
+        let eligibleStart = timeline?.eligibleStart(before: end)
         guard timeline?.advance(to: end, configuration: configuration) == true else {
             reset()
             return nil
@@ -117,11 +117,6 @@ public final class SelfEchoClassifier {
 }
 
 private extension SelfEchoClassifier {
-    func emit(_ tag: SelfEchoTag?) -> SelfEchoTag? {
-        guard let tag, let timeline else { return nil }
-        return tagRate.admit(tag, sampleRate: timeline.format.sampleRate, limit: configuration.hopsPerSecond)
-    }
-
     func append(_ tag: SelfEchoTag?) -> SelfEchoTag? {
         let old = pending
         guard let tag, let timeline else {

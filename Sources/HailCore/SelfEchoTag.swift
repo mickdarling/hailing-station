@@ -37,62 +37,44 @@ public struct SelfEchoTag: Equatable, Sendable {
     }
 }
 
-struct SelfEchoTagRate {
-    private var recentStarts: [Int64] = []
-
-    mutating func admit(_ tag: SelfEchoTag, sampleRate: Int, limit: Int) -> SelfEchoTag? {
-        var admitted = tag
-        if recentStarts.count == limit, let oldest = recentStarts.first {
-            // Enforce the cap in every half-open capture-clock second. A clipped warm-up
-            // start can be a sample later than the corresponding hop boundary one second later.
-            if tag.fromSample - oldest < Int64(sampleRate) {
-                let (start, overflow) = oldest.addingReportingOverflow(Int64(sampleRate))
-                guard !overflow, let clipped = SelfEchoTag(replyID: tag.replyID, fromSample: start,
-                                                            toSample: tag.toSample,
-                                                            classification: tag.classification,
-                                                            confidence: tag.confidence) else { return nil }
-                admitted = clipped
-            }
-            recentStarts.removeFirst()
-        }
-        recentStarts.append(admitted.fromSample)
-        return admitted
-    }
-}
-
 struct SelfEchoTimeline {
     let format: EchoPCMFormat
     let isVoiceProcessing: Bool
     private(set) var end: Int64
-    private var warmupHops = 0
     private var phase = 0
-    private let start: Int64
+    private let warmupEnd: Int64?
 
-    init(format: EchoPCMFormat, isVoiceProcessing: Bool, end: Int64) {
+    init(format: EchoPCMFormat, isVoiceProcessing: Bool, end: Int64,
+         configuration: SelfEchoClassifier.Configuration) {
         self.format = format
         self.isVoiceProcessing = isVoiceProcessing
         self.end = end
-        start = end
-    }
-
-    func eligibleStart(configuration: SelfEchoClassifier.Configuration) -> Int64? {
-        guard warmupHops == configuration.warmupHops else { return nil }
         let hops = configuration.hopsPerSecond
         let rate = format.sampleRate
         // A fractional sample at the warm-up boundary still belongs to warm-up.
+        let warmupHops = configuration.warmupHops
         let duration = rate / hops * warmupHops + (rate % hops * warmupHops + hops - 1) / hops
-        let (warmupEnd, overflow) = start.addingReportingOverflow(Int64(duration))
-        return overflow ? nil : max(warmupEnd, end)
+        let (cutoff, overflow) = end.addingReportingOverflow(Int64(duration))
+        warmupEnd = overflow ? nil : cutoff
+    }
+
+    func eligibleStart(before nextEnd: Int64) -> Int64? {
+        guard let warmupEnd else { return nil }
+        let start = max(warmupEnd, end)
+        return start < nextEnd ? start : nil
     }
 
     mutating func advance(to nextEnd: Int64, configuration: SelfEchoClassifier.Configuration) -> Bool {
         let hops = configuration.hopsPerSecond
         let nextPhase = phase + format.sampleRate % hops
-        let count = format.sampleRate / hops + nextPhase / hops
+        // Round up beyond warm-up so any ten-hop stride from an eligible start is at least one second,
+        // including when the first start was clipped up to the warm-up boundary.
+        let rounding = warmupEnd.map { end >= $0 } == true ? hops - 1 : 0
+        let carry = (nextPhase + rounding) / hops
+        let count = format.sampleRate / hops + carry
         guard nextEnd - end == count else { return false }
-        phase = nextPhase % hops
+        phase = nextPhase - carry * hops
         end = nextEnd
-        warmupHops = min(warmupHops + 1, configuration.warmupHops)
         return true
     }
 
