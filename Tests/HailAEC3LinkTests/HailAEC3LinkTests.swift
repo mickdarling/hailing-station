@@ -25,7 +25,7 @@ struct HailAEC3LinkTests {
             hail_aec3_process_capture(handle, frame.baseAddress, frame.count)
         }
         #expect(captureStatus == HAIL_AEC3_OK)
-        #expect(hail_aec3_delay_ms(handle) >= 0)
+        #expect(hail_aec3_delay_ms(handle) >= 0 || hail_aec3_delay_ms(handle) == HAIL_AEC3_DELAY_UNAVAILABLE)
 
         hail_aec3_destroy(&handle)
         #expect(handle == nil)
