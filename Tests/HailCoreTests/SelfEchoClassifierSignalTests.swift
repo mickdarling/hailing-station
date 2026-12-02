@@ -76,6 +76,33 @@ struct SelfEchoClassifierSignalTests {
         #expect(classifier.finish() == nil)
     }
 
+    @Test(arguments: SelfEchoFixture.Mode.allCases)
+    func activeAlignedHopWithoutReplyIDIsNeverTagged(mode: SelfEchoFixture.Mode) {
+        let fixture = SelfEchoFixture(mode: mode)
+        let warmup = (0..<quietHops).map { fixture.block($0, .silence) }
+        // The broadband reference is about -14 dBFS, above the -50 dBFS activity floor.
+        let probe = fixture.block(quietHops, .echo)
+        let route: SelfEchoClassifier.Route = mode == .frameCanceller
+            ? .frameCanceller(raw: probe.raw, readyResidual: nil) : probe.route
+
+        func tags(replyID: String?) -> [SelfEchoTag] {
+            let classifier = SelfEchoClassifier(configuration: .init(enabled: true))
+            for block in warmup {
+                _ = classifier.classify(replyID: nil, reference: block.reference,
+                                        route: block.route, alignment: .aligned)
+            }
+            let tag = classifier.classify(replyID: replyID, reference: probe.reference,
+                                          route: route, alignment: .aligned)
+            return [tag, classifier.finish()].compactMap { $0 }
+        }
+
+        #expect(tags(replyID: nil).isEmpty)
+        let control = tags(replyID: "reply")
+        let start = probe.reference.startSample
+        #expect(control.map(\.replyID) == ["reply"])
+        expectMixedCoverage(in: control, over: start..<(start + fixture.hopSize))
+    }
+
     @Test func renderSilenceClosesAnEarlierSpan() {
         let fixture = SelfEchoFixture(mode: .frameCanceller)
         let tags = fixture.run(count: 15) { (2..<8).contains($0) ? .echo : .silence }
