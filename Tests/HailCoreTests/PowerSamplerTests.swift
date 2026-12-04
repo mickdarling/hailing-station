@@ -138,3 +138,63 @@ struct PowerSamplerTests {
         #expect(battery.level == nil)
     }
 }
+
+extension PowerSamplerTests {
+    @Test func recordsReturnToLaunchModeAfterDifferentForegroundMode() throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let clock = FakeClock()
+        let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
+                                   now: { clock.date }, instant: { clock.instant })
+
+        try sampler.sample(.launch, mode: .ambientOn)
+        clock.advance(900)
+        try sampler.sample(.foreground, mode: .privacy)
+        clock.advance(900)
+        try sampler.sample(.modeChange, mode: .ambientOn)
+        clock.advance(2_700)
+        try sampler.sample(.periodic, mode: .ambientOn)
+
+        let samples = try fixture.store.load(now: clock.date)
+        #expect(samples.map(\.trigger) == [.launch, nil, .modeChange, .periodic])
+        #expect(samples.map(\.mode) == [.ambientOn, .privacy, .ambientOn, .ambientOn])
+        #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 900, 1_800, 4_500])
+    }
+
+    @Test func recordsReturnToLaunchModeAfterDifferentPeriodicMode() throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let clock = FakeClock()
+        let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
+                                   now: { clock.date }, instant: { clock.instant })
+
+        try sampler.sample(.launch, mode: .ambientOn)
+        clock.advance(900)
+        try sampler.sample(.periodic, mode: .ambientOff)
+        clock.advance(900)
+        try sampler.sample(.modeChange, mode: .ambientOn)
+
+        let samples = try fixture.store.load(now: clock.date)
+        #expect(samples.map(\.trigger) == [.launch, .periodic, .modeChange])
+        #expect(samples.map(\.mode) == [.ambientOn, .ambientOff, .ambientOn])
+    }
+
+    @Test func skipsRepeatedModeChangeWhenRecordedModeIsUnchanged() throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let clock = FakeClock()
+        let battery = FakeBattery()
+        let sampler = PowerSampler(battery: battery, store: fixture.store,
+                                   now: { clock.date }, instant: { clock.instant })
+
+        try sampler.sample(.launch, mode: .ambientOff)
+        clock.advance(900)
+        try sampler.sample(.modeChange, mode: .ambientOn)
+        clock.advance(900)
+        try sampler.sample(.modeChange, mode: .ambientOn)
+
+        let samples = try fixture.store.load(now: clock.date)
+        #expect(samples.map(\.trigger) == [.launch, .modeChange])
+        #expect(battery.reads == 2)
+    }
+}

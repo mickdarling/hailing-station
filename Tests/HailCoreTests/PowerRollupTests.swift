@@ -24,6 +24,16 @@ struct PowerRollupTests {
         #expect(off.percentPerHour == nil)
     }
 
+    @Test func creditsPrivacyOnlyUntilTheReturnToAmbientOn() throws {
+        let samples = [sample(-75, 0.90), sample(-60, 0.89, mode: .privacy), sample(-45, 0.88), sample(0, 0.85)]
+        let rollup = PowerRollup(samples: samples, now: now)
+        let ambient = try estimate(.ambientOn, in: rollup)
+        let privacy = try estimate(.privacy, in: rollup)
+
+        #expect(ambient.unpluggedHours * 60 == 60)
+        #expect(privacy.unpluggedHours * 60 == 15)
+    }
+
     @Test func excludesIntervalsOnBothSidesOfUnusableSamples() throws {
         let samples = [
             sample(-390, 0.90), sample(-375, 0.89, charging: .charging), sample(-360, 0.88),

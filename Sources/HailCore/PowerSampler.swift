@@ -19,7 +19,7 @@ public final class PowerSampler {
     private let instant: @MainActor () -> ContinuousClock.Instant
     private let sleepUntil: @MainActor (ContinuousClock.Instant) async throws -> Void
     private var periodicBaseline: ContinuousClock.Instant?
-    private var modeAtLastChange: PowerMode?
+    private var lastRecordedMode: PowerMode?
     private var lastLifecycle: LifecycleEvent?
     private var running = false
 
@@ -42,14 +42,14 @@ public final class PowerSampler {
         let at = instant()
         if trigger == .periodic, let baseline = periodicBaseline,
            baseline.duration(to: at) < Self.periodicInterval { return }
-        if trigger == .modeChange, modeAtLastChange == mode { return }
+        if trigger == .modeChange, lastRecordedMode == mode { return }
         if let last = lastLifecycle, last.trigger == trigger, last.mode == mode,
            last.at.duration(to: at) < Self.duplicateWindow { return }
 
         let timestamp = now()
         let sample = PowerSample(timestamp: timestamp, mode: mode, battery: battery.readBattery(), trigger: trigger)
         try store.append(sample, now: timestamp)
-        if modeAtLastChange == nil || trigger == .modeChange { modeAtLastChange = mode }
+        lastRecordedMode = mode
         if periodicBaseline == nil || trigger == .periodic { periodicBaseline = at }
         switch trigger {
         case .launch, .background, .foreground:
