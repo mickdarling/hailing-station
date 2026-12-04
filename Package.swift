@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "HailProtocol", targets: ["HailProtocol"]),
         // Terminal logic: protocols for every module (#3), implementations arrive per issue.
         .library(name: "HailCore", targets: ["HailCore"]),
+        .library(name: "HailAEC3Canceller", targets: ["HailAEC3Canceller"]),
         // Host daemon library (#10) and its executable.
         .library(name: "HailDaemonKit", targets: ["HailDaemonKit"]),
         .executable(name: "haild", targets: ["haild"]),
@@ -30,6 +31,9 @@ let package = Package(
             checksum: "daa2350fbe527534cd13a6215fbe40e68b654e09c99010daefd3c43cad716920"
         ),
         .testTarget(name: "HailAEC3LinkTests", dependencies: ["HailAEC3"], swiftSettings: strict),
+        .target(name: "HailAEC3Canceller", dependencies: ["HailCore", "HailAEC3"], swiftSettings: strict),
+        .testTarget(name: "HailAEC3CancellerTests", dependencies: ["HailAEC3Canceller", "HailCore"],
+                    swiftSettings: strict),
 
         .target(name: "HailProtocol", swiftSettings: strict),
         .target(

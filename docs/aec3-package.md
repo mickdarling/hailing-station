@@ -2,8 +2,9 @@
 
 S1a produces the static C library, public header, module map and redistribution notices in
 `HailAEC3.xcframework.zip`. S1b pins the published ZIP in the SwiftPM binary target
-`HailAEC3`. Only `HailAEC3LinkTests` depends on it. S2b will adapt the fixed 10 ms C calls
-to HailCore’s canceller-neutral `FrameEchoCanceller` timeline.
+`HailAEC3`. `HailAEC3LinkTests` exercises its C ABI directly. The separate
+`HailAEC3Canceller` library adapts the fixed 10 ms C calls to HailCore’s
+canceller-neutral `FrameEchoCanceller` timeline. S3 owns application integration.
 
 - Release asset for [`aec3-v1-daa2350f`](https://github.com/mickdarling/hailing-station/releases/download/aec3-v1-daa2350f/HailAEC3.xcframework.zip)
 - SHA-256 `daa2350fbe527534cd13a6215fbe40e68b654e09c99010daefd3c43cad716920`
@@ -128,6 +129,46 @@ thresholds of **both** `normal_tuning` and `nearend_tuning`, reducing suppressio
 This is an experimental S0 input, not a validated tuning result. NS uses its
 upstream default level when on. Both AGCs, mobile AEC and forced HPF remain off;
 delay/filter behavior otherwise uses upstream defaults.
+
+## Swift canceller (#1225, S2b-2)
+
+`AEC3EchoCanceller.register(in:)` adds the `aec3` factory to a registry. The standard
+configuration selects it for qualified Mac and iPad-app-on-Mac room outputs. Every
+resolution creates a fresh instance. With no registration those routes mask, and
+verified private headphones continue to select `none`.
+
+The wrapper accepts interleaved PCM16 at 16, 32 or 48 kHz with one or two channels.
+Unsupported formats fail closed. Resampling is outside this slice. The native
+handle uses the `HAIL_AEC3_CONFIG_INIT` defaults. The owner serializes calls on a
+lane that permits allocation. Each full block runs inline, feeding the reference
+first and using silence for uncovered reference positions. Supply actual playout
+on the capture clock before the corresponding capture block completes.
+
+The output is delayed by one 10 ms block on the capture timeline. The first 200 ms
+of native blocks warm up. Ready output also requires a native delay estimate. A
+returned callback containing any warm-up or unavailable samples is entirely silent
+and carries masking diagnostics. A capture gap or overlap drops queued reference,
+capture and output, recreates the handle, and masks the discontinuous callback's
+source interval when due. Reconfiguration starts a fresh timeline, while reset
+releases the handle and requires configuration before processing resumes. Errors
+latch until reset.
+
+Ready output carries the native delay estimate and, during sustained reference
+and capture activity, a rolling whole-decibel ratio of capture input to cleaned
+output power. The ERLE estimate can include near-end energy during double-talk.
+Both metrics are content-free. The delay is an internal estimate in milliseconds.
+
+`HailAEC3CancellerTests` uses generated signals for echo reduction, double-talk,
+delay convergence, framing, determinism, lifecycle and route coverage. These tests
+exercise the packaged archive locally on macOS. S0 owns real-room tuning and S3
+owns the capture wiring needed for live qualification.
+
+The 16 kHz synthetic delayed-and-decaying room response measured **22.69 dB ERLE**
+over the echo-only window. Template projection over double-talk measured **1.30 dB
+near-end loss**, within the 6 dB bound (a factor of two in amplitude). The AEC3
+filter passed 15 tests in the bundle built by
+`swift build --build-tests -j 2 -Xswiftc -warnings-as-errors`.
+Repo-wide `swiftlint lint --strict` reported zero violations.
 
 ## Verification and size method
 

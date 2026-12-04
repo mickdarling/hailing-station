@@ -1,0 +1,129 @@
+@testable import HailAEC3Canceller
+import HailCore
+import Testing
+
+struct AEC3FailureTests {
+    private let format = EchoPCMFormat(sampleRate: 16_000, channels: 1)
+
+    @Test(arguments: [16_000, 32_000, 48_000], [1, 2])
+    func acceptsSupportedFormats(rate: Int, channels: Int) throws {
+        let format = EchoPCMFormat(sampleRate: rate, channels: channels)
+        let canceller = AEC3EchoCanceller()
+        try canceller.configure(format: format)
+        let samples = [Int16](repeating: 0, count: rate / 100 * channels)
+        let frame = EchoPCMFrame(format: format, startSample: 0, samples: samples)
+        try canceller.render(reference: frame)
+        let result = try canceller.process(capture: frame)
+        #expect(canceller.outputLatencySamples == Int64(rate / 100))
+        #expect(result.frame.startSample == -canceller.outputLatencySamples)
+        #expect(result.frame.samples == samples)
+        #expect(result.diagnostics.requiresMasking)
+        #expect(result.diagnostics.coarseERLEDecibels == nil)
+    }
+
+    @Test(arguments: [EchoPCMFormat(sampleRate: 44_100, channels: 1),
+                      EchoPCMFormat(sampleRate: 16_000, channels: 3),
+                      EchoPCMFormat(sampleRate: 0, channels: 0)])
+    func unsupportedFormatsFailClosed(unsupported: EchoPCMFormat) throws {
+        let canceller = AEC3EchoCanceller()
+        try canceller.configure(format: format)
+        #expect(throws: EchoCancellerError.unsupportedFormat) { try canceller.configure(format: unsupported) }
+        #expect(canceller.diagnostics == EchoDiagnostics(state: .failed(.unsupportedFormat)))
+        #expect(throws: EchoCancellerError.unsupportedFormat) { try canceller.process(capture: validFrame) }
+    }
+
+    @Test func invalidReferenceAndCaptureFailClosed() throws {
+        let stereo = EchoPCMFormat(sampleRate: 16_000, channels: 2)
+        let cases = [
+            EchoPCMFrame(format: stereo, startSample: 0, samples: [1]),
+            EchoPCMFrame(format: stereo, startSample: 0, samples: []),
+            EchoPCMFrame(format: stereo, startSample: .max, samples: [1, 2]),
+            validFrame
+        ]
+        let canceller = AEC3EchoCanceller()
+        for frame in cases {
+            try canceller.configure(format: stereo)
+            #expect(throws: EchoCancellerError.invalidFrame) { try canceller.render(reference: frame) }
+            #expect(canceller.diagnostics == EchoDiagnostics(state: .failed(.invalidFrame)))
+            canceller.reset()
+            try canceller.configure(format: stereo)
+            #expect(throws: EchoCancellerError.invalidFrame) { try canceller.process(capture: frame) }
+            #expect(canceller.diagnostics.requiresMasking)
+            canceller.reset()
+        }
+        try canceller.configure(format: format)
+        let unrepresentable = EchoPCMFrame(format: format, startSample: .min, samples: [1])
+        #expect(throws: EchoCancellerError.invalidFrame) { try canceller.process(capture: unrepresentable) }
+        #expect(canceller.diagnostics == EchoDiagnostics(state: .failed(.invalidFrame)))
+    }
+
+    @Test(arguments: NativeFailure.allCases)
+    func nativeFailuresPersistUntilReset(failure: NativeFailure) throws {
+        let injection = FailureInjection(failure: failure)
+        let canceller = AEC3EchoCanceller(calls: injection.calls())
+        if failure == .create {
+            #expect(throws: EchoCancellerError.processingFailed) { try canceller.configure(format: format) }
+        } else {
+            try canceller.configure(format: format)
+            #expect(throws: EchoCancellerError.processingFailed) { try canceller.process(capture: validFrame) }
+        }
+        #expect(canceller.diagnostics == EchoDiagnostics(state: .failed(.processingFailed)))
+        #expect(injection.destroyedHandles == (failure == .create ? 0 : 1))
+        injection.failure = nil
+        #expect(throws: EchoCancellerError.processingFailed) { try canceller.render(reference: validFrame) }
+        #expect(throws: EchoCancellerError.processingFailed) { try canceller.process(capture: validFrame) }
+        #expect(throws: EchoCancellerError.processingFailed) { try canceller.configure(format: format) }
+        canceller.reset()
+        #expect(canceller.diagnostics.state == .unconfigured)
+        try canceller.configure(format: format)
+        let first = try canceller.process(capture: validFrame)
+        #expect(first.diagnostics.requiresMasking)
+        #expect(first.frame.samples.allSatisfy { $0 == 0 })
+    }
+
+    @Test func unavailableDelayKeepsOutputMaskedAfterWarmUp() throws {
+        var calls = AEC3NativeCalls()
+        calls.delay = { _ in -4 } // HAIL_AEC3_DELAY_UNAVAILABLE
+        let canceller = AEC3EchoCanceller(calls: calls)
+        try canceller.configure(format: format)
+        let frame = EchoPCMFrame(format: format, startSample: 0, samples: [Int16](repeating: 99, count: 4_000))
+        let result = try canceller.process(capture: frame)
+        #expect(result.diagnostics == EchoDiagnostics(state: .adapting))
+        #expect(result.frame.samples.allSatisfy { $0 == 0 })
+    }
+
+    private var validFrame: EchoPCMFrame {
+        EchoPCMFrame(format: format, startSample: 0, samples: [Int16](repeating: 99, count: 160))
+    }
+}
+
+enum NativeFailure: CaseIterable {
+    case create, render, capture, delay
+}
+
+private final class FailureInjection {
+    var failure: NativeFailure?
+    private(set) var destroyedHandles = 0
+
+    init(failure: NativeFailure) { self.failure = failure }
+
+    func calls() -> AEC3NativeCalls {
+        let native = AEC3NativeCalls()
+        var calls = native
+        calls.create = { rate, channels in
+            self.failure == .create ? nil : native.create(rate, channels)
+        }
+        calls.render = { handle, frame, count in
+            self.failure == .render ? -3 : native.render(handle, frame, count)
+        }
+        calls.capture = { handle, frame, count in
+            self.failure == .capture ? -3 : native.capture(handle, frame, count)
+        }
+        calls.delay = { handle in self.failure == .delay ? -1 : native.delay(handle) }
+        calls.destroy = { handle in
+            if handle?.pointee != nil { self.destroyedHandles += 1 }
+            native.destroy(handle)
+        }
+        return calls
+    }
+}
