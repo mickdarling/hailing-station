@@ -1,5 +1,5 @@
 import Foundation
-import HailAEC3Canceller
+@testable import HailAEC3Canceller
 import HailCore
 import Testing
 
@@ -9,11 +9,11 @@ struct HailAEC3CancellerTests {
     @Test func echoOnlyAndDoubleTalk() throws {
         let signal = AEC3TestSignal(rate: rate, seconds: 14, doubleTalk: true)
         let block = rate / 100
-        let output = try signal.run(captureSizes: [block], renderSizes: [block])
+        let (output, latency) = try signal.run(captureSizes: [block], renderSizes: [block])
         let echoOnly = (6 * rate)..<(9 * rate)
-        let erle = 10 * log10(energy(signal.echo[echoOnly]) / energy(output[echoOnly.mapBounds(by: block)]))
+        let erle = 10 * log10(energy(signal.echo[echoOnly]) / energy(output[echoOnly.mapBounds(by: latency)]))
         let voiced = (10 * rate + rate / 4)..<(13 * rate - rate / 4)
-        let gain = nearEndGain(signal.near, output: output, interval: voiced, latency: block)
+        let gain = nearEndGain(signal.near, output: output, interval: voiced, latency: latency)
         let nearEndLoss = -20 * log10(gain)
         print(String(format: "AEC3 synthetic erle_db=%.2f nearend_loss_db=%.2f", erle, nearEndLoss))
         #expect(erle.isFinite && erle >= 20)
@@ -23,7 +23,7 @@ struct HailAEC3CancellerTests {
 
     @Test func delayBecomesAvailableAndReady() throws {
         let signal = AEC3TestSignal(rate: rate, seconds: 3)
-        let canceller = AEC3EchoCanceller()
+        let canceller = AEC3EchoCanceller(calls: AEC3NativeCalls(), executor: aec3Inline)
         #expect(canceller.diagnostics.state == .unconfigured)
         try canceller.configure(format: signal.format)
         #expect(canceller.diagnostics.state == .adapting)
@@ -86,15 +86,12 @@ struct HailAEC3CancellerTests {
         samples.reduce(0.0) { $0 + Double($1) * Double($1) }
     }
 
-    /// Fit the known, independently generated voiced source, allowing the native filterbank's group delay.
+    /// Project onto the known voiced source at the declared capture position.
     private func nearEndGain(_ near: [Int16], output: [Int16], interval: Range<Int>, latency: Int) -> Double {
-        let power = energy(near[interval])
-        return (0...(rate / 100)).map { lag in
-            let cleaned = output[interval.mapBounds(by: latency + lag)]
-            return zip(near[interval], cleaned).reduce(0.0) {
-                $0 + Double($1.0) * Double($1.1)
-            } / power
-        }.max() ?? 0
+        let cleaned = output[interval.mapBounds(by: latency)]
+        return zip(near[interval], cleaned).reduce(0.0) {
+            $0 + Double($1.0) * Double($1.1)
+        } / energy(near[interval])
     }
 }
 

@@ -1,5 +1,5 @@
 import Foundation
-import HailAEC3Canceller
+@testable import HailAEC3Canceller
 import HailCore
 import Testing
 
@@ -44,8 +44,9 @@ struct AEC3TestSignal {
 
     /// Delivers a different sequence of reference and capture callback sizes. Each position's
     /// reference is submitted before capture, and the input origin is deliberately off the 10 ms grid.
-    func run(captureSizes: [Int], renderSizes: [Int], alignedPrefix: Int = 0) throws -> [Int16] {
-        let canceller = AEC3EchoCanceller()
+    func run(captureSizes: [Int], renderSizes: [Int], alignedPrefix: Int = 0)
+        throws -> (samples: [Int16], latency: Int) {
+        let canceller = AEC3EchoCanceller(calls: AEC3NativeCalls(), executor: aec3Inline)
         try canceller.configure(format: format)
         let latency = canceller.outputLatencySamples
         let origin: Int64 = 73
@@ -54,7 +55,7 @@ struct AEC3TestSignal {
         var renderPosition = 0
         var renderIndex = 0
         var output: [Int16] = []
-        let aligned = spans(0..<alignedPrefix, sizes: [Int(latency)])
+        let aligned = spans(0..<alignedPrefix, sizes: [format.sampleRate / 100])
         let remaining = spans(alignedPrefix..<end, sizes: captureSizes)
         for (index, span) in (aligned + remaining).enumerated() {
             while renderPosition < span.upperBound {
@@ -71,7 +72,7 @@ struct AEC3TestSignal {
             if index == 0 { #expect(result.diagnostics.requiresMasking) }
             output.append(contentsOf: result.frame.samples)
         }
-        return output
+        return (output, Int(latency))
     }
 
     func frame(_ pcm: [Int16], span: Range<Int>, origin: Int64 = 0) -> EchoPCMFrame {
@@ -90,3 +91,5 @@ struct AEC3TestSignal {
         return spans
     }
 }
+
+@Sendable func aec3Inline(_ work: @escaping @Sendable () -> Void) { work() }

@@ -1,26 +1,28 @@
 public import HailCore
 
 /// Owns one capture run. Serialize all calls, including diagnostics access and reset, on its owner.
-/// Native processing runs inline once a 10 ms block is full. Call from a lane that permits allocation.
+/// The owner can allocate when assembling blocks but never waits for native processing on submission.
 public final class AEC3EchoCanceller: FrameEchoCanceller {
     private static let warmUpBlocks = 20
-    private let calls: AEC3NativeCalls
-    private var native: AEC3Native?
+    private let worker: AEC3Worker
+    private let lagOverride: Int64?
     private var format: EchoPCMFormat?
+    private var blockSamples: Int64 = 0
+    private var nativeLag: Int64 = 0
     private var nextCaptureSample: Int64?
-    private var discontinuityEnd = Int64.min
+    private var readyFrom: Int64 = .max
     private var captureTail: [Int16] = []
     private var reference = AEC3PCMBuffer()
-    private var cleaned = AEC3PCMBuffer()
-    private var warmUpRemaining = AEC3EchoCanceller.warmUpBlocks
-    private var erle = AEC3ERLE()
 
-    public private(set) var diagnostics = EchoDiagnostics(state: .unconfigured)
-    public var outputLatencySamples: Int64 { Int64((format?.sampleRate ?? 0) / 100) }
+    public var diagnostics: EchoDiagnostics { worker.diagnostics }
+    public var outputLatencySamples: Int64 { blockSamples + nativeLag }
 
     public convenience init() { self.init(calls: AEC3NativeCalls()) }
 
-    init(calls: AEC3NativeCalls) { self.calls = calls }
+    init(calls: AEC3NativeCalls, executor: AEC3Worker.Executor? = nil, nativeLag: Int64? = nil) {
+        worker = AEC3Worker(calls: calls, executor: executor)
+        lagOverride = nativeLag
+    }
 
     public static func register(in registry: inout EchoCancellerRegistry) {
         registry.register("aec3") { .frames(AEC3EchoCanceller()) }
@@ -29,11 +31,18 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
     /// Accepts 16, 32 or 48 kHz with one or two channels. The caller owns any resampling.
     public func configure(format: EchoPCMFormat) throws(EchoCancellerError) {
         try checkFailed()
-        guard [16_000, 32_000, 48_000].contains(format.sampleRate), [1, 2].contains(format.channels) else {
+        guard let lag = AEC3Native.pcmLagSamples[format.sampleRate], [1, 2].contains(format.channels) else {
             throw fail(.unsupportedFormat)
         }
         self.format = format
-        try restart(format: format)
+        blockSamples = Int64(format.sampleRate / 100)
+        nativeLag = lagOverride ?? lag
+        clearTimeline()
+        do {
+            try worker.prepare(format: format)
+        } catch {
+            throw fail(error)
+        }
     }
 
     public func render(reference: EchoPCMFrame) throws(EchoCancellerError) {
@@ -47,32 +56,50 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
         let latency = outputLatencySamples
         let (dueStart, overflow) = capture.startSample.subtractingReportingOverflow(latency)
         guard !overflow else { throw fail(.invalidFrame) }
-        if let nextCaptureSample, nextCaptureSample != capture.startSample {
-            try restart(format: capture.format)
-            discontinuityEnd = end
-        }
-        nextCaptureSample = end
-        try processFullBlocks(from: capture)
 
-        let output = cleaned.take(dueStart..<(end - latency), channels: capture.format.channels)
-        if dueStart >= discontinuityEnd, let health = output.diagnostics {
-            return (EchoPCMFrame(format: capture.format, startSample: dueStart, samples: output.samples), health)
-        }
-        let state: EchoDiagnostics.State = diagnostics.requiresMasking ? .adapting : .outputUnavailable
-        let health = EchoDiagnostics(state: state, estimatedDelayMilliseconds: diagnostics.estimatedDelayMilliseconds)
-        let silence = [Int16](repeating: 0, count: capture.samples.count)
-        return (EchoPCMFrame(format: capture.format, startSample: dueStart, samples: silence), health)
+        startTimelineIfNeeded(at: capture.startSample, end: end)
+        nextCaptureSample = end
+        try submitFullBlocks(from: capture)
+
+        let output = worker.take(dueStart..<(end - latency), channels: capture.format.channels)
+        if case .failed(let error) = output.diagnostics.state { throw fail(error) }
+        let samples = output.samples ?? [Int16](repeating: 0, count: capture.samples.count)
+        return (EchoPCMFrame(format: capture.format, startSample: dueStart, samples: samples), output.diagnostics)
     }
 
     public func reset() {
-        clearRun()
+        clearTimeline()
         format = nil
-        diagnostics = EchoDiagnostics(state: .unconfigured)
+        blockSamples = 0
+        nativeLag = 0
+        worker.invalidate(with: EchoDiagnostics(state: .unconfigured))
     }
 
-    private func processFullBlocks(from capture: EchoPCMFrame) throws(EchoCancellerError) {
+    private func startTimelineIfNeeded(at start: Int64, end: Int64) {
+        guard nextCaptureSample != start else { return }
+        let discontinuous = nextCaptureSample != nil
+        if discontinuous {
+            clearTimeline()
+            worker.invalidate(with: EchoDiagnostics(state: .adapting))
+        }
+        let warmUpEnd = Self.advanced(start, by: Int64(Self.warmUpBlocks) * blockSamples)
+        let maskEnd = discontinuous ? max(warmUpEnd, end) : warmUpEnd
+        // Allow for filter overlap at the boundary. At 32 kHz the measured impulse tail spans two blocks.
+        let guardBlocks: Int64 = nativeLag == 0 ? 0 : (format?.sampleRate == 32_000 ? 2 : 1)
+        readyFrom = Self.advanced(maskEnd, by: guardBlocks * blockSamples)
+    }
+
+    private static func advanced(_ start: Int64, by distance: Int64) -> Int64 {
+        let (end, overflow) = start.addingReportingOverflow(distance)
+        return overflow ? .max : end
+    }
+
+    private func submitFullBlocks(from capture: EchoPCMFrame) throws(EchoCancellerError) {
         let channels = capture.format.channels
-        let blockLength = Int(outputLatencySamples) * channels
+        let blockLength = Int(blockSamples) * channels
+        guard capture.samples.count <= blockLength * AEC3Worker.maximumQueuedBlocks else {
+            throw fail(.processingFailed)
+        }
         var blockStart = capture.startSample - Int64(captureTail.count / channels)
         var offset = 0
         while offset < capture.samples.count {
@@ -80,32 +107,15 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
             captureTail.append(contentsOf: capture.samples[offset..<(offset + count)])
             offset += count
             if captureTail.count == blockLength {
-                let blockEnd = blockStart + outputLatencySamples
-                try processBlock(blockStart..<blockEnd, channels: channels)
+                let blockEnd = blockStart + blockSamples
+                let render = reference.take(blockStart..<blockEnd, channels: channels).samples
+                let source = (blockStart - nativeLag)..<(blockEnd - nativeLag)
+                let block = AEC3Worker.Block(format: capture.format, source: source, readyFrom: readyFrom,
+                                             reference: render, capture: captureTail)
+                captureTail = []
+                guard worker.submit(block) else { throw fail(.processingFailed) }
                 blockStart = blockEnd
             }
-        }
-    }
-
-    private func processBlock(_ interval: Range<Int64>, channels: Int) throws(EchoCancellerError) {
-        guard let native else { throw fail(.unconfigured) }
-        let render = reference.take(interval, channels: channels).samples
-        var output = captureTail
-        captureTail = []
-        let inputPower = AEC3ERLE.power(output)
-        let delay: UInt32?
-        do {
-            delay = try native.process(reference: render, capture: &output)
-        } catch {
-            throw fail(error)
-        }
-        let ready = warmUpRemaining == 0 && delay != nil
-        if warmUpRemaining > 0 { warmUpRemaining -= 1 }
-        let estimate = erle.update(reference: render, capturePower: inputPower, output: output)
-        diagnostics = EchoDiagnostics(state: ready ? .ready : .adapting, estimatedDelayMilliseconds: delay,
-                                      coarseERLEDecibels: ready ? estimate : nil)
-        if ready, interval.upperBound > discontinuityEnd {
-            cleaned.append(output, in: interval, diagnostics: diagnostics)
         }
     }
 
@@ -120,30 +130,17 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
         if case .failed(let error) = diagnostics.state { throw error }
     }
 
-    private func restart(format: EchoPCMFormat) throws(EchoCancellerError) {
-        clearRun()
-        do {
-            native = try AEC3Native(format: format, calls: calls)
-            diagnostics = EchoDiagnostics(state: .adapting)
-        } catch {
-            throw fail(error)
-        }
-    }
-
-    private func clearRun() {
-        native = nil
+    private func clearTimeline() {
         nextCaptureSample = nil
-        discontinuityEnd = .min
+        readyFrom = .max
         captureTail = []
         reference = AEC3PCMBuffer()
-        cleaned = AEC3PCMBuffer()
-        warmUpRemaining = Self.warmUpBlocks
-        erle = AEC3ERLE()
     }
 
     private func fail(_ error: EchoCancellerError) -> EchoCancellerError {
-        clearRun()
-        diagnostics = EchoDiagnostics(state: .failed(error))
+        clearTimeline()
+        let health = worker.invalidate(with: EchoDiagnostics(state: .failed(error)))
+        if case .failed(let latched) = health.state { return latched }
         return error
     }
 }

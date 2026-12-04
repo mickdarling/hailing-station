@@ -1,5 +1,6 @@
 @testable import HailAEC3Canceller
 import HailCore
+import Synchronization
 import Testing
 
 struct AEC3FailureTests {
@@ -14,7 +15,8 @@ struct AEC3FailureTests {
         let frame = EchoPCMFrame(format: format, startSample: 0, samples: samples)
         try canceller.render(reference: frame)
         let result = try canceller.process(capture: frame)
-        #expect(canceller.outputLatencySamples == Int64(rate / 100))
+        let expectedLatency: [Int: Int64] = [16_000: 288, 32_000: 580, 48_000: 910]
+        #expect(canceller.outputLatencySamples == expectedLatency[rate])
         #expect(result.frame.startSample == -canceller.outputLatencySamples)
         #expect(result.frame.samples == samples)
         #expect(result.diagnostics.requiresMasking)
@@ -60,7 +62,7 @@ struct AEC3FailureTests {
     @Test(arguments: NativeFailure.allCases)
     func nativeFailuresPersistUntilReset(failure: NativeFailure) throws {
         let injection = FailureInjection(failure: failure)
-        let canceller = AEC3EchoCanceller(calls: injection.calls())
+        let canceller = AEC3EchoCanceller(calls: injection.calls(), executor: aec3Inline)
         if failure == .create {
             #expect(throws: EchoCancellerError.processingFailed) { try canceller.configure(format: format) }
         } else {
@@ -84,7 +86,7 @@ struct AEC3FailureTests {
     @Test func unavailableDelayKeepsOutputMaskedAfterWarmUp() throws {
         var calls = AEC3NativeCalls()
         calls.delay = { _ in -4 } // HAIL_AEC3_DELAY_UNAVAILABLE
-        let canceller = AEC3EchoCanceller(calls: calls)
+        let canceller = AEC3EchoCanceller(calls: calls, executor: aec3Inline)
         try canceller.configure(format: format)
         let frame = EchoPCMFrame(format: format, startSample: 0, samples: [Int16](repeating: 99, count: 4_000))
         let result = try canceller.process(capture: frame)
@@ -101,11 +103,16 @@ enum NativeFailure: CaseIterable {
     case create, render, capture, delay
 }
 
-private final class FailureInjection {
-    var failure: NativeFailure?
-    private(set) var destroyedHandles = 0
+private final class FailureInjection: Sendable {
+    private let selectedFailure: Mutex<NativeFailure?>
+    private let destructionCount = Mutex(0)
+    var failure: NativeFailure? {
+        get { selectedFailure.withLock { $0 } }
+        set { selectedFailure.withLock { $0 = newValue } }
+    }
+    var destroyedHandles: Int { destructionCount.withLock { $0 } }
 
-    init(failure: NativeFailure) { self.failure = failure }
+    init(failure: NativeFailure) { selectedFailure = Mutex(failure) }
 
     func calls() -> AEC3NativeCalls {
         let native = AEC3NativeCalls()
@@ -121,7 +128,7 @@ private final class FailureInjection {
         }
         calls.delay = { handle in self.failure == .delay ? -1 : native.delay(handle) }
         calls.destroy = { handle in
-            if handle?.pointee != nil { self.destroyedHandles += 1 }
+            if handle?.pointee != nil { self.destructionCount.withLock { $0 += 1 } }
             native.destroy(handle)
         }
         return calls

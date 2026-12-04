@@ -1,19 +1,23 @@
 import HailAEC3
 import HailCore
 
-// Serial call table allows tests to inject an ABI failure without corrupting a live handle.
-struct AEC3NativeCalls {
-    var create: (CInt, CInt) -> OpaquePointer? = { rate, channels in
+// Sendable call table allows tests to inject an ABI failure without corrupting a live handle.
+struct AEC3NativeCalls: Sendable {
+    var create: @Sendable (CInt, CInt) -> OpaquePointer? = { rate, channels in
         // NULL selects HAIL_AEC3_CONFIG_INIT: upstream suppressor, NS off, HPF off.
         hail_aec3_create(rate, channels, nil)
     }
-    var render: (OpaquePointer?, UnsafePointer<Int16>?, Int) -> CInt = hail_aec3_process_render
-    var capture: (OpaquePointer?, UnsafeMutablePointer<Int16>?, Int) -> CInt = hail_aec3_process_capture
-    var delay: (OpaquePointer?) -> CInt = hail_aec3_delay_ms
-    var destroy: (UnsafeMutablePointer<OpaquePointer?>?) -> Void = hail_aec3_destroy
+    var render: @Sendable (OpaquePointer?, UnsafePointer<Int16>?, Int) -> CInt = hail_aec3_process_render
+    var capture: @Sendable (OpaquePointer?, UnsafeMutablePointer<Int16>?, Int) -> CInt = hail_aec3_process_capture
+    var delay: @Sendable (OpaquePointer?) -> CInt = hail_aec3_delay_ms
+    var destroy: @Sendable (UnsafeMutablePointer<OpaquePointer?>?) -> Void = hail_aec3_destroy
 }
 
 final class AEC3Native {
+    // Peak impulse offsets in the pinned archive, with default processing and silent render.
+    // The C API's delay estimate describes render alignment and cannot supply this PCM offset.
+    static let pcmLagSamples: [Int: Int64] = [16_000: 128, 32_000: 260, 48_000: 430]
+
     private let calls: AEC3NativeCalls
     private var handle: OpaquePointer?
 

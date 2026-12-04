@@ -139,19 +139,30 @@ verified private headphones continue to select `none`.
 
 The wrapper accepts interleaved PCM16 at 16, 32 or 48 kHz with one or two channels.
 Unsupported formats fail closed. Resampling is outside this slice. The native
-handle uses the `HAIL_AEC3_CONFIG_INIT` defaults. The owner serializes calls on a
-lane that permits allocation. Each full block runs inline, feeding the reference
-first and using silence for uncovered reference positions. Supply actual playout
-on the capture clock before the corresponding capture block completes.
+handle uses the `HAIL_AEC3_CONFIG_INIT` defaults. The owner serializes calls and
+assembles full blocks, which can allocate. A serial worker feeds each block's
+reference before processing capture, with silence for uncovered reference positions.
+Supply actual playout on the capture clock before the corresponding capture block
+completes. Capture submission returns without waiting for the worker. The queue
+holds at most 64 pending blocks plus work in progress. Oversized submissions and
+queue overflow fail closed and require reset.
 
-The output is delayed by one 10 ms block on the capture timeline. The first 200 ms
-of native blocks warm up. Ready output also requires a native delay estimate. A
-returned callback containing any warm-up or unavailable samples is entirely silent
-and carries masking diagnostics. A capture gap or overlap drops queued reference,
-capture and output, recreates the handle, and masks the discontinuous callback's
-source interval when due. Reconfiguration starts a fresh timeline, while reset
-releases the handle and requires configuration before processing resumes. Errors
-latch until reset.
+The constant output latency adds a 10 ms Swift block to the pinned native PCM
+offset. The totals are 288, 580 and 910 samples per channel at 16, 32 and 48 kHz.
+Synthetic impulse tests against the packaged archive measure the native peak
+offsets of 128, 260 and 430 samples. Each output carries that offset on the
+capture timeline. After 200 ms of warm-up, the wrapper masks one further block
+at 16 and 48 kHz and two at 32 kHz for filter overlap. Ready output also
+requires a native delay estimate.
+Any callback whose due interval includes masked or unfinished samples returns
+silence for the whole interval. The deadline retires those positions even when
+native processing finishes later.
+
+A capture gap or overlap retires pending reference, capture and output and
+starts a fresh native timeline. The discontinuous callback's source interval
+and the adjacent filter overlap are masked when due. Reconfiguration starts a
+fresh timeline. Reset retires the handle and requires configuration before
+processing resumes. Errors latch until reset.
 
 Ready output carries the native delay estimate and, during sustained reference
 and capture activity, a rolling whole-decibel ratio of capture input to cleaned
@@ -159,16 +170,15 @@ output power. The ERLE estimate can include near-end energy during double-talk.
 Both metrics are content-free. The delay is an internal estimate in milliseconds.
 
 `HailAEC3CancellerTests` uses generated signals for echo reduction, double-talk,
-delay convergence, framing, determinism, lifecycle and route coverage. These tests
-exercise the packaged archive locally on macOS. S0 owns real-room tuning and S3
-owns the capture wiring needed for live qualification.
+delay convergence, framing, determinism, lifecycle and route coverage. Marked
+native inputs exercise the warm-up, gap and overlap boundaries, and a delayed
+test executor exercises missed deadlines and queue overflow. The near-end
+projection uses the declared latency directly. This is synthetic macOS evidence
+using the packaged archive. S0 owns real-room tuning and S3 owns the capture
+wiring needed for live qualification.
 
 The 16 kHz synthetic delayed-and-decaying room response measured **22.69 dB ERLE**
-over the echo-only window. Template projection over double-talk measured **1.30 dB
-near-end loss**, within the 6 dB bound (a factor of two in amplitude). The AEC3
-filter passed 15 tests in the bundle built by
-`swift build --build-tests -j 2 -Xswiftc -warnings-as-errors`.
-Repo-wide `swiftlint lint --strict` reported zero violations.
+in the echo-only window and **1.30 dB near-end loss** during double-talk.
 
 ## Verification and size method
 
