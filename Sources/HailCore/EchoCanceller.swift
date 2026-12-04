@@ -68,6 +68,11 @@ public protocol EchoCanceller: AnyObject {
 /// across callbacks and treat uncovered reference positions as silence.
 ///
 /// The caller delays the capture stream AND its capture-time masking decisions by outputLatencySamples.
+/// Before applying saved masks to returned intervals, the caller must extend every masked capture interval
+/// [start, end) to [start - outputLookbehindSamples, end + outputSpreadSamples). Fail closed if either bound
+/// or the saved mask is unavailable. The same rules apply to capture intervals subject to a privacy veto.
+/// Submit silence for masked capture to keep its PCM out of adaptive state. If a mask or veto covers
+/// already-submitted capture, mask pending output and reset before releasing output again.
 /// Apply the saved mask for the returned interval together with its returned diagnostics and any current
 /// privacy veto. A gap or overlap (capture.startSample differs from the previous exclusive end), reset or
 /// reconfiguration flushes pending work. Treat retired intervals as masked placeholders, discard stale
@@ -75,6 +80,12 @@ public protocol EchoCanceller: AnyObject {
 public protocol FrameEchoCanceller: EchoCanceller {
     /// Constant per-channel sample delay for the configured run. Must be nonnegative; synchronous processors use zero.
     var outputLatencySamples: Int64 { get }
+    /// Constant, nonnegative per-channel extent of the PCM response after the source position in the
+    /// configured run. Apply the masking rules above to keep masked input out of adaptive state.
+    var outputSpreadSamples: Int64 { get }
+    /// Constant, nonnegative per-channel distance before the source position that can contain its PCM
+    /// response when latency aligns the peak rather than the first affected sample.
+    var outputLookbehindSamples: Int64 { get }
     func configure(format: EchoPCMFormat) throws(EchoCancellerError)
     func render(reference: EchoPCMFrame) throws(EchoCancellerError)
     /// Submit capture without waiting. Return its format and sample count at startSample - outputLatencySamples.
@@ -83,6 +94,11 @@ public protocol FrameEchoCanceller: EchoCanceller {
     /// The disposition is final: discard output that misses its deadline.
     func process(capture: EchoPCMFrame) throws(EchoCancellerError)
         -> (frame: EchoPCMFrame, diagnostics: EchoDiagnostics)
+}
+
+public extension FrameEchoCanceller {
+    var outputSpreadSamples: Int64 { 0 }
+    var outputLookbehindSamples: Int64 { 0 }
 }
 
 /// Requirements are interpreted by the capture factory. Frame delivery is exclusive to FrameEchoCanceller.

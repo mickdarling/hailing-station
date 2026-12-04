@@ -17,6 +17,8 @@ final class AEC3Native {
     // Peak impulse offsets in the pinned archive, with default processing and silent render.
     // The C API's delay estimate describes render alignment and cannot supply this PCM offset.
     static let pcmLagSamples: [Int: Int64] = [16_000: 128, 32_000: 260, 48_000: 430]
+    // Forward margin around the pinned default PCM impulse response, relative to its peak.
+    static let pcmSpreadSamples: [Int: Int64] = [16_000: 160, 32_000: 640, 48_000: 480]
 
     private let calls: AEC3NativeCalls
     private var handle: OpaquePointer?

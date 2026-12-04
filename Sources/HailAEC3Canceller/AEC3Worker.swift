@@ -64,6 +64,7 @@ final class AEC3Worker: Sendable {
         if case .failed(let error) = health.state { throw error }
         let generation = mailbox.withLock { $0.generation }
         try run.withLock { active throws(EchoCancellerError) in
+            if case .failed(let error) = self.diagnostics.state { throw error }
             let native = try AEC3Native(format: format, calls: calls)
             active = Run(generation: generation, native: native)
         }
@@ -134,7 +135,8 @@ final class AEC3Worker: Sendable {
                 } catch {
                     active = nil
                     mailbox.withLock { state in
-                        guard state.generation == generation else { return }
+                        // Even a retired call can fail. Only an explicit reset clears a latched failure.
+                        if case .failed = state.diagnostics.state { return }
                         state.pending.removeAll()
                         state.cleaned = AEC3PCMBuffer()
                         state.diagnostics = EchoDiagnostics(state: .failed(.processingFailed))
@@ -168,7 +170,8 @@ final class AEC3Worker: Sendable {
             state.diagnostics = health
             if !validOutput.isEmpty {
                 // take() also advances the deadline on masked callbacks. Expired spans never re-enter the stream.
-                state.cleaned.append(validOutput, in: start..<block.source.upperBound, diagnostics: health)
+                state.cleaned.append(validOutput, in: start..<block.source.upperBound,
+                                     channels: block.format.channels, diagnostics: health)
             }
         }
     }

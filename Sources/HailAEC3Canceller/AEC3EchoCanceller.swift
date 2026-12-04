@@ -4,6 +4,7 @@ public import HailCore
 /// The owner can allocate when assembling blocks but never waits for native processing on submission.
 public final class AEC3EchoCanceller: FrameEchoCanceller {
     private static let warmUpBlocks = 20
+    private static let maximumReferenceSpans = 512
     private let worker: AEC3Worker
     private let lagOverride: Int64?
     private var format: EchoPCMFormat?
@@ -16,6 +17,9 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
 
     public var diagnostics: EchoDiagnostics { worker.diagnostics }
     public var outputLatencySamples: Int64 { blockSamples + nativeLag }
+    public private(set) var outputSpreadSamples: Int64 = 0
+    // Native reads the whole current block before returning any position in that block.
+    public var outputLookbehindSamples: Int64 { max(0, outputLatencySamples - 1) }
 
     public convenience init() { self.init(calls: AEC3NativeCalls()) }
 
@@ -31,12 +35,14 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
     /// Accepts 16, 32 or 48 kHz with one or two channels. The caller owns any resampling.
     public func configure(format: EchoPCMFormat) throws(EchoCancellerError) {
         try checkFailed()
-        guard let lag = AEC3Native.pcmLagSamples[format.sampleRate], [1, 2].contains(format.channels) else {
+        guard let lag = AEC3Native.pcmLagSamples[format.sampleRate],
+              let spread = AEC3Native.pcmSpreadSamples[format.sampleRate], [1, 2].contains(format.channels) else {
             throw fail(.unsupportedFormat)
         }
         self.format = format
         blockSamples = Int64(format.sampleRate / 100)
         nativeLag = lagOverride ?? lag
+        outputSpreadSamples = spread
         clearTimeline()
         do {
             try worker.prepare(format: format)
@@ -47,7 +53,11 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
 
     public func render(reference: EchoPCMFrame) throws(EchoCancellerError) {
         let end = try validatedEnd(of: reference)
-        self.reference.append(reference.samples, in: reference.startSample..<end)
+        let channels = reference.format.channels
+        let limits = (samples: Int(blockSamples) * channels * AEC3Worker.maximumQueuedBlocks,
+                      spans: Self.maximumReferenceSpans)
+        guard self.reference.append(reference.samples, in: reference.startSample..<end, channels: channels,
+                                    limits: limits) else { throw fail(.processingFailed) }
     }
 
     public func process(capture: EchoPCMFrame) throws(EchoCancellerError)
@@ -72,6 +82,7 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
         format = nil
         blockSamples = 0
         nativeLag = 0
+        outputSpreadSamples = 0
         worker.invalidate(with: EchoDiagnostics(state: .unconfigured))
     }
 
@@ -84,9 +95,8 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
         }
         let warmUpEnd = Self.advanced(start, by: Int64(Self.warmUpBlocks) * blockSamples)
         let maskEnd = discontinuous ? max(warmUpEnd, end) : warmUpEnd
-        // Allow for filter overlap at the boundary. At 32 kHz the measured impulse tail spans two blocks.
-        let guardBlocks: Int64 = nativeLag == 0 ? 0 : (format?.sampleRate == 32_000 ? 2 : 1)
-        readyFrom = Self.advanced(maskEnd, by: guardBlocks * blockSamples)
+        // Extend the warm-up and discontinuity mask through the native tail.
+        readyFrom = Self.advanced(maskEnd, by: nativeLag == 0 ? 0 : outputSpreadSamples)
     }
 
     private static func advanced(_ start: Int64, by distance: Int64) -> Int64 {
@@ -101,6 +111,7 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
             throw fail(.processingFailed)
         }
         var blockStart = capture.startSample - Int64(captureTail.count / channels)
+        reference.discard(before: blockStart)
         var offset = 0
         while offset < capture.samples.count {
             let count = min(blockLength - captureTail.count, capture.samples.count - offset)

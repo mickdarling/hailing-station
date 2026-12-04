@@ -8,13 +8,21 @@ struct AEC3NativeAlignmentTests {
         let format = EchoPCMFormat(sampleRate: rate, channels: channels)
         let block = rate / 100
         let lag = try #require(AEC3Native.pcmLagSamples[rate])
-        // Cover both phases of the 32 kHz filter bank and all three at 48 kHz.
-        for phase in 0..<6 {
+        let canceller = AEC3EchoCanceller(calls: AEC3NativeCalls(), executor: aec3Inline)
+        try canceller.configure(format: format)
+        let expectedSpread: [Int: Int64] = [16_000: 160, 32_000: 640, 48_000: 480]
+        #expect(canceller.outputSpreadSamples == expectedSpread[rate])
+        var maxTail: Int64 = 0
+        var maxPreResponse: Int64 = 0
+        // Cover filter-bank phases at both ends of the callback and around a 64-sample subband boundary.
+        let subbandBoundary = 64 * (rate / 16_000)
+        let phases = Array(0..<6) + Array((subbandBoundary - 2)..<(subbandBoundary + 4)) + Array((block - 6)..<block)
+        for phase in phases {
             let native = try AEC3Native(format: format, calls: AEC3NativeCalls())
             let silence = Array(repeating: Int16(0), count: block * channels)
             let impulsePosition = 24 * block + phase
             var output: [Int16] = []
-            for start in stride(from: 0, to: 30 * block, by: block) {
+            for start in stride(from: 0, to: 40 * block, by: block) {
                 var capture = silence
                 if (start..<(start + block)).contains(impulsePosition) {
                     for channel in 0..<channels {
@@ -29,8 +37,58 @@ struct AEC3NativeAlignmentTests {
                 let peak = try #require(pcm.indices.max { abs(Int(pcm[$0])) < abs(Int(pcm[$1])) })
                 #expect(abs(Int(pcm[peak])) > 10_000)
                 #expect(Int64(peak - impulsePosition) == lag)
+                let first = try #require(pcm.firstIndex { $0 != 0 })
+                let last = try #require(pcm.lastIndex { $0 != 0 })
+                maxPreResponse = max(maxPreResponse, Int64(peak - first))
+                maxTail = max(maxTail, Int64(last - peak))
             }
         }
+        #expect(maxTail < canceller.outputSpreadSamples)
+        #expect(maxPreResponse <= canceller.outputLookbehindSamples)
+        print("AEC3 impulse rate=\(rate) channels=\(channels) pre_response=\(maxPreResponse) tail=\(maxTail)")
+    }
+
+    @Test(arguments: [16_000, 32_000, 48_000])
+    func steadyStateMasksMarkerAndItsSpread(rate: Int) throws {
+        let format = EchoPCMFormat(sampleRate: rate, channels: 1)
+        let block = rate / 100
+        let marker = 27 * block + 1
+        let mask = Int64(marker)..<Int64(marker + 1)
+        let before = AEC3EchoCanceller(calls: AEC3NativeCalls(), executor: aec3Inline)
+        let after = AEC3EchoCanceller(calls: AEC3NativeCalls(), executor: aec3Inline)
+        try before.configure(format: format)
+        try after.configure(format: format)
+        let maskStart = mask.lowerBound - after.outputLookbehindSamples
+        let maskEnd = mask.upperBound + after.outputSpreadSamples
+        let extendedMask = maskStart..<maskEnd
+        var forwardTailDetected = false
+        var precursorDetected = false
+        var markerDetected = false
+        for start in stride(from: 0, to: 40 * block, by: block) {
+            let silence = [Int16](repeating: 0, count: block)
+            var capture = silence
+            // Admit the marker in this fixture to exercise the returned-interval guard itself.
+            if (start..<(start + block)).contains(marker) { capture[marker - start] = 25_000 }
+            let baseline = try before.process(capture: EchoPCMFrame(format: format, startSample: Int64(start),
+                                                                  samples: silence))
+            let marked = try after.process(capture: EchoPCMFrame(format: format, startSample: Int64(start),
+                                                                samples: capture))
+            #expect(marked.diagnostics == baseline.diagnostics)
+            #expect(marked.frame.startSample == baseline.frame.startSample)
+            if start >= 26 * block { #expect(marked.diagnostics.state == .ready) }
+            for (offset, sample) in marked.frame.samples.enumerated() where sample != baseline.frame.samples[offset] {
+                let position = marked.frame.startSample + Int64(offset)
+                let masked = extendedMask.contains(position)
+                let cleanSample = baseline.frame.samples[offset]
+                #expect((masked ? 0 : sample) == (masked ? 0 : cleanSample))
+                if mask.contains(position) { markerDetected = true }
+                if position >= mask.upperBound { forwardTailDetected = true }
+                if position < mask.lowerBound { precursorDetected = true }
+            }
+        }
+        #expect(markerDetected)
+        #expect(forwardTailDetected == (rate != 16_000))
+        #expect(precursorDetected == (rate != 16_000))
     }
 
     @Test(arguments: [16_000, 32_000, 48_000], [-2, 2])

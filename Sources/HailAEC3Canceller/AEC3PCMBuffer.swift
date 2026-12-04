@@ -4,21 +4,45 @@ import HailCore
 /// Pending PCM in sample order. Overlapping writes with a later start take precedence where both apply.
 struct AEC3PCMBuffer {
     private struct Span {
+        let originalStart: Int64
         let interval: Range<Int64>
         let samples: [Int16]
         let diagnostics: EchoDiagnostics?
     }
 
-    private var spans: ArraySlice<Span> = []
+    private var spans: [Span] = []
+    private var retainedSamples = 0
     private var consumedThrough = Int64.min
 
-    mutating func append(_ samples: [Int16], in interval: Range<Int64>, diagnostics: EchoDiagnostics? = nil) {
-        guard interval.upperBound > consumedThrough else { return }
-        let span = Span(interval: interval, samples: samples, diagnostics: diagnostics)
-        if let index = spans.lastIndex(where: { $0.interval.lowerBound <= interval.lowerBound }) {
+    @discardableResult
+    mutating func append(
+        _ samples: [Int16], in interval: Range<Int64>, channels: Int, diagnostics: EchoDiagnostics? = nil,
+        limits: (samples: Int, spans: Int)? = nil
+    ) -> Bool {
+        guard interval.upperBound > consumedThrough else { return true }
+        let start = max(interval.lowerBound, consumedThrough)
+        let count = Int(interval.upperBound - start) * channels
+        if let limits, spans.count >= limits.spans || count > limits.samples - retainedSamples { return false }
+        let span = Span(originalStart: interval.lowerBound, interval: start..<interval.upperBound,
+                        samples: count == samples.count ? samples : Array(samples.suffix(count)),
+                        diagnostics: diagnostics)
+        if let index = spans.lastIndex(where: { $0.originalStart <= span.originalStart }) {
             spans.insert(span, at: index + 1)
         } else {
-            spans.insert(span, at: spans.startIndex)
+            spans.insert(span, at: 0)
+        }
+        retainedSamples += count
+        return true
+    }
+
+    mutating func discard(before sample: Int64) {
+        guard sample > consumedThrough else { return }
+        consumedThrough = sample
+        // An earlier, longer span can outlive any of the spans after it.
+        spans.removeAll { span in
+            guard span.interval.upperBound <= sample else { return false }
+            retainedSamples -= span.samples.count
+            return true
         }
     }
 
@@ -28,7 +52,7 @@ struct AEC3PCMBuffer {
         var coveredThrough = interval.lowerBound
         var health: EchoDiagnostics?
         for span in spans {
-            if span.interval.lowerBound >= interval.upperBound { break }
+            if span.originalStart >= interval.upperBound { break }
             let start = max(span.interval.lowerBound, interval.lowerBound)
             let end = min(span.interval.upperBound, interval.upperBound)
             guard start < end else { continue }
@@ -39,12 +63,7 @@ struct AEC3PCMBuffer {
             if start <= coveredThrough { coveredThrough = max(coveredThrough, end) }
             health = span.diagnostics
         }
-        consumedThrough = interval.upperBound
-        while let first = spans.first, first.interval.upperBound <= consumedThrough { spans.removeFirst() }
-        // Avoid keeping the consumed prefix of an ArraySlice alive during a long run.
-        if spans.isEmpty || (spans.startIndex >= 64 && spans.startIndex >= spans.count) {
-            spans = ArraySlice(Array(spans))
-        }
+        discard(before: interval.upperBound)
         return (samples, coveredThrough == interval.upperBound ? health : nil)
     }
 }

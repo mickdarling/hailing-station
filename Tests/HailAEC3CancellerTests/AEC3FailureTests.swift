@@ -1,3 +1,4 @@
+import Dispatch
 @testable import HailAEC3Canceller
 import HailCore
 import Synchronization
@@ -92,6 +93,52 @@ struct AEC3FailureTests {
         let result = try canceller.process(capture: frame)
         #expect(result.diagnostics == EchoDiagnostics(state: .adapting))
         #expect(result.frame.samples.allSatisfy { $0 == 0 })
+    }
+
+    @Test(arguments: [0, 320])
+    func inFlightNativeFailureLatchesAfterOverlapOrGap(newStart: Int64) throws {
+        let workerQueue = DispatchQueue(label: "AEC3FailureTests")
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let firstCall = Mutex(true)
+        var calls = AEC3NativeCalls()
+        calls.render = { _, _, _ in 0 }
+        calls.capture = { _, _, _ in
+            let shouldFail = firstCall.withLock { first in
+                defer { first = false }
+                return first
+            }
+            guard shouldFail else { return 0 }
+            entered.signal()
+            _ = resume.wait(timeout: .now() + .seconds(10))
+            return -3
+        }
+        calls.delay = { _ in 80 }
+        let canceller = AEC3EchoCanceller(calls: calls, executor: { workerQueue.async(execute: $0) }, nativeLag: 0)
+        defer { resume.signal() }
+        try canceller.configure(format: format)
+        _ = try canceller.process(capture: validFrame)
+        try #require(entered.wait(timeout: .now() + .seconds(5)) == .success)
+
+        let discontinuity = EchoPCMFrame(format: format, startSample: newStart, samples: validFrame.samples)
+        let masked = try canceller.process(capture: discontinuity)
+        #expect(masked.diagnostics.requiresMasking && masked.frame.samples.allSatisfy { $0 == 0 })
+        #expect(canceller.diagnostics.state == .adapting)
+        resume.signal()
+        workerQueue.sync {}
+
+        #expect(canceller.diagnostics == EchoDiagnostics(state: .failed(.processingFailed)))
+        #expect(throws: EchoCancellerError.processingFailed) { try canceller.process(capture: discontinuity) }
+        #expect(throws: EchoCancellerError.processingFailed) { try canceller.configure(format: format) }
+        canceller.reset()
+        try canceller.configure(format: format)
+        let warmUp = EchoPCMFrame(format: format, startSample: 0, samples: Array(repeating: 99, count: 3_360))
+        _ = try canceller.process(capture: warmUp)
+        workerQueue.sync {}
+        let next = EchoPCMFrame(format: format, startSample: 3_360, samples: validFrame.samples)
+        let recovered = try canceller.process(capture: next)
+        #expect(recovered.diagnostics.state == .ready)
+        #expect(recovered.frame.samples == validFrame.samples)
     }
 
     private var validFrame: EchoPCMFrame {

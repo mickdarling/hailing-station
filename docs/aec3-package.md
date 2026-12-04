@@ -145,15 +145,30 @@ reference before processing capture, with silence for uncovered reference positi
 Supply actual playout on the capture clock before the corresponding capture block
 completes. Capture submission returns without waiting for the worker. The queue
 holds at most 64 pending blocks plus work in progress. Oversized submissions and
-queue overflow fail closed and require reset.
+queue overflow fail closed and require reset. The owner retires render spans once
+their last sample precedes the next unassembled capture block. Render history
+fails closed if it would retain more than 64 blocks' worth of PCM or 512 spans,
+including overlapping writes.
 
 The constant output latency adds a 10 ms Swift block to the pinned native PCM
 offset. The totals are 288, 580 and 910 samples per channel at 16, 32 and 48 kHz.
 Synthetic impulse tests against the packaged archive measure the native peak
-offsets of 128, 260 and 430 samples. Each output carries that offset on the
-capture timeline. After 200 ms of warm-up, the wrapper masks one further block
-at 16 and 48 kHz and two at 32 kHz for filter overlap. Ready output also
+offsets of 128, 260 and 430 samples. A peak aligned to its capture sample can
+still have PCM on either side. The declared forward spread is 160, 640 and 480
+samples per channel, with margin over the measured impulse tails. The leading
+guard covers the earliest output position of the native block receiving the
+sample. It is one sample less than the declared latency. The wrapper extends its
+200 ms warm-up and discontinuity masks by the forward spread. Ready output also
 requires a native delay estimate.
+
+S3 must extend each saved capture mask and privacy veto by the declared spread
+and leading guard before applying it to returned positions. The caller submits
+silence for masked capture to keep its PCM out of native state. When a mask or
+veto covers already-submitted capture, the caller masks pending output and
+resets before release resumes. The impulse measurements describe
+the tested PCM response with silent render. Changes to adaptive state during
+active render can affect later output past that spread.
+
 Any callback whose due interval includes masked or unfinished samples returns
 silence for the whole interval. The deadline retires those positions even when
 native processing finishes later.
@@ -162,7 +177,10 @@ A capture gap or overlap retires pending reference, capture and output and
 starts a fresh native timeline. The discontinuous callback's source interval
 and the adjacent filter overlap are masked when due. Reconfiguration starts a
 fresh timeline. Reset retires the handle and requires configuration before
-processing resumes. Errors latch until reset.
+processing resumes. Any native failure clears queued work and latches failure
+until reset, even if the call completes after a gap, overlap or reconfiguration.
+A native call that fails after reset can latch failure again. The native status
+for an unavailable delay marks that block as adapting.
 
 Ready output carries the native delay estimate and, during sustained reference
 and capture activity, a rolling whole-decibel ratio of capture input to cleaned
@@ -171,8 +189,9 @@ Both metrics are content-free. The delay is an internal estimate in milliseconds
 
 `HailAEC3CancellerTests` uses generated signals for echo reduction, double-talk,
 delay convergence, framing, determinism, lifecycle and route coverage. Marked
-native inputs exercise the warm-up, gap and overlap boundaries, and a delayed
-test executor exercises missed deadlines and queue overflow. The near-end
+native inputs exercise the warm-up, gap and overlap boundaries and steady-state
+mask extension with silent render. Injected failures and delayed execution cover
+late completions, missed deadlines and overflow. The near-end
 projection uses the declared latency directly. This is synthetic macOS evidence
 using the packaged archive. S0 owns real-room tuning and S3 owns the capture
 wiring needed for live qualification.
