@@ -34,6 +34,48 @@ struct PowerRollupTests {
         #expect(privacy.unpluggedHours * 60 == 15)
     }
 
+    @Test func excludesNinetyMinutesBeforeLaunchFromTheSummary() throws {
+        let samples = [sample(-90, 0.90), sample(0, 0.81, trigger: .launch)]
+        let rollup = PowerRollup(samples: samples, now: now)
+        let ambient = try estimate(.ambientOn, in: rollup)
+
+        #expect(ambient.unpluggedHours == 0)
+        #expect(ambient.percentPerHour == nil)
+        #expect(PowerSummaryText.render(rollup).contains("Ambient on: not enough data (0.0 hours unplugged)"))
+    }
+
+    @Test func creditsBackgroundToForegroundWithinTheSameProcess() throws {
+        let samples = [sample(-90, 0.90, trigger: .background), sample(0, 0.81, trigger: .foreground)]
+        let ambient = try estimate(.ambientOn, in: PowerRollup(samples: samples, now: now))
+
+        #expect(ambient.unpluggedHours == 1.5)
+        #expect(abs((try #require(ambient.percentPerHour)) - 6) < 0.000_001)
+    }
+
+    @Test func privateLaunchCannotCreditARestartGapAfterReload() throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let before = sample(-90, 0.90)
+        let launch = sample(0, 0.81, mode: .privacy, trigger: .launch)
+        try fixture.store.append(before, now: before.timestamp)
+        try fixture.store.append(launch, now: now)
+
+        let reopened = PowerTelemetryStore(directory: fixture.directory)
+        let samples = try reopened.load(now: now)
+        #expect(samples.map(\.mode) == [.ambientOn, .privacy])
+        #expect(samples.map(\.trigger) == [.periodic, nil])
+        let rollup = PowerRollup(samples: samples, now: now)
+        #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
+    }
+
+    @Test func rollbackDoesNotReorderSamplesOrBridgeAcrossALaunch() throws {
+        let samples = [sample(-120, 0.90), sample(-30, 0.81), sample(-90, 0.87, trigger: .launch), sample(0, 0.78)]
+        let ambient = try estimate(.ambientOn, in: PowerRollup(samples: samples, now: now))
+
+        #expect(ambient.unpluggedHours == 3)
+        #expect(abs((try #require(ambient.percentPerHour)) - 6) < 0.000_001)
+    }
+
     @Test func excludesIntervalsOnBothSidesOfUnusableSamples() throws {
         let samples = [
             sample(-390, 0.90), sample(-375, 0.89, charging: .charging), sample(-360, 0.88),
@@ -73,9 +115,10 @@ struct PowerRollupTests {
     }
 
     private func sample(_ minutes: Int, _ level: Double?, mode: PowerMode = .ambientOn,
-                        charging: PowerSample.ChargingState = .unplugged) -> PowerSample {
+                        charging: PowerSample.ChargingState = .unplugged,
+                        trigger: PowerSample.Trigger = .periodic) -> PowerSample {
         PowerStoreFixture.sample(at: now.addingTimeInterval(Double(minutes) * 60), level: level,
-                                 mode: mode, charging: charging)
+                                 mode: mode, charging: charging, trigger: trigger)
     }
 
     private func estimate(_ mode: PowerMode, in rollup: PowerRollup) throws -> PowerRollup.ModeEstimate {

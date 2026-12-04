@@ -23,11 +23,17 @@ public struct PowerRollup: Equatable, Sendable {
     public init(samples: [PowerSample], now: Date = .now) {
         let window = now.addingTimeInterval(-Self.lookback)...now
         range = window
-        let ordered = samples.filter { window.contains($0.timestamp) }.sorted { $0.timestamp < $1.timestamp }
+        let pairs = zip(samples, samples.dropFirst())
+        // Accept newest-first snapshots without launch boundaries. Keep other input in recording order so a
+        // clock rollback or an out-of-window sample cannot create new neighbors.
+        let newestFirst = pairs.allSatisfy { $0.timestamp > $1.timestamp }
+            && !samples.contains { $0.trigger == .launch }
+        let ordered = newestFirst ? Array(samples.reversed()) : samples
         var totals: [PowerMode: Total] = [:]
         for (start, end) in zip(ordered, ordered.dropFirst()) {
             let seconds = end.timestamp.timeIntervalSince(start.timestamp)
-            guard seconds > 0, seconds <= Self.maximumGap,
+            guard end.trigger != .launch, window.contains(start.timestamp), window.contains(end.timestamp),
+                  seconds > 0, seconds <= Self.maximumGap,
                   start.charging == .unplugged, end.charging == .unplugged,
                   let first = start.batteryLevel, let last = end.batteryLevel, first >= last else { continue }
             // A mode-change sample is the boundary: its battery level ends the preceding mode's interval.

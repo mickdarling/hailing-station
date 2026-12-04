@@ -22,10 +22,11 @@ struct PowerStoreFixture {
     }
 
     static func sample(at date: Date = date, level: Double? = 0.75, mode: PowerMode = .ambientOn,
-                       charging: PowerSample.ChargingState = .unplugged) -> PowerSample {
+                       charging: PowerSample.ChargingState = .unplugged,
+                       trigger: PowerSample.Trigger = .periodic) -> PowerSample {
         PowerSample(timestamp: date, mode: mode,
                     battery: PowerBatteryStatus(level: level, charging: charging, lowPowerMode: false, thermal: .fair),
-                    trigger: .periodic)
+                    trigger: trigger)
     }
 }
 
@@ -111,8 +112,25 @@ struct PowerTelemetryStoreTests {
         #expect(loaded.count == 4_096)
         #expect(loaded.last == sample)
 
-        try Data(repeating: 32, count: 1_048_577).write(to: fixture.file)
+        var oversized = Data("{\"version\":1,\"samples\":[\(row)]}".utf8)
+        oversized.append(Data(repeating: 32, count: 1_048_577 - oversized.count))
+        try oversized.write(to: fixture.file)
         #expect(try fixture.store.load(now: Fixture.date).isEmpty)
+    }
+
+    @Test func pruningFutureSamplesOnReloadDoesNotJoinBothSidesOfTheRollback() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let earlier = Fixture.sample(at: Fixture.date.addingTimeInterval(-3_600), level: 0.90)
+        let future = Fixture.sample(at: Fixture.date.addingTimeInterval(3_600), level: 0.81)
+        try fixture.store.append(earlier, now: earlier.timestamp)
+        try fixture.store.append(future, now: future.timestamp)
+
+        let reopened = PowerTelemetryStore(directory: fixture.directory)
+        #expect(try reopened.load(now: Fixture.date).count == 1)
+        try reopened.append(Fixture.sample(level: 0.84), now: Fixture.date)
+        let rollup = PowerRollup(samples: try reopened.load(now: Fixture.date), now: Fixture.date)
+        #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
     }
 
     private func storedCount(_ file: URL) throws -> Int {

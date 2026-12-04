@@ -40,7 +40,7 @@ public struct PowerSample: Codable, Equatable, Sendable {
 
     public let timestamp: Date
     public let mode: PowerMode
-    public let batteryLevel: Double?
+    public private(set) var batteryLevel: Double?
     public let charging: ChargingState
     /// Privacy keeps only the mode and the timestamped battery measurement used for unplugged rollups.
     public let lowPowerMode: LowPowerMode?
@@ -50,11 +50,18 @@ public struct PowerSample: Codable, Equatable, Sendable {
     public init(timestamp: Date, mode: PowerMode, battery: PowerBatteryStatus, trigger: Trigger) {
         self.timestamp = timestamp
         self.mode = mode
-        batteryLevel = battery.level
+        // A private launch cannot retain its trigger. An unavailable reading keeps the gap out of the rollup.
+        batteryLevel = mode == .privacy && trigger == .launch ? nil : battery.level
         charging = battery.charging
         lowPowerMode = mode == .privacy ? nil : (battery.lowPowerMode ? .on : .off)
         thermal = mode == .privacy ? nil : battery.thermal
         self.trigger = mode == .privacy ? nil : trigger
+    }
+
+    func discardingBatteryLevel() -> Self {
+        var sample = self
+        sample.batteryLevel = nil
+        return sample
     }
 
     public init(from decoder: any Decoder) throws {

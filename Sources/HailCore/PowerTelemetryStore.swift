@@ -27,8 +27,15 @@ public final class PowerTelemetryStore: Sendable {
     }
 
     public func append(_ sample: PowerSample, now: Date = .now) throws {
+        try append(sample, now: now, startsNewTimeline: false)
+    }
+
+    func append(_ sample: PowerSample, now: Date, startsNewTimeline: Bool) throws {
         try lock.withLock { _ in
-            try write(retained(read() + [sample], now: now))
+            let previous = try read()
+            let discontinuity = previous.last.map { startsNewTimeline || sample.timestamp < $0.timestamp } ?? false
+            let next = discontinuity && sample.trigger != .launch ? sample.discardingBatteryLevel() : sample
+            try write(retained(previous + [next], now: now))
         }
     }
 
@@ -51,8 +58,23 @@ public final class PowerTelemetryStore: Sendable {
 
     private func retained(_ samples: [PowerSample], now: Date) -> [PowerSample] {
         let window = now.addingTimeInterval(-Self.retention)...now
-        let sorted = samples.filter { window.contains($0.timestamp) }.sorted { $0.timestamp < $1.timestamp }
-        return Array(sorted.suffix(Self.maximumSamples))
+        var kept: [PowerSample] = []
+        var skipped = false
+        for sample in samples {
+            guard window.contains(sample.timestamp) else {
+                skipped = true
+                continue
+            }
+            // Pruning an interior sample must not join the readings on either side of it.
+            let startsAfterGap = skipped && !kept.isEmpty && sample.trigger != .launch
+            kept.append(startsAfterGap ? sample.discardingBatteryLevel() : sample)
+            skipped = false
+        }
+        if skipped, let last = kept.popLast() {
+            // If load prunes a tail after a clock rollback, a later append must not bridge that gap.
+            kept.append(last.discardingBatteryLevel())
+        }
+        return Array(kept.suffix(Self.maximumSamples))
     }
 
     private func read() throws -> [PowerSample] {

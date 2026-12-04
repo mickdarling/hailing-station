@@ -7,10 +7,19 @@ public final class PowerSampler {
     public static let periodicInterval: Duration = .seconds(15 * 60)
     private static let duplicateWindow: Duration = .seconds(2)
 
-    private struct LifecycleEvent {
+    private struct RecordedSample {
         let trigger: PowerSample.Trigger
         let mode: PowerMode
         let at: ContinuousClock.Instant
+        let timestamp: Date
+
+        func clockChanged(at next: ContinuousClock.Instant, timestamp nextTimestamp: Date) -> Bool {
+            let wallSeconds = nextTimestamp.timeIntervalSince(timestamp)
+            let elapsed = at.duration(to: next).components
+            let elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            // Wall and monotonic readings are taken separately. Allow for their sampling skew.
+            return wallSeconds < 0 || abs(wallSeconds - elapsedSeconds) > 1
+        }
     }
 
     private let battery: any PowerBatteryReading
@@ -19,8 +28,7 @@ public final class PowerSampler {
     private let instant: @MainActor () -> ContinuousClock.Instant
     private let sleepUntil: @MainActor (ContinuousClock.Instant) async throws -> Void
     private var periodicBaseline: ContinuousClock.Instant?
-    private var lastRecordedMode: PowerMode?
-    private var lastLifecycle: LifecycleEvent?
+    private var lastRecorded: RecordedSample?
     private var running = false
 
     public init(
@@ -42,20 +50,27 @@ public final class PowerSampler {
         let at = instant()
         if trigger == .periodic, let baseline = periodicBaseline,
            baseline.duration(to: at) < Self.periodicInterval { return }
-        if trigger == .modeChange, lastRecordedMode == mode { return }
-        if let last = lastLifecycle, last.trigger == trigger, last.mode == mode,
-           last.at.duration(to: at) < Self.duplicateWindow { return }
+        if let last = lastRecorded, last.mode == mode {
+            switch trigger {
+            case .modeChange: return
+            case .launch, .background, .foreground:
+                if last.trigger == trigger, (.zero..<Self.duplicateWindow).contains(last.at.duration(to: at)) { return }
+            case .periodic: break
+            }
+        }
 
         let timestamp = now()
         let sample = PowerSample(timestamp: timestamp, mode: mode, battery: battery.readBattery(), trigger: trigger)
-        try store.append(sample, now: timestamp)
-        lastRecordedMode = mode
-        if periodicBaseline == nil || trigger == .periodic { periodicBaseline = at }
-        switch trigger {
-        case .launch, .background, .foreground:
-            lastLifecycle = LifecycleEvent(trigger: trigger, mode: mode, at: at)
-        case .modeChange, .periodic: break
+        let startsNewTimeline = lastRecorded?.clockChanged(at: at, timestamp: timestamp) ?? true
+        do {
+            try store.append(sample, now: timestamp, startsNewTimeline: startsNewTimeline)
+        } catch {
+            // The missing sample may have been a mode boundary.
+            lastRecorded = nil
+            throw error
         }
+        lastRecorded = RecordedSample(trigger: trigger, mode: mode, at: at, timestamp: timestamp)
+        if periodicBaseline == nil || trigger == .periodic { periodicBaseline = at }
     }
 
     /// Run in an app-owned task. Cancel that task to stop; after suspension, record once when execution resumes.

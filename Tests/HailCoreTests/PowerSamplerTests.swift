@@ -4,7 +4,7 @@ import Testing
 
 @MainActor
 struct PowerSamplerTests {
-    private final class FakeClock {
+    final class FakeClock {
         var date = PowerStoreFixture.date
         var instant = ContinuousClock.now
 
@@ -14,7 +14,7 @@ struct PowerSamplerTests {
         }
     }
 
-    private final class FakeBattery: PowerBatteryReading {
+    final class FakeBattery: PowerBatteryReading {
         var reads = 0
 
         func readBattery() -> PowerBatteryStatus {
