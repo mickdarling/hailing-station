@@ -54,6 +54,66 @@ struct EchoCancellerTimelineTests {
         #expect(throws: EchoCancellerError.invalidFrame) { try processor.process(capture: frame) }
         #expect(processor.diagnostics.requiresMasking)
     }
+
+    @Test func existingFrameConformersDefaultToNoSpread() {
+        let processors: [any FrameEchoCanceller] = [PassthroughEchoCanceller(), ReferencePairingProbe()]
+        for processor in processors {
+            #expect(processor.outputSpreadSamples == 0)
+            #expect(processor.outputLookbehindSamples == 0)
+        }
+    }
+
+    @Test func savedCaptureMaskAlsoCoversTheNextReadySampleWhenOutputSpreads() throws {
+        let processor: any FrameEchoCanceller = ForwardSpreadProbe()
+        try processor.configure(format: mono)
+        let savedMask: Range<Int64> = 8..<9
+        let extendedMask = savedMask.lowerBound..<(savedMask.upperBound + processor.outputSpreadSamples)
+        var unmasked: [Int16] = []
+        var delivered: [Int16] = []
+        for (offset, sample) in [Int16(91), 0, 27].enumerated() {
+            let input = EchoPCMFrame(format: mono, startSample: 8 + Int64(offset), samples: [sample])
+            let output = try processor.process(capture: input)
+            #expect(output.diagnostics.state == .ready)
+            let returnedSample = try #require(output.frame.samples.first)
+            unmasked.append(returnedSample)
+            delivered.append(extendedMask.contains(output.frame.startSample) ? 0 : returnedSample)
+        }
+        #expect(unmasked == [91, 91, 27])
+        #expect(delivered == [0, 0, 27])
+    }
+}
+
+/// A one-sample forward response for the saved-mask contract test.
+private final class ForwardSpreadProbe: FrameEchoCanceller {
+    let outputLatencySamples: Int64 = 0
+    let outputSpreadSamples: Int64 = 1
+    private let passthrough = PassthroughEchoCanceller()
+    private var previous: Int16 = 0
+    var diagnostics: EchoDiagnostics { passthrough.diagnostics }
+
+    func configure(format: EchoPCMFormat) throws(EchoCancellerError) {
+        reset()
+        try passthrough.configure(format: format)
+    }
+
+    func render(reference: EchoPCMFrame) throws(EchoCancellerError) {
+        try passthrough.render(reference: reference)
+    }
+
+    func process(capture: EchoPCMFrame) throws(EchoCancellerError)
+        -> (frame: EchoPCMFrame, diagnostics: EchoDiagnostics) {
+        let checked = try passthrough.process(capture: capture)
+        let result = checked.frame.samples.map { sample in
+            defer { previous = sample }
+            return sample == 0 ? previous : sample
+        }
+        return (EchoPCMFrame(format: capture.format, startSample: capture.startSample, samples: result), diagnostics)
+    }
+
+    func reset() {
+        previous = 0
+        passthrough.reset()
+    }
 }
 
 /// Mono test processor that exposes the reference paired with each capture interval as its output.
