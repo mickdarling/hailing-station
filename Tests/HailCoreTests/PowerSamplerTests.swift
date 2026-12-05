@@ -8,8 +8,8 @@ struct PowerSamplerTests {
         var date = PowerStoreFixture.date
         var instant = ContinuousClock.now
 
-        func advance(_ seconds: Int) {
-            date.addTimeInterval(Double(seconds))
+        func advance(_ seconds: TimeInterval) {
+            date.addTimeInterval(seconds)
             instant = instant.advanced(by: .seconds(seconds))
         }
     }
@@ -109,6 +109,29 @@ struct PowerSamplerTests {
 }
 
 extension PowerSamplerTests {
+    @Test func retriesLaunchAfterAppendFails() throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let blockedDirectory = fixture.directory.appendingPathComponent("blocked")
+        try Data().write(to: blockedDirectory)
+        let store = PowerTelemetryStore(directory: blockedDirectory)
+        let clock = FakeClock()
+        let sampler = PowerSampler(battery: FakeBattery(), store: store,
+                                   now: { clock.date }, instant: { clock.instant })
+
+        #expect(throws: (any Error).self) { try sampler.sample(.launch, mode: .ambientOn) }
+        try FileManager.default.removeItem(at: blockedDirectory)
+        clock.advance(1)
+        try sampler.sample(.launch, mode: .ambientOn)
+        clock.advance(1)
+        try sampler.sample(.launch, mode: .privacy)
+
+        let samples = try store.load(now: clock.date)
+        #expect(samples.map(\.appLaunched) == [true])
+        #expect(samples.map(\.mode) == [.ambientOn])
+        #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [1])
+    }
+
     @Test func recordsReturnToLaunchModeAfterDifferentForegroundMode() throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }

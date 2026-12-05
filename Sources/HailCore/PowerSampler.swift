@@ -29,6 +29,7 @@ public final class PowerSampler {
     private var periodicBaseline: ContinuousClock.Instant?
     private var lastRecorded: RecordedSample?
     private var lastLifecycle: (trigger: PowerSample.Trigger, at: ContinuousClock.Instant)?
+    private var recordedLaunch = false
     private var running = false
 
     public init(
@@ -47,6 +48,7 @@ public final class PowerSampler {
     }
 
     public func sample(_ trigger: PowerSample.Trigger, mode: PowerMode) throws {
+        if trigger == .launch, recordedLaunch { return }
         let at = instant()
         if trigger == .periodic, let baseline = periodicBaseline,
            baseline.duration(to: at) < Self.periodicInterval { return }
@@ -73,6 +75,7 @@ public final class PowerSampler {
             lastLifecycle = nil
             throw error
         }
+        if trigger == .launch { recordedLaunch = true }
         lastRecorded = RecordedSample(mode: mode, at: at, timestamp: timestamp)
         lastLifecycle = lifecycle
         if periodicBaseline == nil || trigger == .periodic { periodicBaseline = at }

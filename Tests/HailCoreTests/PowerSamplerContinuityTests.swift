@@ -3,6 +3,60 @@ import Testing
 @testable import HailCore
 
 extension PowerSamplerTests {
+    @Test(arguments: PowerMode.allCases, [1.0, 1_800.0])
+    func replayedLaunchKeepsAFullHourOfUnpluggedTime(mode: PowerMode, replayAt: TimeInterval) throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let clock = FakeClock()
+        let battery = FakeBattery()
+        let sampler = PowerSampler(battery: battery, store: fixture.store,
+                                   now: { clock.date }, instant: { clock.instant })
+
+        try sampler.sample(.launch, mode: mode)
+        clock.advance(0.25)
+        try sampler.sample(.foreground, mode: mode)
+        clock.advance(replayAt - 0.25)
+        try sampler.sample(.launch, mode: mode)
+        clock.advance(3_600 - replayAt)
+        battery.level = 0.70
+        try sampler.sample(.periodic, mode: mode)
+
+        let samples = try fixture.store.load(now: clock.date)
+        #expect(samples.map(\.appLaunched) == [true, false, false])
+        #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 0.25, 3_600])
+        #expect(battery.reads == 3)
+        let rollup = PowerRollup(samples: samples, now: clock.date)
+        let estimate = try #require(rollup.estimates.first { $0.mode == mode })
+        #expect(estimate.unpluggedHours * 3_600 == 3_600)
+        #expect(abs((try #require(estimate.percentPerHour)) - 5) < 0.000_001)
+    }
+
+    @Test func newSamplerRecordsLaunchAndExcludesTheRestartGap() throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let clock = FakeClock()
+        let first = PowerSampler(battery: FakeBattery(), store: fixture.store,
+                                 now: { clock.date }, instant: { clock.instant })
+        try first.sample(.launch, mode: .privacy)
+        clock.advance(900)
+        try first.sample(.periodic, mode: .privacy)
+
+        clock.advance(1_800)
+        let second = PowerSampler(battery: FakeBattery(), store: fixture.store,
+                                  now: { clock.date }, instant: { clock.instant })
+        try second.sample(.launch, mode: .privacy)
+        clock.advance(900)
+        try second.sample(.periodic, mode: .privacy)
+
+        let samples = try fixture.store.load(now: clock.date)
+        #expect(samples.map(\.appLaunched) == [true, false, true, false])
+        #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 900, 2_700, 3_600])
+        let rollup = PowerRollup(samples: samples, now: clock.date)
+        let privacy = try #require(rollup.estimates.first { $0.mode == .privacy })
+        #expect(privacy.unpluggedHours * 3_600 == 1_800)
+        #expect(privacy.percentPerHour == nil)
+    }
+
     @Test func privateSamplesPersistOnlyTimestampModeBatteryAndLaunchFlag() throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
