@@ -50,6 +50,39 @@ import Testing
         #expect(events(in: ring).isEmpty)
     }
 
+    @Test func dropDuringReleaseStillAppearsAfterTheFirstGapWasDrained() throws {
+        let ring = AmbientEchoTapRing()
+        let port = try AmbientEchoTapPort(ring)
+        defer { port.close(); port.retire() }
+        let buffer = try EchoTapFixture.buffer(frames: 3)
+
+        port.withRing(beforeRelease: {
+            #expect(events(in: ring) == [.pcm(10), .gap(.overlappingCallback)])
+            port.withRing { _ in Issue.record("A callback acquired the tap before release") }
+        }, { active in
+            active.submit(buffer, timing: .init(AVAudioTime(hostTime: 10)))
+            port.withRing { _ in Issue.record("An overlapping callback acquired the tap") }
+        })
+        #expect(events(in: ring) == [.gap(.overlappingCallback)])
+        #expect(events(in: ring).isEmpty)
+    }
+
+    @Test func acquisitionLosesOneCompareExchangeAndReportsTheDropBeforeLaterPCM() throws {
+        let ring = AmbientEchoTapRing()
+        let port = try AmbientEchoTapPort(ring)
+        defer { port.close(); port.retire() }
+        let buffer = try EchoTapFixture.buffer(frames: 3)
+
+        port.withRing(beforeClaim: {
+            port.withRing { $0.submit(buffer, timing: .init(AVAudioTime(hostTime: 10))) }
+        }, { _ in
+            Issue.record("Acquisition retried after losing the compare-exchange")
+        })
+        port.withRing { $0.submit(buffer, timing: .init(AVAudioTime(hostTime: 30))) }
+        #expect(events(in: ring) == [.pcm(10), .gap(.overlappingCallback), .pcm(30)])
+        #expect(events(in: ring).isEmpty)
+    }
+
     @Test func staleCallbackDoesNotMarkGapOnBusyReplacementTap() throws {
         let stale = try AmbientEchoTapPort(AmbientEchoTapRing())
         stale.close()

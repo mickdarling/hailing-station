@@ -20,7 +20,8 @@ data-source evidence. The published route becomes unknown when that evidence cha
 graph stops. A fresh qualification re-reads the evidence. Route state is independent of the
 PCM feed and does not control masking. S3b-1 owns continuity, revocation, pairing, alignment,
 and availability.
-The S3b-1 consumer must establish which queued blocks belong to a qualified route.
+The S3b-1 consumer must establish which queued blocks belong to a qualified route and generation,
+and treat absent stamps and gap events as continuity and availability inputs.
 
 | Synthetic check | Evidence |
 | --- | --- |
