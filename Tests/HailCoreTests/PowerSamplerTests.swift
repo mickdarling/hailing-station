@@ -16,10 +16,11 @@ struct PowerSamplerTests {
 
     final class FakeBattery: PowerBatteryReading {
         var reads = 0
+        var level = 0.75
 
         func readBattery() -> PowerBatteryStatus {
             reads += 1
-            return PowerBatteryStatus(level: 0.75, charging: .unplugged, lowPowerMode: true, thermal: .serious)
+            return PowerBatteryStatus(level: level, charging: .unplugged, lowPowerMode: true, thermal: .serious)
         }
     }
 
@@ -52,41 +53,9 @@ struct PowerSamplerTests {
 
         let samples = try fixture.store.load(now: clock.date)
         #expect(samples.map(\.trigger) == [.launch, .modeChange, .background, .periodic, .foreground, .periodic])
+        #expect(samples.map(\.appLaunched) == [true, false, false, false, false, false])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 1, 2, 900, 901, 1800])
         #expect(battery.reads == 6)
-    }
-
-    @Test func privateSamplesPersistOnlyTimestampModeAndBattery() throws {
-        let fixture = try PowerStoreFixture()
-        defer { fixture.remove() }
-        let clock = FakeClock()
-        let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
-                                   now: { clock.date }, instant: { clock.instant })
-
-        try sampler.sample(.launch, mode: .ambientOn)
-        clock.advance(1)
-        try sampler.sample(.modeChange, mode: .privacy)
-        try sampler.sample(.modeChange, mode: .privacy)
-        clock.advance(1)
-        try sampler.sample(.modeChange, mode: .ambientOn)
-        clock.advance(1)
-        try sampler.sample(.modeChange, mode: .privacy)
-
-        let samples = try fixture.store.load(now: clock.date)
-        #expect(samples.map(\.mode) == [.ambientOn, .privacy, .ambientOn, .privacy])
-        let sample = try #require(samples.last)
-        #expect(sample.batteryLevel == 0.75)
-        #expect(sample.charging == .unplugged)
-        #expect(sample.trigger == nil)
-        #expect(sample.lowPowerMode == nil)
-        #expect(sample.thermal == nil)
-
-        let data = try Data(contentsOf: fixture.file)
-        let archive = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let recorded = try #require(archive["samples"] as? [[String: Any]])
-        for item in recorded where item["mode"] as? String == "privacy" {
-            #expect(Set(item.keys) == ["timestamp", "mode", "batteryLevel", "charging"])
-        }
     }
 
     @Test func periodicDriverWaitsThenSamplesOnceAfterSuspension() async throws {

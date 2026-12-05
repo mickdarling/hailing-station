@@ -8,7 +8,6 @@ public final class PowerSampler {
     private static let duplicateWindow: Duration = .seconds(2)
 
     private struct RecordedSample {
-        let trigger: PowerSample.Trigger
         let mode: PowerMode
         let at: ContinuousClock.Instant
         let timestamp: Date
@@ -29,6 +28,7 @@ public final class PowerSampler {
     private let sleepUntil: @MainActor (ContinuousClock.Instant) async throws -> Void
     private var periodicBaseline: ContinuousClock.Instant?
     private var lastRecorded: RecordedSample?
+    private var lastLifecycle: (trigger: PowerSample.Trigger, at: ContinuousClock.Instant)?
     private var running = false
 
     public init(
@@ -50,13 +50,16 @@ public final class PowerSampler {
         let at = instant()
         if trigger == .periodic, let baseline = periodicBaseline,
            baseline.duration(to: at) < Self.periodicInterval { return }
-        if let last = lastRecorded, last.mode == mode {
-            switch trigger {
-            case .modeChange: return
-            case .launch, .background, .foreground:
-                if last.trigger == trigger, (.zero..<Self.duplicateWindow).contains(last.at.duration(to: at)) { return }
-            case .periodic: break
-            }
+        let sameMode = lastRecorded?.mode == mode
+        if trigger == .modeChange, sameMode { return }
+
+        var lifecycle = sameMode ? lastLifecycle : nil
+        switch trigger {
+        case .launch, .background, .foreground:
+            if let last = lifecycle, last.trigger == trigger,
+               (.zero..<Self.duplicateWindow).contains(last.at.duration(to: at)) { return }
+            lifecycle = (trigger, at)
+        case .modeChange, .periodic: break
         }
 
         let timestamp = now()
@@ -67,9 +70,11 @@ public final class PowerSampler {
         } catch {
             // The missing sample may have been a mode boundary.
             lastRecorded = nil
+            lastLifecycle = nil
             throw error
         }
-        lastRecorded = RecordedSample(trigger: trigger, mode: mode, at: at, timestamp: timestamp)
+        lastRecorded = RecordedSample(mode: mode, at: at, timestamp: timestamp)
+        lastLifecycle = lifecycle
         if periodicBaseline == nil || trigger == .periodic { periodicBaseline = at }
     }
 

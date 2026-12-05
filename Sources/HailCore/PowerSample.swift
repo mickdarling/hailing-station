@@ -42,7 +42,8 @@ public struct PowerSample: Codable, Equatable, Sendable {
     public let mode: PowerMode
     public private(set) var batteryLevel: Double?
     public let charging: ChargingState
-    /// Privacy keeps only the mode and the timestamped battery measurement used for unplugged rollups.
+    /// Marks a process start. This is the only event information Privacy retains.
+    public let appLaunched: Bool
     public let lowPowerMode: LowPowerMode?
     public let thermal: ThermalState?
     public let trigger: Trigger?
@@ -50,9 +51,9 @@ public struct PowerSample: Codable, Equatable, Sendable {
     public init(timestamp: Date, mode: PowerMode, battery: PowerBatteryStatus, trigger: Trigger) {
         self.timestamp = timestamp
         self.mode = mode
-        // A private launch cannot retain its trigger. An unavailable reading keeps the gap out of the rollup.
-        batteryLevel = mode == .privacy && trigger == .launch ? nil : battery.level
+        batteryLevel = battery.level
         charging = battery.charging
+        appLaunched = trigger == .launch
         lowPowerMode = mode == .privacy ? nil : (battery.lowPowerMode ? .on : .off)
         thermal = mode == .privacy ? nil : battery.thermal
         self.trigger = mode == .privacy ? nil : trigger
@@ -73,10 +74,15 @@ public struct PowerSample: Codable, Equatable, Sendable {
         charging = try values.decode(ChargingState.self, forKey: .charging)
         if mode == .privacy {
             (lowPowerMode, thermal, trigger) = (nil, nil, nil)
+            let launch = try values.decodeIfPresent(Bool.self, forKey: .appLaunched)
+            appLaunched = launch ?? false
+            // Legacy Privacy rows cannot identify launches. Keep their place but exclude both adjacent intervals.
+            if launch == nil { batteryLevel = nil }
         } else {
             lowPowerMode = try values.decode(LowPowerMode.self, forKey: .lowPowerMode)
             thermal = try values.decode(ThermalState.self, forKey: .thermal)
             trigger = try values.decode(Trigger.self, forKey: .trigger)
+            appLaunched = trigger == .launch
         }
     }
 }

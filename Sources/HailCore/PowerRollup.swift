@@ -27,12 +27,12 @@ public struct PowerRollup: Equatable, Sendable {
         // Accept newest-first snapshots without launch boundaries. Keep other input in recording order so a
         // clock rollback or an out-of-window sample cannot create new neighbors.
         let newestFirst = pairs.allSatisfy { $0.timestamp > $1.timestamp }
-            && !samples.contains { $0.trigger == .launch }
+            && !samples.contains { $0.appLaunched }
         let ordered = newestFirst ? Array(samples.reversed()) : samples
         var totals: [PowerMode: Total] = [:]
         for (start, end) in zip(ordered, ordered.dropFirst()) {
             let seconds = end.timestamp.timeIntervalSince(start.timestamp)
-            guard end.trigger != .launch, window.contains(start.timestamp), window.contains(end.timestamp),
+            guard !end.appLaunched, window.contains(start.timestamp), window.contains(end.timestamp),
                   seconds > 0, seconds <= Self.maximumGap,
                   start.charging == .unplugged, end.charging == .unplugged,
                   let first = start.batteryLevel, let last = end.batteryLevel, first >= last else { continue }

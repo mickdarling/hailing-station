@@ -58,13 +58,35 @@ struct PowerRollupTests {
         let before = sample(-90, 0.90)
         let launch = sample(0, 0.81, mode: .privacy, trigger: .launch)
         try fixture.store.append(before, now: before.timestamp)
-        try fixture.store.append(launch, now: now)
+        try fixture.store.append(launch, now: now, startsNewTimeline: true)
 
         let reopened = PowerTelemetryStore(directory: fixture.directory)
         let samples = try reopened.load(now: now)
         #expect(samples.map(\.mode) == [.ambientOn, .privacy])
         #expect(samples.map(\.trigger) == [.periodic, nil])
+        let recordedLaunch = try #require(samples.last)
+        #expect(recordedLaunch.timestamp == now)
+        #expect(recordedLaunch.batteryLevel == 0.81)
+        #expect(recordedLaunch.charging == .unplugged)
+        #expect(recordedLaunch.appLaunched)
+        #expect(recordedLaunch.lowPowerMode == nil)
+        #expect(recordedLaunch.thermal == nil)
+
+        let data = try Data(contentsOf: fixture.file)
+        let archive = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let rows = try #require(archive["samples"] as? [[String: Any]])
+        let launchRow = try #require(rows.last)
+        #expect(Set(launchRow.keys) == ["timestamp", "mode", "batteryLevel", "charging", "appLaunched"])
+        #expect(launchRow["appLaunched"] as? Bool == true)
+
         let rollup = PowerRollup(samples: samples, now: now)
+        #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
+    }
+
+    @Test func privacyLaunchPreventsReversingRecordingOrderAfterRollback() {
+        let samples = [sample(0, 0.81), sample(-90, 0.90, mode: .privacy, trigger: .launch)]
+        let rollup = PowerRollup(samples: samples, now: now)
+
         #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
     }
 

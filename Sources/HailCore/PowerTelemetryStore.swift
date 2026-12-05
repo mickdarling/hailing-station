@@ -34,7 +34,7 @@ public final class PowerTelemetryStore: Sendable {
         try lock.withLock { _ in
             let previous = try read()
             let discontinuity = previous.last.map { startsNewTimeline || sample.timestamp < $0.timestamp } ?? false
-            let next = discontinuity && sample.trigger != .launch ? sample.discardingBatteryLevel() : sample
+            let next = discontinuity && !sample.appLaunched ? sample.discardingBatteryLevel() : sample
             try write(retained(previous + [next], now: now))
         }
     }
@@ -66,7 +66,7 @@ public final class PowerTelemetryStore: Sendable {
                 continue
             }
             // Pruning an interior sample must not join the readings on either side of it.
-            let startsAfterGap = skipped && !kept.isEmpty && sample.trigger != .launch
+            let startsAfterGap = skipped && !kept.isEmpty && !sample.appLaunched
             kept.append(startsAfterGap ? sample.discardingBatteryLevel() : sample)
             skipped = false
         }

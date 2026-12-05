@@ -133,6 +133,29 @@ struct PowerTelemetryStoreTests {
         #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
     }
 
+    @Test func legacyArchiveKeepsKnownLaunchBoundariesAndDoesNotBridgeUnknownOnes() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let legacy = [
+            Fixture.sample(at: Fixture.date.addingTimeInterval(-10_800), level: 0.95),
+            Fixture.sample(at: Fixture.date.addingTimeInterval(-5_400), level: 0.89, trigger: .launch),
+            Fixture.sample(at: Fixture.date.addingTimeInterval(-2_700), level: 0.85, mode: .privacy)
+        ]
+        let data = try JSONEncoder().encode(legacy)
+        var rows = try #require(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        for index in rows.indices { rows[index].removeValue(forKey: "appLaunched") }
+        try JSONSerialization.data(withJSONObject: ["version": 1, "samples": rows]).write(to: fixture.file)
+
+        let decoded = try fixture.store.load(now: Fixture.date)
+        #expect(decoded.map(\.timestamp) == legacy.map(\.timestamp))
+        #expect(decoded.map(\.batteryLevel) == [0.95, 0.89, nil])
+        #expect(decoded.map(\.appLaunched) == [false, true, false])
+
+        try fixture.store.append(Fixture.sample(level: 0.80), now: Fixture.date)
+        let rollup = PowerRollup(samples: try fixture.store.load(now: Fixture.date), now: Fixture.date)
+        #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
+    }
+
     private func storedCount(_ file: URL) throws -> Int {
         let archive = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
         let samples = try #require(archive["samples"] as? [[String: Any]])
