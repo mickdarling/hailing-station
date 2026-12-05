@@ -54,7 +54,7 @@ struct StationRootView: View, AmbientDestinationOwner {
     }
     var body: some View {
         stationRoot.sharingTalkSession(talkSession)
-        .environment(connections)
+        .environment(connections).observingPower(connections, selectedHost: $selectedHostID)
         .modifier(StationMenuStatusPublisher(connections: connections, destination: destination?.label))
         .modifier(ReplySegmentNotices(connections: connections, banners: $station.value.announcementBanners))
         .onChange(of: [selectedHostID, selectedTargetID]) { _, _ in

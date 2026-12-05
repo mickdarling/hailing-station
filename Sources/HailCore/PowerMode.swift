@@ -10,8 +10,14 @@ public enum PowerMode: String, Codable, CaseIterable, Sendable {
         listening: StationMenuStatus.Listening, privacy: PrivacySwitchStatus? = nil,
         media: MediaModeStatus? = nil, now: Date = .now
     ) -> Self {
+        resolve(ambientOn: listening.isOn, privacy: privacy, media: media, now: now)
+    }
+
+    public static func resolve(
+        ambientOn: Bool, privacy: PrivacySwitchStatus? = nil, media: MediaModeStatus? = nil, now: Date = .now
+    ) -> Self {
         if privacy?.isPrivate == true { return .privacy }
-        guard listening.isOn else { return .ambientOff }
+        guard ambientOn else { return .ambientOff }
         if let media, media.on, media.expires.map({ $0 > now }) ?? true { return .media }
         return .ambientOn
     }

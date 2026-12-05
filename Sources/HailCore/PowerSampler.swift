@@ -82,7 +82,9 @@ public final class PowerSampler {
     }
 
     /// Run in an app-owned task. Cancel that task to stop; after suspension, record once when execution resumes.
-    public func runPeriodicSampling(mode: @MainActor () -> PowerMode) async throws {
+    public func runPeriodicSampling(
+        continueAfterWriteFailure: Bool = false, mode: @MainActor () -> PowerMode
+    ) async throws {
         guard !running else { return }
         running = true
         defer { running = false }
@@ -90,7 +92,12 @@ public final class PowerSampler {
         while let baseline = periodicBaseline {
             try await sleepUntil(baseline.advanced(by: Self.periodicInterval))
             try Task.checkCancellation()
-            try sample(.periodic, mode: mode())
+            do {
+                try sample(.periodic, mode: mode())
+            } catch where continueAfterWriteFailure {
+                // Keep the full cadence when a write fails, including while protected storage is unavailable.
+                periodicBaseline = instant()
+            }
         }
     }
 }

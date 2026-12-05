@@ -1,6 +1,33 @@
 import HailCore
 import SwiftUI
 
+#if os(iOS)
+/// Read the active stream's notices, or the selected host's Privacy state when listening has stopped.
+@MainActor
+struct StationPowerMode {
+    weak var connections: HostConnectionStore?
+    let selectedHost: @MainActor () -> HostEndpoint.Identifier?
+
+    func read(at now: Date) -> (mode: PowerMode, expiration: Date?) {
+        let controller = connections?.ambientController
+        let ambientOn = controller?.isOn == true
+        let activeHost = ambientOn ? controller?.binding?.hostID : nil
+        guard let connections, let host = activeHost ?? selectedHost() else {
+            return (PowerMode.resolve(ambientOn: ambientOn), nil)
+        }
+
+        let privacy = connections.privacySwitch(host, listening: controller?.isListening == true, now: now)
+        let media = ambientOn ? connections.mediaMode[host] : nil
+        let mode = PowerMode.resolve(ambientOn: ambientOn, privacy: privacy, media: media, now: now)
+        let pendingTimeout = privacy.pending
+            ? connections.privacyLocal[host]?.request?.at.addingTimeInterval(PrivacySwitchStatus.pendingTimeout)
+            : nil
+        let deadlines = [pendingTimeout, connections.duckMode[host]?.expires, media?.expires]
+        return (mode, deadlines.compactMap { $0 }.filter { $0 > now }.min())
+    }
+}
+#endif
+
 extension RootView {
     private var listeningPhase: StationMenuStatus.Listening {
         connections.ambientController.map(StationMenuListeningPublisher.phase) ?? .off
