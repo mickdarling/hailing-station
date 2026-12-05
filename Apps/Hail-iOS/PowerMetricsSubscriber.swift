@@ -15,22 +15,21 @@ final class PowerMetricsSubscriber: NSObject, MXMetricManagerSubscriber {
     }
 
     private static func summary(from payload: MXMetricPayload) -> PowerDailyMetrics {
-        var input = PowerDailyMetrics.Input()
-        input.periodStart = payload.timeStampBegin
-        input.periodEnd = payload.timeStampEnd
-        input.cpuSeconds = payload.cpuMetrics?.cumulativeCPUTime.converted(to: .seconds).value
-
         let runtime = payload.applicationTimeMetrics
-        input.backgroundAudioSeconds = runtime?.cumulativeBackgroundAudioTime.converted(to: .seconds).value
-        input.foregroundSeconds = runtime?.cumulativeForegroundTime.converted(to: .seconds).value
-        input.backgroundSeconds = runtime?.cumulativeBackgroundTime.converted(to: .seconds).value
-
         let network = payload.networkTransferMetrics
-        input.cellularUploadBytes = network?.cumulativeCellularUpload.converted(to: .bytes).value
-        input.cellularDownloadBytes = network?.cumulativeCellularDownload.converted(to: .bytes).value
-        input.wifiUploadBytes = network?.cumulativeWifiUpload.converted(to: .bytes).value
-        input.wifiDownloadBytes = network?.cumulativeWifiDownload.converted(to: .bytes).value
-        return PowerDailyMetrics(input)
+        return PowerDailyMetrics(
+            period: (start: payload.timeStampBegin, end: payload.timeStampEnd),
+            cpuSeconds: payload.cpuMetrics?.cumulativeCPUTime.converted(to: .seconds).value,
+            appSeconds: (foreground: runtime?.cumulativeForegroundTime.converted(to: .seconds).value,
+                         background: runtime?.cumulativeBackgroundTime.converted(to: .seconds).value),
+            backgroundAudioSeconds: runtime?.cumulativeBackgroundAudioTime.converted(to: .seconds).value,
+            networkBytes: (
+                cellular: (upload: network?.cumulativeCellularUpload.converted(to: .bytes).value,
+                           download: network?.cumulativeCellularDownload.converted(to: .bytes).value),
+                wifi: (upload: network?.cumulativeWifiUpload.converted(to: .bytes).value,
+                       download: network?.cumulativeWifiDownload.converted(to: .bytes).value)
+            )
+        )
     }
 }
 #endif

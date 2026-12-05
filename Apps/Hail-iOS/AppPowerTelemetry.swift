@@ -19,7 +19,7 @@ final class AppPowerTelemetry: NSObject {
     private let metrics: PowerMetricsSubscriber
     private let sources = StationPowerSources()
     private var periodicTask: Task<Void, Never>?
-    private var expirationTask: Task<Void, Never>?
+    private var expirationTimer: (deadline: Date, task: Task<Void, Never>)?
 
     private init(directory: URL) {
         let store = PowerTelemetryStore(directory: directory)
@@ -74,8 +74,8 @@ final class AppPowerTelemetry: NSObject {
     }
 
     @objc private func clockChanged() {
-        expirationTask?.cancel()
-        expirationTask = nil
+        expirationTimer?.task.cancel()
+        expirationTimer = nil
         recordMode(currentModes(at: .now))
     }
 
@@ -97,19 +97,21 @@ final class AppPowerTelemetry: NSObject {
     }
 
     private func recordMode(_ reading: (mode: PowerMode, expiration: Date?)) {
-        let update = events.observeMode(reading.mode, expiration: reading.expiration)
-        guard update.expirationChanged || expirationTask == nil else { return }
-        expirationTask?.cancel()
-        expirationTask = reading.expiration.map { expiration in
-            Task { [weak self] in
+        let update = events.observeMode(reading.mode, expiration: reading.expiration,
+                                        scheduledExpiration: expirationTimer?.deadline)
+        guard case .replace(let deadline) = update.expiration else { return }
+        expirationTimer?.task.cancel()
+        expirationTimer = deadline.map { expiration in
+            let task = Task { [weak self] in
                 do {
                     try await Task.sleep(for: .seconds(expiration.timeIntervalSinceNow))
                     try Task.checkCancellation()
                     guard let self else { return }
-                    self.expirationTask = nil
+                    self.expirationTimer = nil
                     self.recordMode(self.currentModes(at: .now))
                 } catch {}
             }
+            return (expiration, task)
         }
     }
 }

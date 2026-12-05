@@ -3,9 +3,13 @@ public import Foundation
 /// Translates the first resolved app mode and later observations into sampler events.
 @MainActor
 public final class PowerSamplingEvents {
+    public enum ExpirationUpdate: Equatable, Sendable {
+        case unchanged
+        case replace(Date?)
+    }
+
     private let sampler: PowerSampler
     private var observedMode: PowerMode?
-    private var expiration: Date?
 
     public init(sampler: PowerSampler) {
         self.sampler = sampler
@@ -21,13 +25,11 @@ public final class PowerSamplingEvents {
 
     @discardableResult
     public func observeMode(
-        _ mode: PowerMode, expiration: Date? = nil
-    ) -> (sample: Task<Void, any Error>?, expirationChanged: Bool) {
+        _ mode: PowerMode, expiration: Date? = nil, scheduledExpiration: Date? = nil
+    ) -> (sample: Task<Void, any Error>?, expiration: ExpirationUpdate) {
         let modeChanged = mode != observedMode
-        let expirationChanged = expiration != self.expiration
         observedMode = mode
-        self.expiration = expiration
         let sample = modeChanged || sampler.canRetryLaunch ? sampler.observeMode(mode) : nil
-        return (sample, expirationChanged)
+        return (sample, expiration == scheduledExpiration ? .unchanged : .replace(expiration))
     }
 }

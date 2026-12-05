@@ -48,14 +48,22 @@ struct PowerArchiveExecutorTests {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let blocked = fixture.directory.appendingPathComponent("blocked")
-        try Data().write(to: blocked)
+        let saved = fixture.directory.appendingPathComponent("saved")
         let store = PowerTelemetryStore(directory: blocked)
         let clock = PowerSamplerTests.FakeClock()
         let sampler = PowerSampler(battery: PowerSamplerTests.FakeBattery(), store: store,
                                    now: { clock.date }, instant: { clock.instant })
+        let launchedAt = clock.date
+        try await sampler.sample(.launch, mode: .ambientOff)?.value
+        clock.advance(1)
+        try FileManager.default.moveItem(at: blocked, to: saved)
+        try Data().write(to: blocked)
 
         let failed = try #require(sampler.sample(trigger, mode: .media))
-        let unblock = store.enqueue { _ in try FileManager.default.removeItem(at: blocked) }
+        let unblock = store.enqueue { _ in
+            try FileManager.default.removeItem(at: blocked)
+            try FileManager.default.moveItem(at: saved, to: blocked)
+        }
         clock.advance(1)
         let retry = sampler.sample(trigger, mode: .media)
         let duplicate = sampler.sample(trigger, mode: .media)
@@ -65,14 +73,11 @@ struct PowerArchiveExecutorTests {
         try await retry?.value
         try await duplicate?.value
         let samples = try await store.load(now: clock.date).value
-        #expect(samples.map(\.trigger) == [trigger])
-        #expect(samples.map(\.timestamp) == [clock.date])
+        #expect(samples.map(\.trigger) == [.launch, trigger])
+        #expect(samples.map(\.timestamp) == [launchedAt, clock.date])
     }
 
     private func daily(at date: Date) -> PowerDailyMetrics {
-        var input = PowerDailyMetrics.Input()
-        input.periodStart = date.addingTimeInterval(-PowerStoreFixture.day)
-        input.periodEnd = date
-        return PowerDailyMetrics(input)
+        PowerDailyMetrics(period: (date.addingTimeInterval(-PowerStoreFixture.day), date))
     }
 }

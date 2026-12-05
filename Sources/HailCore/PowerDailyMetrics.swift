@@ -2,21 +2,7 @@ public import Foundation
 
 /// Only the time range and cumulative measurements that the daily Power summary uses.
 public struct PowerDailyMetrics: Codable, Equatable, Sendable {
-    /// The platform supplies dates, seconds and bytes without passing a MetricKit payload into HailCore.
-    public struct Input: Sendable {
-        public var periodStart: Date?
-        public var periodEnd: Date?
-        public var cpuSeconds: Double?
-        public var backgroundAudioSeconds: Double?
-        public var foregroundSeconds: Double?
-        public var backgroundSeconds: Double?
-        public var cellularUploadBytes: Double?
-        public var cellularDownloadBytes: Double?
-        public var wifiUploadBytes: Double?
-        public var wifiDownloadBytes: Double?
-
-        public init() {}
-    }
+    public typealias TransferBytes = (upload: Double?, download: Double?)
 
     public let periodStart: Date?
     public let periodEnd: Date?
@@ -29,17 +15,22 @@ public struct PowerDailyMetrics: Codable, Equatable, Sendable {
     public let wifiUploadBytes: Double?
     public let wifiDownloadBytes: Double?
 
-    public init(_ input: Input) {
-        periodStart = input.periodStart
-        periodEnd = input.periodEnd
-        cpuSeconds = input.cpuSeconds
-        backgroundAudioSeconds = input.backgroundAudioSeconds
-        foregroundSeconds = input.foregroundSeconds
-        backgroundSeconds = input.backgroundSeconds
-        cellularUploadBytes = input.cellularUploadBytes
-        cellularDownloadBytes = input.cellularDownloadBytes
-        wifiUploadBytes = input.wifiUploadBytes
-        wifiDownloadBytes = input.wifiDownloadBytes
+    /// Maps normalized dates, seconds and bytes to the fields kept in the archive.
+    public init(
+        period: (start: Date?, end: Date?) = (nil, nil), cpuSeconds: Double? = nil,
+        appSeconds: (foreground: Double?, background: Double?) = (nil, nil), backgroundAudioSeconds: Double? = nil,
+        networkBytes: (cellular: TransferBytes?, wifi: TransferBytes?) = (nil, nil)
+    ) {
+        periodStart = period.start
+        periodEnd = period.end
+        self.cpuSeconds = cpuSeconds
+        self.backgroundAudioSeconds = backgroundAudioSeconds
+        foregroundSeconds = appSeconds.foreground
+        backgroundSeconds = appSeconds.background
+        cellularUploadBytes = networkBytes.cellular?.upload
+        cellularDownloadBytes = networkBytes.cellular?.download
+        wifiUploadBytes = networkBytes.wifi?.upload
+        wifiDownloadBytes = networkBytes.wifi?.download
     }
 
     var period: ClosedRange<Date>? {

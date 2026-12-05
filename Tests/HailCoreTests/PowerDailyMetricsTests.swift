@@ -6,19 +6,11 @@ struct PowerDailyMetricsTests {
     private typealias Fixture = PowerStoreFixture
 
     @Test func mapsExactlyTheAllowedNumbers() throws {
-        var input = PowerDailyMetrics.Input()
-        input.periodStart = Fixture.date.addingTimeInterval(-Fixture.day)
-        input.periodEnd = Fixture.date
-        input.cpuSeconds = 1.25
-        input.backgroundAudioSeconds = 2.5
-        input.foregroundSeconds = 3.75
-        input.backgroundSeconds = 4.125
-        input.cellularUploadBytes = 51
-        input.cellularDownloadBytes = 62
-        input.wifiUploadBytes = 73
-        input.wifiDownloadBytes = 84
-
-        let summary = PowerDailyMetrics(input)
+        let summary = PowerDailyMetrics(
+            period: (Fixture.date.addingTimeInterval(-Fixture.day), Fixture.date), cpuSeconds: 1.25,
+            appSeconds: (foreground: 3.75, background: 4.125), backgroundAudioSeconds: 2.5,
+            networkBytes: (cellular: (upload: 51, download: 62), wifi: (upload: 73, download: 84))
+        )
         let encoded = try JSONEncoder().encode(summary)
         let fields = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Double])
         #expect(fields == [
@@ -28,7 +20,7 @@ struct PowerDailyMetricsTests {
             "cellularUploadBytes": 51, "cellularDownloadBytes": 62, "wifiUploadBytes": 73, "wifiDownloadBytes": 84
         ])
         #expect(try JSONDecoder().decode(PowerDailyMetrics.self, from: encoded) == summary)
-        let empty = PowerDailyMetrics(.init())
+        let empty = PowerDailyMetrics()
         #expect(try JSONEncoder().encode(empty) == Data("{}".utf8))
         #expect(try JSONDecoder().decode(PowerDailyMetrics.self, from: Data("{}".utf8)) == empty)
     }
@@ -63,7 +55,7 @@ struct PowerDailyMetricsTests {
         try await fixture.store.appendDailyMetrics([summary()], now: Fixture.date).value
         let future = summary(ending: Fixture.date.addingTimeInterval(1))
         try await fixture.store.appendDailyMetrics([future], now: Fixture.date).value
-        try await fixture.store.appendDailyMetrics([PowerDailyMetrics(.init())], now: Fixture.date).value
+        try await fixture.store.appendDailyMetrics([PowerDailyMetrics()], now: Fixture.date).value
 
         let file = dailyFile(in: fixture)
         #expect(try storedCount(file) == 2)
@@ -128,11 +120,7 @@ struct PowerDailyMetricsTests {
     }
 
     private func summary(ending: Date = Fixture.date, cpuSeconds: Double? = nil) -> PowerDailyMetrics {
-        var input = PowerDailyMetrics.Input()
-        input.periodStart = ending.addingTimeInterval(-Fixture.day)
-        input.periodEnd = ending
-        input.cpuSeconds = cpuSeconds
-        return PowerDailyMetrics(input)
+        PowerDailyMetrics(period: (ending.addingTimeInterval(-Fixture.day), ending), cpuSeconds: cpuSeconds)
     }
 
     private func dailyFile(in fixture: Fixture) -> URL {

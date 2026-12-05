@@ -26,9 +26,10 @@ public final class PowerSampler {
         case observation
 
         func resolve(recordedLaunch: Bool) -> PowerSample.Trigger {
+            guard recordedLaunch else { return .launch }
             switch self {
-            case .event(let trigger): trigger
-            case .observation: recordedLaunch ? .modeChange : .launch
+            case .event(let trigger): return trigger
+            case .observation: return .modeChange
             }
         }
     }

@@ -144,6 +144,8 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
+        clock.advance(1)
         try await sampler.sample(.foreground, mode: .ambientOn)?.value
         try await sampler.sample(.modeChange, mode: .privacy)?.value
         clock.advance(1)
@@ -151,9 +153,9 @@ extension PowerSamplerTests {
         try await sampler.sample(.foreground, mode: .ambientOn)?.value
 
         let samples = try await fixture.store.load(now: clock.date).value
-        #expect(samples.map(\.trigger) == [.foreground, nil, .foreground])
-        #expect(samples.map(\.mode) == [.ambientOn, .privacy, .ambientOn])
-        #expect(battery.reads == 3)
+        #expect(samples.map(\.trigger) == [.launch, .foreground, nil, .foreground])
+        #expect(samples.map(\.mode) == [.ambientOn, .ambientOn, .privacy, .ambientOn])
+        #expect(battery.reads == 4)
     }
 
     @Test(arguments: [-1_800.0, 5_400.0])

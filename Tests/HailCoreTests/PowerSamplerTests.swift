@@ -81,7 +81,8 @@ struct PowerSamplerTests {
             try await sampler.runPeriodicSampling { .ambientOff }
         }
         let samples = try await fixture.store.load(now: clock.date).value
-        #expect(samples.map(\.trigger) == [.periodic, .periodic])
+        #expect(samples.map(\.trigger) == [.launch, .periodic])
+        #expect(samples.map(\.appLaunched) == [true, false])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [900, 4_500])
         #expect(samples.map(\.mode) == [.ambientOff, .ambientOff])
     }
