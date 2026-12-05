@@ -2,9 +2,7 @@
 import AudioToolbox
 import AVFAudio
 import CoreAudio
-import Dispatch
 import IOKit.audio
-import Synchronization
 
 /// The engine can rebind its AUHAL to a new device without changing its stream format or the HAL default.
 @MainActor struct MacAmbientEchoOutputUnit {
@@ -35,66 +33,6 @@ import Synchronization
             defer { withExtendedLifetime(engine) {} }
             return AudioUnitRemovePropertyListenerWithUserData(unit, property, callback, context)
         })
-    }
-}
-
-/// Use an opaque value as the C listener context. An in-flight notification can outlive deregistration
-/// without dereferencing freed memory or reaching a replacement registration.
-enum AmbientEchoUnitListeners {
-    typealias Operation = @MainActor (AudioUnitPropertyListenerProc, UnsafeMutableRawPointer?) -> OSStatus
-
-    private final class Snapshot: Sendable {
-        let handlers: [Int: @Sendable () -> Void]
-        init(_ handlers: [Int: @Sendable () -> Void]) { self.handlers = handlers }
-    }
-
-    private static let nextKey = Mutex(1)
-    private static let snapshot = Atomic<UInt>(0)
-    private static let readers = Atomic<Int>(0)
-    private nonisolated static let changed: AudioUnitPropertyListenerProc = { @Sendable context, _, _, _, _ in
-        notify(key: Int(bitPattern: context))
-    }
-
-    @MainActor static func observe(_ handler: @escaping @Sendable () -> Void, add: Operation,
-                                   remove: @escaping Operation) throws -> (@MainActor () -> Void) {
-        let key = try nextKey.withLock { next in
-            let key = next
-            next += 1
-            setHandler(handler, for: key)
-            if add(changed, UnsafeMutableRawPointer(bitPattern: key)) == noErr { return key }
-            setHandler(nil, for: key)
-            throw CoachingSafetyError.unsafeOutput
-        }
-        return {
-            nextKey.withLock { _ in
-                setHandler(nil, for: key)
-                _ = remove(changed, UnsafeMutableRawPointer(bitPattern: key))
-            }
-        }
-    }
-
-    private nonisolated static func notify(key: Int) {
-        readers.wrappingAdd(1, ordering: .sequentiallyConsistent)
-        defer { readers.wrappingSubtract(1, ordering: .sequentiallyConsistent) }
-        let bits = snapshot.load(ordering: .sequentiallyConsistent)
-        guard let pointer = UnsafeRawPointer(bitPattern: bits) else { return }
-        Unmanaged<Snapshot>.fromOpaque(pointer).takeUnretainedValue().handlers[key]?()
-    }
-
-    // A reader announces itself before loading the pointer. In the same atomic order, a writer
-    // replaces the pointer before checking for readers, so a zero count makes the old snapshot safe to release.
-    private static func setHandler(_ handler: (@Sendable () -> Void)?, for key: Int) {
-        let prior = UnsafeRawPointer(bitPattern: snapshot.load(ordering: .relaxed)).map(Unmanaged<Snapshot>.fromOpaque)
-        var handlers = prior?.takeUnretainedValue().handlers ?? [:]
-        handlers[key] = handler
-        let pointer = handlers.isEmpty ? 0 : UInt(bitPattern: Unmanaged.passRetained(Snapshot(handlers)).toOpaque())
-        snapshot.store(pointer, ordering: .sequentiallyConsistent)
-        retire(prior?.takeRetainedValue())
-    }
-
-    private static func retire(_ previous: Snapshot?) {
-        guard readers.load(ordering: .sequentiallyConsistent) != 0, let previous else { return }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(1)) { retire(previous) }
     }
 }
 

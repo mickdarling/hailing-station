@@ -28,6 +28,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         let rawValue: UInt
         static let overflow = Self(rawValue: 1)
         static let unsupportedBuffer = Self(rawValue: 2)
+        static let overlappingCallback = Self(rawValue: 4)
     }
 
     enum Event: Sendable {
@@ -57,6 +58,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
     private static let maximumChannels = 8
     private static let slotBytes = maximumFrames * maximumChannels * MemoryLayout<UInt64>.size
     private static let gapBits = Gap.overflow.rawValue | Gap.unsupportedBuffer.rawValue
+        | Gap.overlappingCallback.rawValue
     private static let cursorStep = gapBits + 1
 
     private let pcm: UnsafeMutableRawPointer
@@ -98,6 +100,9 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         spans[slot] = span
         published.store(cursor &+ Self.cursorStep, ordering: .releasing)
     }
+
+    // Called by the active producer before another callback may submit to this ring.
+    func markOverlap() { mark(.overlappingCallback) }
 
     /// Pull the events visible at entry in bus order. PCM and metadata are owned by the consumer.
     /// Continuity, revocation, alignment, and availability are the consumer's responsibility.

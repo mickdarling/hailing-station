@@ -14,8 +14,10 @@ struct AmbientEchoTapPort: Sendable {
 
     private static let active: UInt = 1
     private static let closed: UInt = 2
+    private static let overlap: UInt = 4
+    private static let flags = active | closed | overlap
     private static let slots = (0..<32).map { _ in Slot() }
-    @MainActor private static var nextKey: UInt = 4
+    @MainActor private static var nextKey = flags + 1
 
     private let slotAddress: Unmanaged<Slot>
     private let key: UInt
@@ -26,18 +28,36 @@ struct AmbientEchoTapPort: Sendable {
         }
         slotAddress = .passUnretained(slot)
         key = Self.nextKey
-        Self.nextKey += 4
+        Self.nextKey += Self.flags + 1
         slot.ring = .passRetained(ring)
         slot.state.store(key, ordering: .releasing)
     }
 
-    /// One producer per tap. The atomic acquisition also rejects a stale or overlapping invocation.
+    /// A concurrent invocation marks a loss only while this installation owns the slot.
     nonisolated func withRing(_ body: (borrowing AmbientEchoTapRing) -> Void) {
         let slot = slotAddress.takeUnretainedValue()
-        guard slot.state.compareExchange(expected: key, desired: key | Self.active, ordering: .acquiring)
-            .exchanged else { return }
+        guard acquire(slot) else { return }
         borrow(slot, body)
-        slot.state.wrappingSubtract(Self.active, ordering: .releasing)
+
+        // Keep the producer claim until the ring has a marker after the in-flight block.
+        let finished = slot.state.compareExchange(expected: key | Self.active, desired: key, ordering: .releasing)
+        if !finished.exchanged {
+            let held = finished.original & (Self.active | Self.overlap)
+            if held & Self.overlap != 0 { borrow(slot) { $0.markOverlap() } }
+            slot.state.wrappingSubtract(held, ordering: .releasing)
+        }
+    }
+
+    private nonisolated func acquire(_ slot: Slot) -> Bool {
+        var state = key
+        while state == key || state == key | Self.active {
+            let idle = state == key
+            let desired = state | (idle ? Self.active : Self.overlap)
+            let result = slot.state.compareExchange(expected: state, desired: desired, ordering: .acquiring)
+            if result.exchanged { return idle }
+            state = result.original
+        }
+        return false
     }
 
     // End any temporary ownership of the ring before signalling the end of its use.
@@ -48,14 +68,14 @@ struct AmbientEchoTapPort: Sendable {
 
     @MainActor func close() {
         let slot = slotAddress.takeUnretainedValue()
-        guard slot.state.load(ordering: .relaxed) & ~(Self.active | Self.closed) == key else { return }
+        guard slot.state.load(ordering: .relaxed) & ~Self.flags == key else { return }
         slot.state.bitwiseOr(Self.closed, ordering: .acquiringAndReleasing)
     }
 
     @MainActor func retire(schedule: @escaping Schedule = Self.scheduleOnMain) {
         let slot = slotAddress.takeUnretainedValue()
         let state = slot.state.load(ordering: .acquiring)
-        guard state & ~Self.active == key | Self.closed else { return }
+        guard state & ~(Self.active | Self.overlap) == key | Self.closed else { return }
         if state & Self.active != 0 {
             schedule { retire(schedule: schedule) }
             return
