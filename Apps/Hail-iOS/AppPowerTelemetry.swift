@@ -32,7 +32,7 @@ final class AppPowerTelemetry: NSObject {
 
         // No station connection exists at process launch. Its live mode is observed as soon as it attaches.
         observeModes()
-        _ = try? store.loadDailyMetrics()
+        store.pruneDailyMetrics()
         MXMetricManager.shared.add(metrics)
 
         let center = NotificationCenter.default
@@ -44,7 +44,7 @@ final class AppPowerTelemetry: NSObject {
                            name: UIApplication.significantTimeChangeNotification, object: nil)
         periodicTask = Task { [weak self, sampler] in
             try? await sampler.runPeriodicSampling(continueAfterWriteFailure: true) {
-                self?.currentModes(at: .now).mode ?? .ambientOff
+                self?.currentModes(at: .now).mode ?? .privacy
             }
         }
     }
@@ -64,15 +64,18 @@ final class AppPowerTelemetry: NSObject {
     }
 
     @objc private func enterBackground() {
-        try? sampler.sample(.background, mode: currentModes(at: .now).mode)
+        sampler.sample(.background, mode: currentModes(at: .now).mode)
     }
 
     @objc private func enterForeground() {
-        try? sampler.sample(.foreground, mode: currentModes(at: .now).mode)
-        recordMode(currentModes(at: .now))
+        let reading = currentModes(at: .now)
+        sampler.sample(.foreground, mode: reading.mode)
+        recordMode(reading)
     }
 
     @objc private func clockChanged() {
+        expirationTask?.cancel()
+        expirationTask = nil
         recordMode(currentModes(at: .now))
     }
 
@@ -94,7 +97,8 @@ final class AppPowerTelemetry: NSObject {
     }
 
     private func recordMode(_ reading: (mode: PowerMode, expiration: Date?)) {
-        events.observeMode(reading.mode)
+        let update = events.observeMode(reading.mode, expiration: reading.expiration)
+        guard update.expirationChanged || expirationTask == nil else { return }
         expirationTask?.cancel()
         expirationTask = reading.expiration.map { expiration in
             Task { [weak self] in
@@ -102,6 +106,7 @@ final class AppPowerTelemetry: NSObject {
                     try await Task.sleep(for: .seconds(expiration.timeIntervalSinceNow))
                     try Task.checkCancellation()
                     guard let self else { return }
+                    self.expirationTask = nil
                     self.recordMode(self.currentModes(at: .now))
                 } catch {}
             }

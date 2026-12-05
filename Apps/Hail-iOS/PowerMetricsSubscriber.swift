@@ -11,9 +11,7 @@ final class PowerMetricsSubscriber: NSObject, MXMetricManagerSubscriber {
 
     // MetricKit calls on a background queue. Only metric payloads have a callback here.
     func didReceive(_ payloads: [MXMetricPayload]) {
-        for payload in payloads {
-            try? store.appendDailyMetrics(Self.summary(from: payload))
-        }
+        store.appendDailyMetrics(payloads.map(Self.summary(from:)))
     }
 
     private static func summary(from payload: MXMetricPayload) -> PowerDailyMetrics {

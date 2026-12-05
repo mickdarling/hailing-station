@@ -24,7 +24,7 @@ struct PowerSamplerTests {
         }
     }
 
-    @Test func recordsEventsAndKeepsASeparatePeriodicCadence() throws {
+    @Test func recordsEventsAndKeepsASeparatePeriodicCadence() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
@@ -32,26 +32,26 @@ struct PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store, now: { clock.date },
                                    instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .ambientOff)
-        try sampler.sample(.launch, mode: .ambientOff)
+        try await sampler.sample(.launch, mode: .ambientOff)?.value
+        try await sampler.sample(.launch, mode: .ambientOff)?.value
         clock.advance(1)
-        try sampler.sample(.modeChange, mode: .ambientOn)
-        try sampler.sample(.modeChange, mode: .ambientOn)
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.background, mode: .ambientOn)
-        try sampler.sample(.background, mode: .ambientOn)
+        try await sampler.sample(.background, mode: .ambientOn)?.value
+        try await sampler.sample(.background, mode: .ambientOn)?.value
         clock.advance(897)
-        try sampler.sample(.periodic, mode: .ambientOn)
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
         #expect(battery.reads == 3)
         clock.advance(1)
-        try sampler.sample(.periodic, mode: .ambientOn)
-        try sampler.sample(.periodic, mode: .ambientOn)
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.foreground, mode: .ambientOn)
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
         clock.advance(899)
-        try sampler.sample(.periodic, mode: .ambientOn)
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.trigger) == [.launch, .modeChange, .background, .periodic, .foreground, .periodic])
         #expect(samples.map(\.appLaunched) == [true, false, false, false, false, false])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 1, 2, 900, 901, 1800])
@@ -80,7 +80,7 @@ struct PowerSamplerTests {
         await #expect(throws: CancellationError.self) {
             try await sampler.runPeriodicSampling { .ambientOff }
         }
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.trigger) == [.periodic, .periodic])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [900, 4_500])
         #expect(samples.map(\.mode) == [.ambientOff, .ambientOff])
@@ -109,7 +109,7 @@ struct PowerSamplerTests {
 }
 
 extension PowerSamplerTests {
-    @Test func retriesLaunchAfterAppendFails() throws {
+    @Test func retriesLaunchAfterAppendFails() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let blockedDirectory = fixture.directory.appendingPathComponent("blocked")
@@ -119,59 +119,59 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: FakeBattery(), store: store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        #expect(throws: (any Error).self) { try sampler.sample(.launch, mode: .ambientOn) }
+        await #expect(throws: (any Error).self) { try await sampler.sample(.launch, mode: .ambientOn)?.value }
         try FileManager.default.removeItem(at: blockedDirectory)
         clock.advance(1)
-        try sampler.sample(.launch, mode: .ambientOn)
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.launch, mode: .privacy)
+        try await sampler.sample(.launch, mode: .privacy)?.value
 
-        let samples = try store.load(now: clock.date)
+        let samples = try await store.load(now: clock.date).value
         #expect(samples.map(\.appLaunched) == [true])
         #expect(samples.map(\.mode) == [.ambientOn])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [1])
     }
 
-    @Test func recordsReturnToLaunchModeAfterDifferentForegroundMode() throws {
+    @Test func recordsReturnToLaunchModeAfterDifferentForegroundMode() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
         let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .ambientOn)
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
         clock.advance(900)
-        try sampler.sample(.foreground, mode: .privacy)
+        try await sampler.sample(.foreground, mode: .privacy)?.value
         clock.advance(900)
-        try sampler.sample(.modeChange, mode: .ambientOn)
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
         clock.advance(2_700)
-        try sampler.sample(.periodic, mode: .ambientOn)
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.trigger) == [.launch, nil, .modeChange, .periodic])
         #expect(samples.map(\.mode) == [.ambientOn, .privacy, .ambientOn, .ambientOn])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 900, 1_800, 4_500])
     }
 
-    @Test func recordsReturnToLaunchModeAfterDifferentPeriodicMode() throws {
+    @Test func recordsReturnToLaunchModeAfterDifferentPeriodicMode() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
         let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .ambientOn)
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
         clock.advance(900)
-        try sampler.sample(.periodic, mode: .ambientOff)
+        try await sampler.sample(.periodic, mode: .ambientOff)?.value
         clock.advance(900)
-        try sampler.sample(.modeChange, mode: .ambientOn)
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.trigger) == [.launch, .periodic, .modeChange])
         #expect(samples.map(\.mode) == [.ambientOn, .ambientOff, .ambientOn])
     }
 
-    @Test func skipsRepeatedModeChangeWhenRecordedModeIsUnchanged() throws {
+    @Test func skipsRepeatedModeChangeWhenRecordedModeIsUnchanged() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
@@ -179,13 +179,13 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .ambientOff)
+        try await sampler.sample(.launch, mode: .ambientOff)?.value
         clock.advance(900)
-        try sampler.sample(.modeChange, mode: .ambientOn)
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
         clock.advance(900)
-        try sampler.sample(.modeChange, mode: .ambientOn)
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.trigger) == [.launch, .modeChange])
         #expect(battery.reads == 2)
     }

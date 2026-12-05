@@ -4,7 +4,7 @@ import Testing
 
 @MainActor
 struct PowerSamplingEventsTests {
-    @Test func recordsLaunchInPrivacyAndOnlyRealProcessModeChanges() throws {
+    @Test func recordsLaunchInPrivacyAndOnlyRealProcessModeChanges() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = PowerSamplerTests.FakeClock()
@@ -17,21 +17,49 @@ struct PowerSamplingEventsTests {
             [.media], [.ambientOn], [.ambientOff], [.ambientOff, .privacy]
         ]
         for stationModes in changes {
-            events.observeMode(PowerSamplingEvents.processMode(stationModes: stationModes))
+            try await events.observeMode(PowerSamplingEvents.processMode(stationModes: stationModes)).sample?.value
             clock.advance(300)
         }
-        events.observeMode(PowerSamplingEvents.processMode(stationModes: []))
+        try await events.observeMode(PowerSamplingEvents.processMode(stationModes: [.ambientOff])).sample?.value
+        try await events.observeMode(PowerSamplingEvents.processMode(stationModes: [])).sample?.value
 
-        let samples = try fixture.store.load(now: clock.date)
-        #expect(samples.map(\.mode) == [.privacy, .media, .ambientOn, .ambientOff, .privacy, .ambientOff])
-        #expect(samples.map(\.trigger) == [nil, .modeChange, .modeChange, .modeChange, nil, .modeChange])
-        #expect(samples.map(\.appLaunched) == [true, false, false, false, false, false])
+        let samples = try await fixture.store.load(now: clock.date).value
+        #expect(samples.map(\.mode) == [.privacy, .media, .ambientOn, .ambientOff, .privacy, .ambientOff, .privacy])
+        #expect(samples.map(\.trigger) == [nil, .modeChange, .modeChange, .modeChange, nil, .modeChange, nil])
+        #expect(samples.map(\.appLaunched) == [true, false, false, false, false, false, false])
         let launch = try #require(samples.first)
         #expect(launch.batteryLevel == battery.level)
         #expect(launch.charging == .unplugged)
         #expect(launch.lowPowerMode == nil)
         #expect(launch.thermal == nil)
-        #expect(battery.reads == 6)
+        #expect(battery.reads == 7)
+    }
+
+    @Test func unchangedModeRetriesFailedLaunchAndRecordsItOnce() async throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let blocked = fixture.directory.appendingPathComponent("blocked")
+        try Data().write(to: blocked)
+        let store = PowerTelemetryStore(directory: blocked)
+        let clock = PowerSamplerTests.FakeClock()
+        let sampler = PowerSampler(battery: PowerSamplerTests.FakeBattery(), store: store,
+                                   now: { clock.date }, instant: { clock.instant })
+        let events = PowerSamplingEvents(sampler: sampler)
+
+        let launch = try #require(events.observeMode(.privacy).sample)
+        #expect(events.observeMode(.privacy).sample == nil)
+        await #expect(throws: (any Error).self) { try await launch.value }
+        try FileManager.default.removeItem(at: blocked)
+        #expect(try await store.load(now: clock.date).value.isEmpty)
+        let retry = try #require(events.observeMode(.privacy).sample)
+        let following = try #require(events.observeMode(.media).sample)
+        try await following.value
+        try await retry.value
+        #expect(events.observeMode(.media).sample == nil)
+
+        let samples = try await store.load(now: clock.date).value
+        #expect(samples.map(\.appLaunched) == [true, false])
+        #expect(samples.map(\.mode) == [.privacy, .media])
     }
 
     @Test func continuingAfterWriteFailureWaitsForTheNextPeriodicDeadline() async throws {
@@ -57,9 +85,36 @@ struct PowerSamplingEventsTests {
         await #expect(throws: CancellationError.self) {
             try await sampler.runPeriodicSampling(continueAfterWriteFailure: true) { .media }
         }
-        let samples = try store.load(now: clock.date)
+        let samples = try await store.load(now: clock.date).value
         #expect(samples.map(\.mode) == [.media])
         #expect(samples.map(\.timestamp) == [PowerStoreFixture.date.addingTimeInterval(1_800)])
         #expect(battery.reads == 2)
+    }
+
+    @Test func periodicTickPrunesAnExpiredDailySummaryWithoutDelivery() async throws {
+        let fixture = try PowerStoreFixture()
+        defer { fixture.remove() }
+        let clock = PowerSamplerTests.FakeClock()
+        let dailyFile = fixture.directory.appendingPathComponent("power-daily-metrics.json")
+        var metrics = PowerDailyMetrics.Input()
+        metrics.periodEnd = clock.date.addingTimeInterval(-14 * PowerStoreFixture.day)
+        metrics.periodStart = metrics.periodEnd?.addingTimeInterval(-PowerStoreFixture.day)
+        try await fixture.store.appendDailyMetrics([PowerDailyMetrics(metrics)], now: clock.date).value
+        #expect(FileManager.default.fileExists(atPath: dailyFile.path))
+        var ticked = false
+        let sampler = PowerSampler(
+            battery: PowerSamplerTests.FakeBattery(), store: fixture.store,
+            now: { clock.date }, instant: { clock.instant },
+            sleepUntil: { _ in
+                if ticked { throw CancellationError() }
+                ticked = true
+                clock.advance(900)
+            }
+        )
+        await #expect(throws: CancellationError.self) {
+            try await sampler.runPeriodicSampling { .ambientOff }
+        }
+        #expect(!FileManager.default.fileExists(atPath: dailyFile.path))
+        #expect(try await fixture.store.load(now: clock.date).value.map(\.trigger) == [.periodic])
     }
 }

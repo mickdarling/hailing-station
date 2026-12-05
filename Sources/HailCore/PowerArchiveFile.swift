@@ -5,7 +5,7 @@ protocol PowerArchive: Codable {
     var version: Int { get }
 }
 
-/// Both archives use the same recovery, size limit and backup exclusion policy under the store's lock.
+/// Both archives use the same recovery, size limit and backup exclusion policy on the archive executor.
 struct PowerArchiveFile {
     static let version = 1
     private static let maximumSize = 1_048_576

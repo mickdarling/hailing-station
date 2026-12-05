@@ -33,93 +33,98 @@ struct PowerDailyMetricsTests {
         #expect(try JSONDecoder().decode(PowerDailyMetrics.self, from: Data("{}".utf8)) == empty)
     }
 
-    @Test func roundTripsReplacesRepeatedRangeAndExcludesEveryInodeFromBackup() throws {
+    @Test func roundTripsReplacesRepeatedRangeAndExcludesEveryInodeFromBackup() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let file = dailyFile(in: fixture)
         let first = summary()
-        try fixture.store.appendDailyMetrics(first, now: Fixture.date)
+        try await fixture.store.appendDailyMetrics([first], now: Fixture.date).value
         try expectBackupExclusion(file)
         let bytes = try Data(contentsOf: file)
         let heldOpen = try FileHandle(forReadingFrom: file)
         defer { try? heldOpen.close() }
 
         let replacement = summary(cpuSeconds: 42)
-        try fixture.store.appendDailyMetrics(replacement, now: Fixture.date)
+        try await fixture.store.appendDailyMetrics([replacement], now: Fixture.date).value
         try expectBackupExclusion(file)
         #expect(try heldOpen.readToEnd() == bytes)
         let reopened = PowerTelemetryStore(directory: fixture.directory)
-        #expect(try reopened.loadDailyMetrics(now: Fixture.date) == [replacement])
+        #expect(try await reopened.loadDailyMetrics(now: Fixture.date).value == [replacement])
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path) == [file.lastPathComponent])
     }
 
-    @Test func prunesOnAppendAndLoadByTheCloseOfTheCollectionRange() throws {
+    @Test func prunesOnAppendAndLoadByTheCloseOfTheCollectionRange() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let cutoff = Fixture.date.addingTimeInterval(-14 * Fixture.day)
         let expiredAt = cutoff.addingTimeInterval(-1)
-        try fixture.store.appendDailyMetrics(summary(ending: expiredAt), now: expiredAt)
-        try fixture.store.appendDailyMetrics(summary(ending: cutoff), now: Fixture.date)
-        try fixture.store.appendDailyMetrics(summary(), now: Fixture.date)
-        try fixture.store.appendDailyMetrics(summary(ending: Fixture.date.addingTimeInterval(1)), now: Fixture.date)
-        try fixture.store.appendDailyMetrics(PowerDailyMetrics(.init()), now: Fixture.date)
+        try await fixture.store.appendDailyMetrics([summary(ending: expiredAt)], now: expiredAt).value
+        try await fixture.store.appendDailyMetrics([summary(ending: cutoff)], now: Fixture.date).value
+        try await fixture.store.appendDailyMetrics([summary()], now: Fixture.date).value
+        let future = summary(ending: Fixture.date.addingTimeInterval(1))
+        try await fixture.store.appendDailyMetrics([future], now: Fixture.date).value
+        try await fixture.store.appendDailyMetrics([PowerDailyMetrics(.init())], now: Fixture.date).value
 
         let file = dailyFile(in: fixture)
         #expect(try storedCount(file) == 2)
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date) == [summary(ending: cutoff), summary()])
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date.addingTimeInterval(1)) == [summary()])
+        let atCutoff = try await fixture.store.loadDailyMetrics(now: Fixture.date).value
+        #expect(atCutoff == [summary(ending: cutoff), summary()])
+        #expect(try await fixture.store.loadDailyMetrics(now: Fixture.date.addingTimeInterval(1)).value == [summary()])
         #expect(try storedCount(file) == 1)
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date.addingTimeInterval(15 * Fixture.day)).isEmpty)
+        let afterRetention = Fixture.date.addingTimeInterval(15 * Fixture.day)
+        let expired = try await fixture.store.loadDailyMetrics(now: afterRetention).value
+        #expect(expired.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
     }
 
-    @Test func keepsTheNewestBoundedCountEvenWhenDeliveredOutOfOrder() throws {
+    @Test func keepsTheNewestBoundedCountEvenWhenDeliveredOutOfOrder() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let summaries = (0..<35).map { offset in summary(ending: Fixture.date.addingTimeInterval(-Double(offset))) }
         for summary in summaries {
-            try fixture.store.appendDailyMetrics(summary, now: Fixture.date)
+            try await fixture.store.appendDailyMetrics([summary], now: Fixture.date).value
         }
         #expect(try storedCount(dailyFile(in: fixture)) == 32)
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date) == Array(summaries.prefix(32).reversed()))
+        let loaded = try await fixture.store.loadDailyMetrics(now: Fixture.date).value
+        #expect(loaded == Array(summaries.prefix(32).reversed()))
     }
 
     @Test(arguments: [Data("{invalid".utf8), Data("{\"version\":999,\"metrics\":[]}".utf8),
                       Data(repeating: 32, count: 1_048_577)])
-    func recoversFromCorruptFutureAndOversizedArchives(contents: Data) throws {
+    func recoversFromCorruptFutureAndOversizedArchives(contents: Data) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let file = dailyFile(in: fixture)
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
         try contents.write(to: file)
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date).isEmpty)
+        #expect(try await fixture.store.loadDailyMetrics(now: Fixture.date).value.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: file.path))
 
         try contents.write(to: file)
-        try fixture.store.appendDailyMetrics(summary(), now: Fixture.date)
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date) == [summary()])
-        #expect(try fixture.store.load(now: Fixture.date) == [Fixture.sample()])
+        try await fixture.store.appendDailyMetrics([summary()], now: Fixture.date).value
+        #expect(try await fixture.store.loadDailyMetrics(now: Fixture.date).value == [summary()])
+        #expect(try await fixture.store.load(now: Fixture.date).value == [Fixture.sample()])
     }
 
-    @Test func clearDeletesBothArchivesAndTheirStagingFilesImmediately() throws {
+    @Test func clearDeletesBothArchivesAndTheirStagingFilesImmediately() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
-        try fixture.store.appendDailyMetrics(summary(), now: Fixture.date)
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
+        try await fixture.store.appendDailyMetrics([summary()], now: Fixture.date).value
         for name in [".power-telemetry.pending", ".power-daily-metrics.pending"] {
             try Data().write(to: fixture.directory.appendingPathComponent(name))
         }
 
-        try fixture.store.clear()
-        try fixture.store.clear()
+        try await fixture.store.clear().value
+        try await fixture.store.clear().value
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path).isEmpty)
-        #expect(try fixture.store.load(now: Fixture.date).isEmpty)
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date).isEmpty)
+        #expect(try await fixture.store.load(now: Fixture.date).value.isEmpty)
+        #expect(try await fixture.store.loadDailyMetrics(now: Fixture.date).value.isEmpty)
 
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
-        try fixture.store.appendDailyMetrics(summary(), now: Fixture.date)
-        #expect(try fixture.store.load(now: Fixture.date) == [Fixture.sample()])
-        #expect(try fixture.store.loadDailyMetrics(now: Fixture.date) == [summary()])
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
+        try await fixture.store.appendDailyMetrics([summary()], now: Fixture.date).value
+        #expect(try await fixture.store.load(now: Fixture.date).value == [Fixture.sample()])
+        #expect(try await fixture.store.loadDailyMetrics(now: Fixture.date).value == [summary()])
     }
 
     private func summary(ending: Date = Fixture.date, cpuSeconds: Double? = nil) -> PowerDailyMetrics {

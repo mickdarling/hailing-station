@@ -52,16 +52,16 @@ struct PowerRollupTests {
         #expect(abs((try #require(ambient.percentPerHour)) - 6) < 0.000_001)
     }
 
-    @Test func privateLaunchCannotCreditARestartGapAfterReload() throws {
+    @Test func privateLaunchCannotCreditARestartGapAfterReload() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let before = sample(-90, 0.90)
         let launch = sample(0, 0.81, mode: .privacy, trigger: .launch)
-        try fixture.store.append(before, now: before.timestamp)
-        try fixture.store.append(launch, now: now, startsNewTimeline: true)
+        try await fixture.store.append(before, now: before.timestamp).value
+        try await fixture.store.enqueue { try $0.append(launch, now: now, startsNewTimeline: true) }.value
 
         let reopened = PowerTelemetryStore(directory: fixture.directory)
-        let samples = try reopened.load(now: now)
+        let samples = try await reopened.load(now: now).value
         #expect(samples.map(\.mode) == [.ambientOn, .privacy])
         #expect(samples.map(\.trigger) == [.periodic, nil])
         let recordedLaunch = try #require(samples.last)
