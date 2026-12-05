@@ -166,15 +166,7 @@ public final class AmbientReplyEchoGuard: Sendable {
         mode: AmbientCaptureMode,
         plainCapture: @MainActor (AVAudioEngine) -> any AudioCapturing = { AVAudioEngineCapture(engine: $0) }
     ) throws -> any AudioCapturing {
-        switch mode {
-        case .voiceProcessing: return try echoCancelledCapture()
-        case .plain:
-            let engine = AVAudioEngine()
-            _ = engine.mainMixerNode // Wire the output path before the engine first starts.
-            let routing = CaptureReplyRouting(engine: engine, route: route, echoGuard: self, cancelsEcho: false)
-            let capture = Self.watchingForStalls(plainCapture(engine), routing)
-            return EchoMaskedCapture(capture: capture, echoGuard: self, routing: routing)
-        }
+        try ambientCapture(mode: mode, referenceSink: nil, plainCapture: plainCapture)
     }
 
     /// Voice-processing capture that does not duck reply output, which otherwise left replies inaudible (#227).
@@ -203,6 +195,30 @@ public final class AmbientReplyEchoGuard: Sendable {
 }
 
 extension AmbientReplyEchoGuard {
+    @MainActor
+    func ambientCapture(
+        mode: AmbientCaptureMode, referenceSink: AmbientEchoReferenceCapture.Sink?,
+        referenceOperations: AmbientEchoReferenceCapture.Operations? = nil,
+        plainCapture: @MainActor (AVAudioEngine) -> any AudioCapturing = { AVAudioEngineCapture(engine: $0) }
+    ) throws -> any AudioCapturing {
+        switch mode {
+        case .voiceProcessing: return try echoCancelledCapture()
+        case .plain:
+            let engine = AVAudioEngine()
+            _ = engine.mainMixerNode // Wire the output path before the engine first starts.
+            let routing = CaptureReplyRouting(engine: engine, route: route, echoGuard: self, cancelsEcho: false)
+            let input: any AudioCapturing
+            if let referenceSink {
+                input = AmbientEchoReferenceCapture.make(engine: engine, sink: referenceSink,
+                                                         operations: referenceOperations ?? .live)
+            } else {
+                input = plainCapture(engine)
+            }
+            let capture = Self.watchingForStalls(input, routing)
+            return EchoMaskedCapture(capture: capture, echoGuard: self, routing: routing)
+        }
+    }
+
     /// Observes every input of the busy flag, past its short-circuit, so masking never outlasts an idle tail.
     @MainActor
     private func track(_ playback: ReplyPlaybackController) {
