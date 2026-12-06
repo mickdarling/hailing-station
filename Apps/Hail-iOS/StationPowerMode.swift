@@ -4,18 +4,41 @@ import SwiftUI
 /// Map the active stream or selected host's notices to a telemetry reading.
 @MainActor
 struct StationPowerMode {
+    struct Reading {
+        let mode: PowerMode
+        let privacyExpiration: Date?
+        let mediaExpiration: Date?
+
+        var expiration: Date? { [privacyExpiration, mediaExpiration].compactMap { $0 }.min() }
+    }
+
     weak var connections: HostConnectionStore?
     let selectedHost: @MainActor () -> HostEndpoint.Identifier?
 
+    static func canUseAmbientNotices(
+        for binding: AmbientAudioBinding?, snapshot: HostConnectionSnapshot?, recoveryPending: Bool
+    ) -> Bool {
+        guard let binding, let snapshot else { return false }
+        // Recovery owns Privacy reassertion without creating a local switch request.
+        return snapshot.state == .ready && snapshot.connectionGeneration == binding.connectionGeneration
+            && !recoveryPending
+    }
+
+    /// The store's current Media reading already applies snapshot expiry on its monotonic clock.
     static func read(
         at now: Date, ambientOn: Bool, ready: Bool, privacy: (notice: DuckModeStatus?, request: PrivacyRequest?),
         media: MediaModeStatus?
-    ) -> (mode: PowerMode, expiration: Date?) {
+    ) -> Reading {
         // The station switch can stop showing a request while the store still awaits the host's notice.
         let confirmedOff = ready && privacy.request == nil && privacy.notice?.on == false
-        let mode = confirmedOff ? PowerMode.resolve(ambientOn: ambientOn, media: media, now: now) : .privacy
-        let deadlines = [privacy.notice?.expires, media?.expires]
-        return (mode, deadlines.compactMap { $0 }.filter { $0 > now }.min())
+        let mode: PowerMode = switch (confirmedOff, ambientOn, media?.on == true) {
+        case (false, _, _): .privacy
+        case (true, false, _): .ambientOff
+        case (true, true, true): .media
+        case (true, true, false): .ambientOn
+        }
+        return Reading(mode: mode, privacyExpiration: privacy.notice?.expires.flatMap { $0 > now ? $0 : nil },
+                       mediaExpiration: media?.expires.flatMap { $0 > now ? $0 : nil })
     }
 }
 

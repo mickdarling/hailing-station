@@ -21,8 +21,7 @@ extension PowerStationModeSnapshotTests {
             try await waitUntil { @MainActor in store.snapshots[host]?.state == .ready }
         }
 
-        func read(at now: Date = PowerStoreFixture.date, ambientOn: Bool = true)
-            -> (mode: PowerMode, expiration: Date?) {
+        func read(at now: Date = PowerStoreFixture.date, ambientOn: Bool = true) -> StationPowerMode.Reading {
             // Use the same inputs as StationScreenListening for this host and the mirrored app mapper.
             StationPowerMode.read(at: now, ambientOn: ambientOn, ready: store.snapshots[host]?.state == .ready,
                                   privacy: (duck, local?.request), media: ambientOn ? media : nil)
