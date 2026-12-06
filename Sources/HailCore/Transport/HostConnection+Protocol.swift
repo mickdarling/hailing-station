@@ -21,7 +21,8 @@ extension HostConnection {
                                AmbientHeard.capability, AmbientOverheard.capability, ReplyMute.capability,
                                AmbientOverheard.namesCapability, OwnerVoice.capability, MediaMode.capability,
                                RequestRefusals.capability, HeardTurns.capability, ReplySegments.capability,
-                               DuckMode.capability, SessionUpdateCard.capability, SessionUpdateCard.audioCapability],
+                               DuckMode.capability, ModeSnapshot.capability,
+                               SessionUpdateCard.capability, SessionUpdateCard.audioCapability],
                 // The device's class only (#366), so a host can say "moved to iPad"; never its name.
                 deviceName: deviceName, deviceKind: AmbientHandoff.localDeviceKind,
                 deviceID: TerminalInstallIdentity.current
@@ -29,7 +30,7 @@ extension HostConnection {
             generation: token
         )
         let data = try await opened.receive()
-        guard isCurrent(token) else { throw CancellationError() }
+        guard isCurrent(token), wantsConnection else { throw CancellationError() }
         let frame: Frame
         do { frame = try FrameCoding.decode(data) } catch {
             throw HostConnectionFailure.malformed("host hello is malformed")
@@ -39,7 +40,46 @@ extension HostConnection {
               frame.version == version else {
             throw HostConnectionFailure.incompatibleVersion
         }
+        if info.capabilities.contains(ModeSnapshot.capability) {
+            try await receiveModeSnapshot(on: opened, version: version, token: token)
+            guard isCurrent(token), wantsConnection else { throw CancellationError() }
+        }
         return (version, info.capabilities)
+    }
+
+    private func receiveModeSnapshot(on opened: any WebSocketTransport, version: Int, token: UInt64) async throws {
+        let duckData = try await opened.receive()
+        guard isCurrent(token), wantsConnection else { throw CancellationError() }
+        let duck = try decodeModeSnapshotFrame(duckData, version: version, allowsExpiry: false)
+        guard case .control(.duckMode) = duck.payload else {
+            throw HostConnectionFailure.malformed("expected duck mode snapshot")
+        }
+        let mediaData = try await opened.receive()
+        guard isCurrent(token), wantsConnection else { throw CancellationError() }
+        let media = try decodeModeSnapshotFrame(mediaData, version: version, allowsExpiry: true)
+        guard case .control(.mediaMode) = media.payload else {
+            throw HostConnectionFailure.malformed("expected media mode snapshot")
+        }
+        // Validate both frames before either can reach the store.
+        guard let attempt = loopTask, !attempt.isCancelled else { throw CancellationError() }
+        try await HostNoticeOrigin.$modeSnapshotAttempt.withValue(attempt) {
+            await publishNotice(duck, streamID: nil)
+            guard isCurrent(token), wantsConnection else { throw CancellationError() }
+            await publishNotice(media, streamID: nil)
+            guard isCurrent(token), wantsConnection else { throw CancellationError() }
+        }
+    }
+
+    private func decodeModeSnapshotFrame(_ data: Data, version: Int, allowsExpiry: Bool) throws -> Frame {
+        // Inspect wire keys because the shared live decoder treats explicit nulls as absent.
+        guard let frame = try? FrameCoding.decode(data), frame.version == version,
+              let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = envelope["payload"] as? [String: Any],
+              payload["reason"] == nil,
+              payload["expires"] == nil || (allowsExpiry && !(payload["expires"] is NSNull)) else {
+            throw HostConnectionFailure.malformed("invalid mode snapshot frame")
+        }
+        return frame
     }
 
     func process(_ data: Data, generation token: UInt64) async throws {
@@ -284,6 +324,8 @@ extension HostConnection {
 enum HostNoticeOrigin {
     @TaskLocal static var generation: UUID?
     @TaskLocal static var streamID: UUID?
+    /// Replacement cancels this task before it can publish a new connection generation to the store.
+    @TaskLocal static var modeSnapshotAttempt: Task<Void, Never>?
 }
 
 extension HostConnection {

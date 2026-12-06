@@ -64,11 +64,30 @@ public final class HostConnectionStore {
     public private(set) var health: [HostEndpoint.Identifier: HostHealthReading] = [:]
     /// Each host's last `media_mode` for this device's stream (#612). A host keeps media mode per connection, so it
     /// is forgotten whenever that connection stops being ready or the host is removed.
-    public private(set) var mediaMode: [HostEndpoint.Identifier: MediaModeStatus] = [:]
+    public var mediaMode: [HostEndpoint.Identifier: MediaModeStatus] {
+        var modes = reportedMediaMode
+        guard !snapshotMediaDeadlines.isEmpty else { return modes }
+        let now = monotonicNow()
+        for (host, deadline) in snapshotMediaDeadlines where deadline <= now {
+            modes[host] = MediaModeStatus(on: false)
+        }
+        return modes
+    }
+    private var reportedMediaMode: [HostEndpoint.Identifier: MediaModeStatus] = [:]
+    @ObservationIgnored private var snapshotMediaDeadlines: [HostEndpoint.Identifier: ContinuousClock.Instant] = [:]
     /// Each host's last `duck_mode` for this device's stream (#735), kept and forgotten exactly like `mediaMode`.
-    public private(set) var duckMode: [HostEndpoint.Identifier: DuckModeStatus] = [:]
+    public var duckMode: [HostEndpoint.Identifier: DuckModeStatus] {
+        guard let host = livePrivacyHost, snapshotPrivacyHosts.contains(host) else { return reportedDuckMode }
+        var live = reportedDuckMode
+        live[host] = nil
+        return live
+    }
+    private var reportedDuckMode: [HostEndpoint.Identifier: DuckModeStatus] = [:]
+    @ObservationIgnored private var snapshotPrivacyHosts: Set<HostEndpoint.Identifier> = []
+    private var snapshotPrivacyAwaitingNotice: Set<HostEndpoint.Identifier> = []
+    @ObservationIgnored private var livePrivacyHost: HostEndpoint.Identifier?
     /// Each host's privacy switch state on this side (#735 S-6): a tap waiting for its notice, and whether the host
-    /// stopped listening after confirming privacy. Reset by any `duck_mode` notice; dropped with `duckMode`.
+    /// stopped listening after confirming privacy. Reset when a notice settles privacy; dropped with `duckMode`.
     public private(set) var privacyLocal: [HostEndpoint.Identifier: PrivacySwitchLocal] = [:]
     /// This device's current input route kind for `ambient_input` (rightyo#164); replaceable in tests.
     @ObservationIgnored var inputRoute: @MainActor () async -> String? = { HostConnectionStore.currentInputRoute() }
@@ -154,9 +173,9 @@ extension HostConnectionStore {
     public func upsert(_ endpoint: HostEndpoint) async {
         if snapshots[endpoint.id]?.endpoint == endpoint { return }
         sessionUpdateDisplay.forget(endpoint.id)
-        let restoring = ambientController?.reconnect.refreshEndpoint(
-            endpoint, previous: snapshots[endpoint.id], store: self
-        ) == true
+        let restoring = withLivePrivacy(for: endpoint.id) {
+            ambientController?.reconnect.refreshEndpoint(endpoint, previous: snapshots[endpoint.id], store: self)
+        } == true
         let changedAddress = snapshots[endpoint.id].map { $0.endpoint.url != endpoint.url } ?? false
         let stop: AmbientListeningState.StopReason = changedAddress
             ? .unsafeEndpointChange : .legacy(.socketBindingLost)
@@ -279,7 +298,7 @@ extension HostConnectionStore {
         guard let snapshot = snapshots[id], connections[id] === connection,
               let reconnect = ambientController?.reconnect else { return }
         guard restoring else { return reconnect.veto(.bindingChanged, host: id, stop: .legacy(.socketBindingLost)) }
-        reconnect.selectionFailed(error, snapshot: snapshot, store: self)
+        withLivePrivacy(for: id) { reconnect.selectionFailed(error, snapshot: snapshot, store: self) }
     }
     func retryAmbientTransport(host id: HostEndpoint.Identifier, generation: UUID) async -> Bool {
         guard let connection = connections[id], snapshots[id]?.connectionGeneration == generation,
@@ -339,7 +358,7 @@ extension HostConnectionStore {
         // Receive loss during confirmation remains a distinct transport flap and retains retry pacing.
         if sending, ambientController?.reconnect.privacyConfirmation.sendFailed(host: host, generation: generation)
             == true { return }
-        ambientController?.reconnect.drop(snapshot, store: self)
+        withLivePrivacy(for: host) { ambientController?.reconnect.drop(snapshot, store: self) }
     }
 
     private func receive(_ snapshot: HostConnectionSnapshot, token: UUID) {
@@ -358,7 +377,7 @@ extension HostConnectionStore {
             latestSelectionRequest = TalkSelectionRequest(destination: request.destination, id: request.id)
         }
         let previous = old?.state
-        ambientController?.reconnect.receive(snapshot, previous: old, store: self)
+        withLivePrivacy(for: snapshot.id) { ambientController?.reconnect.receive(snapshot, previous: old, store: self) }
         if snapshot.state != .ready { selectedTargets[snapshot.id] = nil; selectionRequests[snapshot.id] = nil }
         if snapshot.state != .ready || snapshots[snapshot.id]?.connectionGeneration != snapshot.connectionGeneration {
             conversation.forgetHeardTurns(snapshot.id)
@@ -531,32 +550,70 @@ extension HostConnectionStore {
 
     /// True when `event` was a host's media mode (#612) or duck mode (#735) state for this device's stream, now kept.
     private func receiveModeNotice(_ event: HostReplyEvent) -> Bool {
+        let attempt = HostNoticeOrigin.modeSnapshotAttempt
+        let fromSnapshot = attempt != nil
+        if let attempt {
+            guard let snapshot = snapshots[event.endpointID], snapshot.state == .negotiating,
+                  snapshot.connectionGeneration == HostNoticeOrigin.generation,
+                  !attempt.isCancelled else { return true }
+        }
         switch event.frame.payload {
         case .control(.mediaMode(let on, let reason, let expires)):
-            if on { revokeProactiveSpeech(event.endpointID) }
-            mediaMode[event.endpointID] = MediaModeStatus(on: on, reason: reason, expiresMilliseconds: expires)
+            if let origin = HostNoticeOrigin.generation,
+               origin != snapshots[event.endpointID]?.connectionGeneration { return true }
+            if fromSnapshot, on, let expires {
+                // The host can discard a park at stream start without sending an Off notice.
+                let remaining = Duration.milliseconds(expires) - .milliseconds(wallNow())
+                snapshotMediaDeadlines[event.endpointID] = monotonicNow() + max(.zero, remaining)
+            } else {
+                snapshotMediaDeadlines[event.endpointID] = nil
+            }
+            if on, !fromSnapshot { revokeProactiveSpeech(event.endpointID) }
+            reportedMediaMode[event.endpointID] = MediaModeStatus(on: on, reason: reason, expiresMilliseconds: expires)
         case .control(.duckMode(let on, let reason, let expires)):
             if let origin = HostNoticeOrigin.generation,
                origin != snapshots[event.endpointID]?.connectionGeneration { return true }
-            if on { revokeProactiveSpeech(event.endpointID) }
-            duckMode[event.endpointID] = DuckModeStatus(on: on, reason: reason, expiresMilliseconds: expires)
-            if let request = privacyLocal[event.endpointID]?.request,
-               request.on != on || (on && duckMode[event.endpointID]?.isOn() != true) {
-                ambientController?.reconnect.veto(.privacy, host: event.endpointID, stop: .legacy(.privacyUnconfirmed))
-            }
-            ambientController?.reconnect.confirmedPrivacy(on: duckMode[event.endpointID]?.isOn() == true,
-                                                         host: event.endpointID)
-            privacyLocal[event.endpointID] = nil
-            if let snapshot = snapshots[event.endpointID] {
-                ambientController?.reconnect.privacyConfirmation.receive(
-                    on: duckMode[event.endpointID]?.isOn() == true, host: snapshot.id,
-                    generation: HostNoticeOrigin.generation
-                )
-            }
+            let status = DuckModeStatus(on: on, reason: reason, expiresMilliseconds: expires)
+            receiveDuckMode(status, fromSnapshot: fromSnapshot, host: event.endpointID)
         default:
             return false
         }
         return true
+    }
+
+    private func receiveDuckMode(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
+        // A host's connect state cannot create local restore intent or confirm a privacy request.
+        if fromSnapshot {
+            snapshotPrivacyHosts.insert(host)
+            reportedDuckMode[host] = status
+            return
+        }
+        if status.reason == "held_elsewhere" {
+            // Another holder affects the next fresh start. Keep any live notice for this stream authoritative.
+            if reportedDuckMode[host] == nil || snapshotPrivacyHosts.contains(host) {
+                revokeProactiveSpeech(host)
+                snapshotPrivacyHosts.insert(host)
+                reportedDuckMode[host] = DuckModeStatus(on: true, reason: status.reason)
+                markSnapshotPrivacyUnconfirmed(host: host)
+            }
+            if privacyLocal[host]?.request?.on == false { privacyLocal[host]?.request = nil }
+            return
+        }
+        if status.on { revokeProactiveSpeech(host) }
+        snapshotPrivacyHosts.remove(host)
+        snapshotPrivacyAwaitingNotice.remove(host)
+        reportedDuckMode[host] = status
+        if let request = privacyLocal[host]?.request,
+           request.on != status.on || (status.on && !status.isOn()) {
+            ambientController?.reconnect.veto(.privacy, host: host, stop: .legacy(.privacyUnconfirmed))
+        }
+        ambientController?.reconnect.confirmedPrivacy(on: status.isOn(), host: host)
+        privacyLocal[host] = nil
+        if let snapshot = snapshots[host] {
+            ambientController?.reconnect.privacyConfirmation.receive(
+                on: status.isOn(), host: snapshot.id, generation: HostNoticeOrigin.generation
+            )
+        }
     }
 }
 
@@ -581,6 +638,7 @@ extension HostConnectionStore {
             guard AmbientSendAdmission.isCurrent,
                   ambientBinding(host: binding.hostID, targetID: binding.targetID) == binding,
                   connections[binding.hostID] === connection else { throw HostConnectionFailure.notReady }
+            markSnapshotPrivacyUnconfirmed(host: binding.hostID)
         }
         do {
             try await Self.$audioSendGeneration.withValue(binding.connectionGeneration) {
@@ -589,7 +647,9 @@ extension HostConnectionStore {
         } catch {
             // A send can observe the refusal before its ordered notice callback reaches the controller.
             await acceptConfirmedResume(on: binding.hostID)
-            ambientController?.reconnect.sendFailed(error, audio: audio, binding: binding, store: self)
+            withLivePrivacy(for: binding.hostID) {
+                ambientController?.reconnect.sendFailed(error, audio: audio, binding: binding, store: self)
+            }
             notePrivateStop(error, binding: binding)
             throw error
         }
@@ -666,7 +726,26 @@ extension HostConnectionStore {
     /// A host keeps media mode, privacy and a switch's request per connection: forgotten together when it stops being
     /// ready or the host is removed, so nothing confirmed outlives the connection it was confirmed on.
     func forgetModes(_ id: HostEndpoint.Identifier) {
-        (mediaMode[id], duckMode[id], privacyLocal[id]) = (nil, nil, nil)
+        snapshotMediaDeadlines[id] = nil
+        (reportedMediaMode[id], reportedDuckMode[id], privacyLocal[id]) = (nil, nil, nil)
+        snapshotPrivacyHosts.remove(id)
+        snapshotPrivacyAwaitingNotice.remove(id)
+    }
+
+    private func markSnapshotPrivacyUnconfirmed(host: HostEndpoint.Identifier) {
+        guard snapshotPrivacyHosts.contains(host), let status = reportedDuckMode[host], status.on else { return }
+        snapshotPrivacyAwaitingNotice.insert(host)
+        // Keep speech and diagnostics fail-closed until the host reports live state.
+        if status.expires != nil { reportedDuckMode[host] = DuckModeStatus(on: true, reason: status.reason) }
+    }
+
+    /// Recovery consults this host's live stream notices when retaining device-owned Privacy. Keep the lookup
+    /// scoped to synchronous recovery decisions so a reconnect task cannot carry it into normal notice delivery.
+    fileprivate func withLivePrivacy<Result>(for host: HostEndpoint.Identifier, _ body: () -> Result) -> Result {
+        let previous = livePrivacyHost
+        livePrivacyHost = host
+        defer { livePrivacyHost = previous }
+        return body()
     }
 
     /// Jarvis's "Privacy on · listening unavailable": the host confirmed privacy on this connection, then ended the
@@ -675,6 +754,7 @@ extension HostConnectionStore {
     func notePrivateStop(_ error: any Error, binding: AmbientAudioBinding) {
         guard case HostConnectionFailure.remote(let message) = error,
               ["not_allowed: ambient stopped:", "not_allowed: ambient unavailable:"].contains(where: message.hasPrefix),
+              !snapshotPrivacyHosts.contains(binding.hostID),
               duckMode[binding.hostID]?.isOn() == true,
               snapshots[binding.hostID]?.connectionGeneration == binding.connectionGeneration else { return }
         privacyLocal[binding.hostID, default: PrivacySwitchLocal()].listeningStopped = true
@@ -697,7 +777,8 @@ extension HostConnectionStore {
     public func privacySwitch(_ id: HostEndpoint.Identifier, listening: Bool = true,
                               now: Date = Date()) -> PrivacySwitchStatus {
         let local = privacyLocal[id]
-        return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duckMode[id], requested: local?.request,
+        let duck = snapshotPrivacyAwaitingNotice.contains(id) ? nil : duckMode[id]
+        return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duck, requested: local?.request,
                                    listeningStopped: !listening && local?.listeningStopped == true, now: now)
     }
 
@@ -1231,7 +1312,9 @@ extension AmbientListeningController {
         }
         // The sender can learn of the loss while the store still publishes the ready binding.
         if isListening, let destination, let store = reconnect.store, store.ambientController === self,
-           reconnect.dropAfterSendFailure(error, streamID: streamID, binding: destination, store: store) { return }
+           store.withLivePrivacy(for: destination.hostID, {
+               reconnect.dropAfterSendFailure(error, streamID: streamID, binding: destination, store: store)
+           }) { return }
         if reconnect.isPending, Self.isTransportError(error) { return }
         movedAway = AmbientHandoff(refusal: error)
         if case HostConnectionFailure.remote = error, !Self.isTransient(error) {
@@ -1547,7 +1630,11 @@ extension AmbientListeningController {
         guard session == current, isOn, pausedReason == nil else { return }
         if let id = streamer?.streamID, let binding { pausedStream = (id, binding) }
         streamer?.suspendTransport()
-        reconnect.capturePaused()
+        if let store = reconnect.store, let binding {
+            store.withLivePrivacy(for: binding.hostID) { reconnect.capturePaused() }
+        } else {
+            reconnect.capturePaused()
+        }
         pausedReason = Self.pausedStatus
         diagnostics?.record(.ambientStop, [.reason: .token("system_interruption")])
     }
@@ -1584,8 +1671,11 @@ extension AmbientListeningController {
     func resume(_ current: UUID, trigger: String) async -> AmbientResumer.AttemptResult {
         guard session == current, isOn, pausedReason != nil else { return .finished }
         guard scene == .active else { pausedReason = Self.foregroundPausedStatus; return .deferred }
-        guard let resumer, !resumer.attempting, let binding,
-              reconnect.prepareCaptureResume(binding) else { return .deferred }
+        guard let resumer, !resumer.attempting, let binding else { return .deferred }
+        let canResume = reconnect.store?.withLivePrivacy(for: binding.hostID) {
+            reconnect.prepareCaptureResume(binding)
+        } ?? reconnect.prepareCaptureResume(binding)
+        guard canResume else { return .deferred }
         resumer.attempting = true
         defer { resumer.attempting = false }
         sendFailure = nil
