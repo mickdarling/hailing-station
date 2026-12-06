@@ -1,3 +1,4 @@
+// swiftlint:disable file_length
 import AVFAudio
 import Dispatch
 import Foundation
@@ -175,5 +176,48 @@ private final class StorageAudit: Sendable {
             }
             AmbientEchoTapRing.Storage.live.release(pointer)
         })
+    }
+}
+
+extension AmbientEchoTapRingTests {
+    @Test func drainingWatermarkDoesNotIncludePublicationsMadeDuringTheCallout() throws {
+        let ring = AmbientEchoTapRing()
+        let buffer = try EchoTapFixture.buffer(frames: 3)
+        let timing = AmbientEchoTapRing.Timing(AVAudioTime(hostTime: 3))
+        ring.submit(buffer, timing: timing)
+        let first = try #require(ring.drain { _ in ring.submit(buffer, timing: timing) })
+        #expect(first.cursor != ring.publication.cursor)
+        #expect(first.faults == ring.publication.faults)
+        #expect(ring.drain { _ in } == ring.publication)
+    }
+
+    @MainActor
+    @Test func carry5StampedTapRetirementReleasesStorageOffTapWithNoConsumerCalloutLock() throws {
+        let audit = StorageAudit()
+        let ingress = AmbientEchoReferenceFeed.Ingress()
+        ingress.admission = AudioCaptureAdmission().enableEpochSnapshot()
+        let port = try AmbientEchoTapPort(AmbientEchoTapRing(storage: audit.storage, ingress: ingress))
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            port.withStampedRing { _, stamp in
+                #expect(stamp?.admission == 0)
+                entered.signal()
+                #expect(resume.wait(timeout: .now() + .seconds(5)) == .success)
+            }
+            returned.signal()
+        }
+        defer { resume.signal(); port.close(); port.retire() }
+        try #require(entered.wait(timeout: .now() + .seconds(3)) == .success)
+        port.close()
+        var retire: (@MainActor @Sendable () -> Void)?
+        port.retire { retire = $0 }
+        #expect(audit.counts.withLock { $0.releases } == 0)
+        resume.signal()
+        try #require(returned.wait(timeout: .now() + .seconds(3)) == .success)
+        let finishRetirement = try #require(retire)
+        finishRetirement()
+        #expect(audit.counts.withLock { $0.releases == 1 && $0.releasedOnMain })
     }
 }

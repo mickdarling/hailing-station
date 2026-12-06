@@ -1,5 +1,4 @@
 import AVFoundation
-import Foundation
 import Synchronization
 #if os(macOS)
 import CoreAudio
@@ -11,18 +10,24 @@ import CoreAudio
 final class MacAmbientEchoRoute {
     typealias Observe = (@escaping @Sendable () -> Void) throws -> (@MainActor () -> Void)
     typealias Install = (Observe) throws -> Void
-
     private let candidate: EchoRouteClass
-    private final class Invalidation: Sendable {
-        let value = Atomic(false)
-        nonisolated func mark() { value.store(true, ordering: .releasing) }
+    final class Qualification: Sendable {
+        fileprivate init() {}
+        private let value = Atomic(false)
+        var isValid: Bool { !value.load(ordering: .sequentiallyConsistent) }
+        fileprivate nonisolated func mark() { value.store(true, ordering: .sequentiallyConsistent) }
+    }
+    private let qualification = Qualification()
+    private var issued = false
+    private var removals: [@MainActor () -> Void] = []
+    var output: EchoRouteClass {
+        qualification.isValid ? candidate : .unknown
     }
 
-    private let invalidated = Invalidation()
-    private var removals: [@MainActor () -> Void] = []
-
-    var output: EchoRouteClass {
-        invalidated.value.load(ordering: .acquiring) ? .unknown : candidate
+    func takeSpeakerQualification() -> Qualification? {
+        guard !issued, output == .roomSpeaker else { return nil }
+        issued = true
+        return qualification
     }
 
     convenience init(observers: [Observe], qualify: () -> EchoRouteClass) {
@@ -30,7 +35,7 @@ final class MacAmbientEchoRoute {
     }
 
     init(observers: [Observe], qualifyWithObservers: (@escaping Install) throws -> EchoRouteClass) {
-        let invalidate: @Sendable () -> Void = invalidated.mark
+        let invalidate: @Sendable () -> Void = qualification.mark
         var installed: [@MainActor () -> Void] = []
         func install(_ observe: Observe) throws { installed.append(try observe(invalidate)) }
         do {
@@ -44,7 +49,7 @@ final class MacAmbientEchoRoute {
     }
 
     func stopObserving() {
-        invalidated.mark()
+        qualification.mark()
         removals.forEach { $0() }
         removals.removeAll()
     }

@@ -38,12 +38,25 @@ struct AmbientEchoTapPort: Sendable {
         beforeClaim: () -> Void = {}, afterClaim: () -> Void = {}, beforeRelease: () -> Void = {},
         _ body: (borrowing AmbientEchoTapRing) -> Void
     ) {
+        withStampedRing(beforeClaim: beforeClaim, afterClaim: afterClaim, beforeRelease: beforeRelease) { ring, _ in
+            body(ring)
+        }
+    }
+
+    nonisolated func withStampedRing(
+        beforeClaim: () -> Void = {}, afterClaim: () -> Void = {}, beforeRelease: () -> Void = {},
+        _ body: (borrowing AmbientEchoTapRing, AmbientEchoReferenceFeed.Stamp?) -> Void
+    ) {
         let slot = slotAddress.takeUnretainedValue()
         // The pin and key check share a total order with close and retirement.
         slot.callbacks.wrappingAdd(1, ordering: .sequentiallyConsistent)
         if slot.state.load(ordering: .sequentiallyConsistent) == key {
-            borrow(slot) {
-                $0.withProducer(beforeClaim: beforeClaim, afterClaim: afterClaim, beforeRelease: beforeRelease, body)
+            borrow(slot) { ring in
+                guard !ring.isClosed else { return }
+                let stamp = ring.entryStamp()
+                ring.withProducer(beforeClaim: beforeClaim, afterClaim: afterClaim, beforeRelease: beforeRelease) {
+                    body($0, stamp)
+                }
             }
         }
         slot.callbacks.wrappingSubtract(1, ordering: .sequentiallyConsistent)
@@ -58,6 +71,7 @@ struct AmbientEchoTapPort: Sendable {
     @MainActor func close() {
         let slot = slotAddress.takeUnretainedValue()
         guard slot.state.load(ordering: .relaxed) == key else { return }
+        slot.ring?.takeUnretainedValue().close()
         slot.state.store(closedKey, ordering: .sequentiallyConsistent)
     }
 
@@ -88,6 +102,12 @@ extension AmbientEchoTapRing {
         }, release: { $0.deallocate() })
     }
 
+    struct ProducerProgress {
+        let end: UInt
+        let trailingDrops: UInt64?
+        let faults: UInt64?
+    }
+
     /// The write cursor shares an atomic word with the completion flag and pending buffer gaps.
     struct Producer: ~Copyable {
         private let active: UInt64 = 1
@@ -95,6 +115,11 @@ extension AmbientEchoTapRing {
         private let claimState = Atomic<UInt64>(0)
         let finished: UInt = 4
         let published = Atomic<UInt>(0)
+        let bufferFaults = Atomic<UInt64>(0)
+        var faults: UInt64 {
+            bufferFaults.load(ordering: .sequentiallyConsistent)
+                &+ (claimState.load(ordering: .sequentiallyConsistent) >> 1)
+        }
 
         func withClaim(
             beforeClaim: () -> Void = {}, afterClaim: () -> Void = {}, beforeRelease: () -> Void = {},
@@ -125,13 +150,16 @@ extension AmbientEchoTapRing {
             claimState.wrappingAdd(2, ordering: .sequentiallyConsistent)
         }
 
-        func snapshot() -> (end: UInt, trailingDrops: UInt64?) {
+        func snapshot() -> ProducerProgress {
+            let buffers = bufferFaults.load(ordering: .sequentiallyConsistent)
             let end = published.load(ordering: .sequentiallyConsistent)
             let state = claimState.load(ordering: .sequentiallyConsistent)
             // An active claim can still publish PCM unless it has marked publication finished.
             let stable = (state & active == 0 || end & finished != 0)
                 && published.load(ordering: .sequentiallyConsistent) == end
-            return (end, stable ? state >> 1 : nil)
+            let drops = state >> 1
+            return ProducerProgress(end: end, trailingDrops: stable ? drops : nil,
+                                    faults: stable ? buffers &+ drops : nil)
         }
     }
 }

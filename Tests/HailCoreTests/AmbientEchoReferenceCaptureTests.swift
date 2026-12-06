@@ -1,3 +1,4 @@
+// swiftlint:disable file_length
 import AVFAudio
 import Dispatch
 import Foundation
@@ -141,6 +142,124 @@ import Testing
         #expect(fixture.feedsMade == 0 && fixture.installations == 0 && fixture.qualifications == 0)
         #expect(fixture.scheduledRetirements == 0)
         return output
+    }
+}
+
+extension AmbientEchoReferenceCaptureTests {
+    @Test func ownedPCMInitializerPreservesDeliveryAndTakesTheOriginalBuffer() throws {
+        let fixture = try FrameFixture()
+        let pair = try fixture.ready()
+        let pcm = try EchoTapFixture.buffer(frames: 160, rate: 16_000)
+        let now = ContinuousClock.now
+        let buffer = AudioCaptureBuffer(
+            ownedPCM: pcm, admissionEpoch: fixture.admission.epoch, capturedAt: now, delivery: pair.delivery
+        )
+        #expect(buffer.pcmBuffer === pcm && buffer.capturedAt == now)
+        #expect(buffer.delivery?.startSample == pair.release().frame.startSample)
+        fixture.admission.setPaused(true)
+        #expect(buffer.delivery?.allowsPCM == false)
+    }
+
+    @Test func optInUsesOnlyTheRingInputAndRetiresItOnCaptureStop() throws {
+        let fixture = EchoTapFixture()
+        let probe = FrameProbe()
+        let clock = VirtualFrameClock()
+        var installed: AmbientEchoReferenceFeed?
+        let capture = AmbientEchoReferenceCapture.make(
+            engine: AVAudioEngine(), sink: { feed, _ in installed = feed }, operations: fixture.referenceOperations,
+            frames: .init(makeCanceller: { FrameProbe.Canceller(probe, latency: 0, warmup: 0) },
+                          timing: { engine, route in .init(
+                              route: route, replyEngine: ObjectIdentifier(engine), mixerToPlayoutNanoseconds: 0,
+                              uncertaintyNanoseconds: 0
+                          ) }, receive: probe.receive, clock: clock.input, automaticTicks: false)
+        )
+        let stream = try capture.start()
+        defer { capture.stop(); withExtendedLifetime(stream) {} }
+        let feed = try #require(installed)
+        let taps = try #require(fixture.referenceTaps)
+        #expect(fixture.legacyTapCount == 0 && fixture.installations == 1)
+        #expect(capture.inputEngineState == .running)
+        let pcm = try EchoTapFixture.buffer(frames: 3)
+        taps.microphone(pcm, AVAudioTime(hostTime: ClockOrigin.at(0), sampleTime: 0, atRate: 48_000))
+        #expect(feed.ingress.delivered?.count == 1)
+        #expect(feed.publication(.microphone).cursor > 0)
+        capture.stop()
+        #expect(feed.isRetired && capture.inputEngineState == .stopped)
+    }
+
+    @Test func nilOwnerCopiesLegacyPCMAndMetadataThroughTheOriginalTap() async throws {
+        let fixture = EchoTapFixture()
+        let capture = try fixture.disabledCapture(AmbientReplyEchoGuard(), explicitNil: true)
+        let admission = AudioCaptureAdmission()
+        admission.setPaused(false)
+        let stream = try AudioCaptureAdmission.$current.withValue(admission) { try capture.start() }
+        defer { capture.stop() }
+        let tap = try #require(fixture.legacyTap)
+        let source = try EchoTapFixture.buffer(frames: 3, rate: 44_100, channels: 2)
+        let original = try #require(AudioCaptureAdmission.copy(source, through: admission))
+        let before = ContinuousClock.now
+        tap(source, AVAudioTime(hostTime: 1, sampleTime: -3, atRate: 44_100))
+        let after = ContinuousClock.now
+        source.floatChannelData?[0][0] = 0
+        var iterator = stream.makeAsyncIterator()
+        let received = try #require(await iterator.next())
+        #expect(EchoTapFixture.planes(received.pcmBuffer) == EchoTapFixture.planes(original.pcmBuffer))
+        #expect(received.pcmBuffer.frameLength == original.pcmBuffer.frameLength)
+        #expect(received.pcmBuffer.format == original.pcmBuffer.format)
+        #expect(received.pcmBuffer !== source && received.admissionEpoch == original.admissionEpoch)
+        #expect(received.delivery == nil && original.delivery == nil)
+        #expect((before...after).contains(received.capturedAt))
+        #expect(fixture.legacyTapCount == 1 && fixture.installations == 0 && fixture.feedsMade == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func carry8And9PrequalificationIngressAndSampleTimeCannotBePaired(earlyEntry: Bool) throws {
+        let feed = AmbientEchoReferenceFeed()
+        let clock = VirtualFrameClock()
+        let admission = AudioCaptureAdmission()
+        feed.ingress.admission = admission.enableEpochSnapshot()
+        let mic = try AmbientEchoTapPort(feed.ring(.microphone))
+        let render = try AmbientEchoTapPort(feed.ring(.render))
+        let route = MacAmbientEchoRoute(observers: [], qualify: { .roomSpeaker })
+        let token = try #require(route.takeSpeakerQualification())
+        let pcm = try EchoTapFixture.buffer(frames: 4_096)
+        let origin = ClockOrigin.at(0)
+        let first = earlyEntry ? origin + 5_000_000 : origin - 5_000_000
+        defer { mic.close(); render.close(); mic.retire(); render.retire() }
+
+        if !earlyEntry { _ = feed.qualify(at: clock.input) }
+        mic.withStampedRing(beforeClaim: {
+            if earlyEntry { _ = feed.qualify(at: clock.input) }
+        }, { ring, stamp in
+            #expect(stamp?.route == (earlyEntry ? 0 : 1))
+            let time = AVAudioTime(hostTime: first, sampleTime: -4_096, atRate: 48_000)
+            ring.submit(pcm, timing: .init(time), stamp: stamp)
+        })
+        push(pcm, through: mic, host: first + 85_333_333, position: 0)
+        push(pcm, through: render, host: origin, position: -4_096)
+        push(pcm, through: render, host: origin + 85_333_333, position: 0)
+        let probe = FrameProbe()
+        let owner = AmbientFrameEchoCapture(clock: clock.input, makeCanceller: {
+            FrameProbe.Canceller(probe, latency: 0, warmup: 0)
+        }, automaticTicks: false, receive: probe.receive)
+        defer { feed.retire(); owner.stop() }
+        let timing = AmbientFrameEchoCapture.TimingProof(
+            route: token, replyEngine: ObjectIdentifier(feed), mixerToPlayoutNanoseconds: -20_000_000,
+            uncertaintyNanoseconds: 0
+        )
+        owner.bind(.init(feed: feed, captureEngine: ObjectIdentifier(feed), route: token,
+                             qualifiedAt: origin, timing: timing))
+        owner.tickForTesting()
+        for tick in UInt64(25)...26 {
+            clock.set(tick: tick)
+            owner.tickForTesting()
+        }
+        #expect(probe.pending.count == 2 && probe.captures.isEmpty)
+    }
+
+    private func push(_ pcm: AVAudioPCMBuffer, through port: AmbientEchoTapPort, host: UInt64, position: Int64) {
+        let time = AVAudioTime(hostTime: host, sampleTime: position, atRate: 48_000)
+        port.withStampedRing { ring, stamp in ring.submit(pcm, timing: .init(time), stamp: stamp) }
     }
 }
 
