@@ -43,6 +43,14 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         let faults: UInt64
     }
 
+    struct Drainer: Sendable {
+        let ring: AmbientEchoTapRing
+
+        fileprivate init(ring: AmbientEchoTapRing) { self.ring = ring }
+
+        func drain(_ receive: (Event) -> Void) -> Publication? { ring.drainOwned(receive) }
+    }
+
     private struct Span {
         let timing: Timing
         let format: AudioStreamBasicDescription
@@ -70,12 +78,14 @@ final class AmbientEchoTapRing: @unchecked Sendable {
     private let cursorMask: UInt
     private let pcm: UnsafeMutableRawPointer
     private let release: @Sendable (UnsafeMutableRawPointer) -> Void
+    private let duringDrainCopy: (@Sendable () -> Void)?
     private let spans: UnsafeMutablePointer<Span?>
     private let producer = Producer()
     private let ingress: AmbientEchoReferenceFeed.Ingress?
     private let countsDelivery: Bool
     private let closed = Atomic(false)
     private let consumed = Atomic<UInt>(0)
+    private let draining = Atomic(false)
     private var dropsBeforeCallback: UInt64 = 0 // Producer-owned.
     private var lastSeenDrops: UInt64 = 0 // Consumer-owned.
 
@@ -92,6 +102,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         pcm = storage.allocate(byteCount)
         pcm.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
         release = storage.release
+        duringDrainCopy = storage.duringDrainCopy
         spans = .allocate(capacity: capacity)
         spans.initialize(repeating: nil, count: capacity)
         assert(gapBits & producer.finished == 0 && cursorStep.nonzeroBitCount == 1)
@@ -101,6 +112,12 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         spans.deinitialize(count: capacity)
         spans.deallocate()
         release(pcm)
+    }
+
+    // Only the creator of a feed ring receives its drain capability. Producer borrows cannot drain it.
+    static func makeFeedRing(storage: Storage, ingress: AmbientEchoReferenceFeed.Ingress,
+                             countsDelivery: Bool = false) -> Drainer {
+        Drainer(ring: Self(storage: storage, ingress: ingress, countsDelivery: countsDelivery))
     }
 
     func withProducer(
@@ -132,11 +149,22 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         spans[slot] = span
         producer.published.store(write &+ cursorStep, ordering: .sequentiallyConsistent)
     }
+}
 
-    /// Pull the events visible at entry in bus order. PCM and metadata are owned by the consumer.
-    /// Continuity, revocation, alignment, and availability are the consumer's responsibility.
+extension AmbientEchoTapRing {
+    /// Standalone rings used by the S3a fixtures have no feed drainer.
     @discardableResult
     func drain(_ receive: (Event) -> Void) -> Publication? {
+        guard ingress == nil else { return nil }
+        return drainOwned(receive)
+    }
+
+    /// Pull events visible at entry in bus order. Each slot stays pinned until its PCM is owned.
+    private func drainOwned(_ receive: (Event) -> Void) -> Publication? {
+        guard draining.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged else {
+            return nil
+        }
+        defer { draining.store(false, ordering: .releasing) }
         var read = consumed.load(ordering: .relaxed)
         let progress = producer.snapshot()
         let end = progress.end
@@ -226,7 +254,9 @@ extension AmbientEchoTapRing {
         let storage = pcm.advanced(by: slot * slotBytes)
         let planes = (0..<span.planeCount).map { index in
             let start = storage.advanced(by: index * span.planeBytes)
-            return Array(UnsafeRawBufferPointer(start: start, count: span.planeBytes))
+            let bytes = Array(UnsafeRawBufferPointer(start: start, count: span.planeBytes))
+            if index == 0 { duringDrainCopy?() }
+            return bytes
         }
         return Block(timing: span.timing, format: span.format, frameCount: span.frames, pcm: planes, stamp: span.stamp)
     }

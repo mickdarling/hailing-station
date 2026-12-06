@@ -78,6 +78,22 @@ for the entire capture span with masking diagnostics. The tolerance leaves a sma
 delay for cancellers with internal delay estimation, such as AEC3. S2a has no application capture
 call site.
 
+## S3b-1a frame consumer
+
+Each installed microphone and render feed has one consumer for its lifetime. An injected frame
+owner takes exclusive drain access to both rings and inspects all gap markers before accepting
+their publication watermarks. A second binding is rejected. With no frame owner, the S3a sink
+receives the native PCM feed as before. A slot returns to the producer only after the drain has
+copied every PCM plane.
+
+The owner applies the nominal mixer-to-playout offset before alignment. For every sample in the
+normalized 10 ms frame, it budgets the full plus-or-minus uncertainty of that offset against the
+±1 ms alignment tolerance. At 16 kHz, it reserves 75 µs for bounded capture and render drift,
+sample rounding and timestamp quantization, leaving up to 925 µs for the offset proof. The
+retained continuous render window must also cover the capture footprint with the existing
+alignment margin and the proof's uncertainty at both edges. A missing or out-of-budget proof
+produces timed silence without submitting a pair to the canceller.
+
 ## Verification
 
 The deterministic suites cover identity, validation, content-free health, reset, route qualification,

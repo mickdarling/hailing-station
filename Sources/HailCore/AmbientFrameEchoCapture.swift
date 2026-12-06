@@ -108,9 +108,10 @@ final class AmbientFrameEchoCapture: Sendable {
     }
 
     func bind(_ binding: Binding) {
+        guard run.isRunning, let drainer = binding.feed.bindDrainer() else { return }
         queue.async { [self] in
             guard run.isRunning else { return }
-            processor?.bind(binding)
+            processor?.bind(binding, drainer: drainer)
         }
     }
 
@@ -197,6 +198,7 @@ extension AmbientFrameEchoCapture {
         private var input: Input?
         private var pace: Pace?
         private var latency: Int64 = 0
+        private var hasConfiguredLatency = false
         private var firstSubmission: Int64?
         private var configured = false
 
@@ -209,12 +211,12 @@ extension AmbientFrameEchoCapture {
             configure()
         }
 
-        func bind(_ binding: Binding) {
+        func bind(_ binding: Binding, drainer: AmbientEchoReferenceFeed.Drainer) {
             if let input {
                 input.validation.invalidate()
                 resetAdaptation()
             }
-            input = Input(binding, run: run)
+            input = Input(binding, drainer: drainer, run: run)
             if pace == nil, let now = clock.now { pace = Pace(now: now) }
         }
 
@@ -225,7 +227,8 @@ extension AmbientFrameEchoCapture {
 
         func tick() {
             guard let input, let now = clock.now else { return }
-            let slot = pace?.take(at: now)
+            if !hasConfiguredLatency, pace?.isDue(at: now) == true { configure() }
+            let slot = hasConfiguredLatency ? pace?.take(at: now) : nil
             if let slot, slot.missed > 0 { input.breakContinuity(); resetAdaptation() }
             if input.poll(clock) { resetAdaptation() }
             guard let slot else { return }
@@ -235,6 +238,7 @@ extension AmbientFrameEchoCapture {
 
         private func process(_ slot: Pace.Slot, input: Input) -> Pending {
             let due = slot.sample - latency
+            guard slot.isOpen(on: clock) else { return interrupted(slot, due: due, input: input) }
             guard configured, let mic = input.takeMicrophone(at: slot.sourceTime) else {
                 if firstSubmission != nil { input.breakContinuity() }
                 resetAdaptation()
@@ -247,10 +251,13 @@ extension AmbientFrameEchoCapture {
                 return unavailable(slot, due: due)
             }
             do {
+                guard slot.isOpen(on: clock) else { return interrupted(slot, due: due, input: input) }
                 try canceller.render(reference: pair.reference)
-                guard ticket.isCurrent else { return interrupted(slot, due: due, input: input) }
+                guard ticket.isCurrent, slot.isOpen(on: clock) else {
+                    return interrupted(slot, due: due, input: input)
+                }
                 let result = try canceller.process(capture: pair.capture)
-                guard ticket.isCurrent, let now = clock.now, now < slot.expires else {
+                guard ticket.isCurrent, slot.isOpen(on: clock) else {
                     return interrupted(slot, due: due, input: input)
                 }
                 return checkedResult(result, slot: slot, due: due, ticket: ticket)
@@ -295,13 +302,15 @@ extension AmbientFrameEchoCapture {
         }
 
         private func configure() {
-            guard (try? canceller.configure(format: AmbientFrameEchoCapture.format)) != nil,
-                  canceller.outputLatencySamples >= 0 else { return }
-            if let pace, pace.started, canceller.outputLatencySamples != latency {
+            guard (try? canceller.configure(format: AmbientFrameEchoCapture.format)) != nil else { return }
+            let negotiatedLatency = canceller.outputLatencySamples
+            guard negotiatedLatency >= 0 else { return }
+            if hasConfiguredLatency, negotiatedLatency != latency {
                 canceller.reset()
                 return
             }
-            latency = canceller.outputLatencySamples
+            latency = negotiatedLatency
+            hasConfiguredLatency = true
             configured = true
         }
 
@@ -318,19 +327,24 @@ extension AmbientFrameEchoCapture {
             let sourceTime: UInt64
             let expires: UInt64
             let missed: UInt64
+
+            func isOpen(on clock: Clock) -> Bool { clock.now.map { $0 < expires } ?? false }
         }
 
         private var sourceTime: UInt64
         private var sample: Int64 = 0
-        var started: Bool { sample > 0 }
-
         init(now: UInt64) { sourceTime = now }
+
+        func isDue(at now: UInt64) -> Bool {
+            let staging = AmbientFrameEchoCapture.stagingNanoseconds
+            return now >= staging && now - staging >= sourceTime
+        }
 
         mutating func take(at now: UInt64) -> Slot? {
             let staging = AmbientFrameEchoCapture.stagingNanoseconds
             let tick = AmbientFrameEchoCapture.tickNanoseconds
             let width = Int64(AmbientFrameEchoCapture.frameSamples)
-            guard now >= staging, now - staging >= sourceTime else { return nil }
+            guard isDue(at: now) else { return nil }
             let missed = (now - staging - sourceTime) / tick
             let elapsed = missed * tick
             let start = sourceTime + elapsed
@@ -346,8 +360,14 @@ extension AmbientFrameEchoCapture {
 
 extension AmbientFrameEchoCapture {
     private final class Input {
+        private static let alignmentTolerance: UInt64 = 1_000_000
+        // For every sample in a retained 10 ms span, allow 20 µs for capture drift,
+        // 21 µs for render drift, 32 µs for rounding and the remainder for timestamp quantization.
+        private static let alignmentReserve: UInt64 = 75_000
+
         let validation: Validation
         private let binding: Binding
+        private let drainer: AmbientEchoReferenceFeed.Drainer
         private let alignment: EchoCaptureAlignment?
         private var microphone = Normalizer()
         private var render = Normalizer()
@@ -356,8 +376,9 @@ extension AmbientFrameEchoCapture {
         private var previousStamp: AmbientEchoReferenceFeed.Stamp?
         private let capacity = 64
 
-        init(_ binding: Binding, run: RunState) {
+        init(_ binding: Binding, drainer: AmbientEchoReferenceFeed.Drainer, run: RunState) {
             self.binding = binding
+            self.drainer = drainer
             validation = Validation(binding, run: run)
             let samples = capacity * AmbientFrameEchoCapture.frameSamples
             alignment = try? EchoCaptureAlignment(format: AmbientFrameEchoCapture.format, renderCapacity: samples,
@@ -382,7 +403,8 @@ extension AmbientFrameEchoCapture {
             let played = read(.render)
             guard !binding.feed.isRetired, binding.route?.isValid == true,
                   let timing = binding.timing, timing.route === binding.route,
-                  timing.replyEngine == binding.captureEngine, stamp.admission != nil else {
+                  timing.replyEngine == binding.captureEngine, stamp.admission != nil,
+                  timing.uncertaintyNanoseconds <= Self.alignmentTolerance - Self.alignmentReserve else {
                 if !changed, microphone.hasAnchor || render.hasAnchor { breakContinuity() }
                 return true
             }
@@ -439,7 +461,7 @@ extension AmbientFrameEchoCapture {
             _ footprint: ClosedRange<UInt64>, within window: ClosedRange<UInt64>, uncertainty: UInt64
         ) -> Bool {
             // Include the alignment tolerance and the fractional host tick discarded by conversion.
-            let alignmentAllowance: UInt64 = 1_000_001
+            let alignmentAllowance = Self.alignmentTolerance + 1
             guard window.contains(footprint.lowerBound), window.contains(footprint.upperBound) else { return false }
             let margin = min(footprint.lowerBound - window.lowerBound, window.upperBound - footprint.upperBound)
             return margin >= alignmentAllowance && margin - alignmentAllowance >= uncertainty
@@ -452,7 +474,7 @@ extension AmbientFrameEchoCapture {
         private func read(_ source: AmbientEchoReferenceFeed.Source)
             -> (events: [AmbientEchoTapRing.Event], publication: AmbientEchoTapRing.Publication?) {
             var events: [AmbientEchoTapRing.Event] = []
-            let publication = binding.feed.drain(source) { events.append($0) }
+            let publication = drainer.drain(source) { events.append($0) }
             return (events, publication)
         }
 

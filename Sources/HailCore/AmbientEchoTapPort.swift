@@ -96,6 +96,7 @@ extension AmbientEchoTapRing {
     struct Storage: Sendable {
         let allocate: @Sendable (Int) -> UnsafeMutableRawPointer
         let release: @Sendable (UnsafeMutableRawPointer) -> Void
+        var duringDrainCopy: (@Sendable () -> Void)?
 
         static let live = Self(allocate: {
             .allocate(byteCount: $0, alignment: MemoryLayout<UInt64>.alignment)

@@ -180,6 +180,46 @@ private final class StorageAudit: Sendable {
 }
 
 extension AmbientEchoTapRingTests {
+    @Test func aSlotStaysPinnedBetweenPlaneCopiesEvenWithACompetingDrain() async throws {
+        let copying = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let firstCopy = Atomic(true)
+        var storage = AmbientEchoTapRing.Storage.live
+        storage.duringDrainCopy = {
+            guard firstCopy.exchange(false, ordering: .relaxed) else { return }
+            copying.signal()
+            #expect(resume.wait(timeout: .now() + .seconds(60)) == .success)
+        }
+        let ring = AmbientEchoTapRing(storage: storage)
+        let original = try EchoTapFixture.buffer(frames: 3, channels: 2)
+        let replacement = try EchoTapFixture.buffer(frames: 3, channels: 2)
+        replacement.floatChannelData?[1][0] = -0.5
+        let timing = AmbientEchoTapRing.Timing(AVAudioTime(hostTime: 3))
+        for _ in 0..<AmbientEchoTapRing.capacity { ring.submit(original, timing: timing) }
+        let full = ring.publication
+        let finished = DispatchSemaphore(value: 0)
+        let events = Mutex([AmbientEchoTapRing.Event]())
+        Thread.detachNewThread {
+            ring.drain { event in events.withLock { $0.append(event) } }
+            finished.signal()
+        }
+        defer { resume.signal() }
+        try #require(await observed(copying))
+        let competing = ring.drain { _ in Issue.record("A second drain entered during the PCM copy") }
+        #expect(competing == nil)
+        ring.submit(replacement, timing: timing)
+        #expect(ring.publication.cursor == full.cursor)
+        #expect(ring.publication.faults == full.faults + 1)
+        resume.signal()
+        try #require(await observed(finished))
+        let first = events.withLock { $0.first }
+        guard case .block(let block) = first else { Issue.record("The first retained block was lost"); return }
+        #expect(block.pcm == EchoTapFixture.planes(original))
+        var trailing: [AmbientEchoTapRing.Gap] = []
+        ring.drain { if case .gap(let gap) = $0 { trailing.append(gap) } }
+        #expect(trailing == [.overflow])
+    }
+
     @Test func drainingWatermarkDoesNotIncludePublicationsMadeDuringTheCallout() throws {
         let ring = AmbientEchoTapRing()
         let buffer = try EchoTapFixture.buffer(frames: 3)

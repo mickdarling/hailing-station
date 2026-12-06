@@ -182,7 +182,7 @@ extension AmbientFrameEchoCaptureTests {
 
         // Rebind at the same signed native sample positions and with the same native formats.
         fixture.feed.retire()
-        let replacement = try FrameFixture(latency: 160, startTick: 3)
+        let replacement = try FrameFixture(latency: 160, startTick: 3, bindOnInit: false)
         try replacement.seed()
         fixture.owner.bind(replacement.binding)
         fixture.advance(to: 29)
@@ -216,6 +216,114 @@ extension AmbientFrameEchoCaptureTests {
     }
 }
 
+extension AmbientFrameEchoCaptureTests {
+    @Test(arguments: [UInt64(1), 925_000, 925_001, 20_000_000], [Int64(-2_000_000), 2_000_000])
+    func timingUncertaintyMustFitThePerSampleBudgetEvenInMidWindow(uncertainty: UInt64, offset: Int64) throws {
+        let fixture = try FrameFixture(offset: offset, uncertainty: uncertainty)
+        try fixture.seed()
+        try fixture.push(.render, at: 7_168, frames: 4_096)
+        for tick in UInt64(25)...31 { fixture.advance(to: tick) }
+
+        let pending = try #require(fixture.probe.pending.last)
+        #expect(pending.delivery.startSample == 960)
+        if uncertainty <= 925_000 {
+            #expect(fixture.probe.captures.last?.startSample == 960)
+            #expect(pending.delivery.allowsPCM)
+            #expect(pending.release().frame.samples.contains { $0 != 0 })
+        } else {
+            #expect(fixture.probe.references.isEmpty && fixture.probe.captures.isEmpty)
+            #expect(!pending.delivery.allowsPCM)
+            #expect(pending.release().frame.samples == Array(repeating: 0, count: 160))
+        }
+    }
+
+    enum ExpiryStage: CaseIterable { case drain, configure, render, process }
+
+    @Test(arguments: ExpiryStage.allCases)
+    func crossingTheDeadlineAtAnyStageDeliversOnlyTimedSilence(stage: ExpiryStage) throws {
+        let clock = VirtualFrameClock()
+        var storage = AmbientEchoTapRing.Storage.live
+        if stage == .drain { storage.duringDrainCopy = { clock.set(tick: 27) } }
+        let fixture = try FrameFixture(clock: clock, storage: storage)
+        try fixture.seed()
+        switch stage {
+        case .drain: break
+        case .configure: fixture.probe.intercept(.configure) { clock.set(tick: 27) }
+        case .render: fixture.probe.intercept(.render) { clock.set(tick: 27) }
+        case .process: fixture.probe.intercept(.process) { clock.set(tick: 27) }
+        }
+
+        fixture.advance(to: 26)
+        let pending = try #require(fixture.probe.pending.first)
+        #expect(fixture.probe.pending.count == 1)
+        #expect(fixture.probe.references.count == (stage == .render || stage == .process ? 1 : 0))
+        #expect(fixture.probe.captures.count == (stage == .process ? 1 : 0))
+        #expect(pending.delivery.startSample == 160 && pending.delivery.missedSlots == 1)
+        #expect(!pending.delivery.allowsPCM && pending.release().diagnostics.state == .outputUnavailable)
+        #expect(pending.release().frame.samples == Array(repeating: 0, count: 160))
+    }
+
+    @Test func aTransientInitialConfigureFailureCanNegotiateNonzeroLatencyOnRetry() throws {
+        let fixture = try FrameFixture(latency: 80, configureFailures: 1)
+        #expect(fixture.probe.configureAttempts == 1 && fixture.probe.pending.isEmpty)
+        let ready = try fixture.ready()
+        #expect(fixture.probe.configureAttempts >= 2)
+        #expect(fixture.probe.pending.map(\.delivery.startSample) == [-80, 80, 240])
+        #expect(fixture.probe.pending.allSatisfy { $0.delivery.outputLatencySamples == 80 })
+        #expect(ready.delivery.allowsPCM && ready.release().frame.samples.contains { $0 != 0 })
+    }
+
+    @Test func aLatencyChangeAfterConfigurationPreservesTheEstablishedDeliveryClock() throws {
+        let fixture = try FrameFixture(latency: 80)
+        let previous = try fixture.ready()
+        try #require(previous.delivery.allowsPCM)
+        let submissions = fixture.probe.captures.count
+        let replacement = try FrameFixture(startTick: 2, bindOnInit: false)
+        try replacement.seed()
+        fixture.feed.retire()
+        fixture.owner.bind(replacement.binding)
+        fixture.probe.changeLatencyOnConfigure(to: 160)
+        fixture.advance(to: 28)
+
+        let pending = try #require(fixture.probe.pending.last)
+        #expect(pending.delivery.startSample == 400 && pending.delivery.outputLatencySamples == 80)
+        #expect(pending.release().frame.samples == Array(repeating: 0, count: 160))
+        #expect(fixture.probe.captures.count == submissions)
+    }
+
+    @Test func aCompletionReturnedAfterFeedRetirementCannotReachTheReceiverAsPCM() throws {
+        let fixture = try FrameFixture()
+        let previous = try fixture.ready()
+        let replacement = try FrameFixture(startTick: 2, bindOnInit: false)
+        try replacement.seed()
+        let processing = DispatchSemaphore(value: 0)
+        let complete = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        fixture.probe.intercept(.process) {
+            processing.signal()
+            #expect(complete.wait(timeout: .now() + .seconds(5)) == .success)
+        }
+        fixture.clock.set(tick: 27)
+        let owner = fixture.owner
+        DispatchQueue.global().async { owner.tickForTesting(); returned.signal() }
+        defer { complete.signal() }
+        try #require(processing.wait(timeout: .now() + .seconds(5)) == .success)
+        fixture.feed.retire()
+        owner.bind(replacement.binding)
+        complete.signal()
+        try #require(returned.wait(timeout: .now() + .seconds(5)) == .success)
+        let completed = try #require(fixture.probe.pending.last)
+        #expect(fixture.probe.captures.last?.startSample == 320)
+        #expect(completed.delivery.startSample == 320 && !completed.delivery.allowsPCM)
+        #expect(completed.release().frame.samples == Array(repeating: 0, count: 160))
+
+        fixture.advance(to: 28)
+        #expect(fixture.probe.pending.last?.delivery.allowsPCM == true)
+        #expect(fixture.probe.pending.last?.delivery.startSample == 480)
+        #expect(previous.release().frame.samples == Array(repeating: 0, count: 160))
+    }
+}
+
 enum FrameFault: CaseIterable, Sendable {
     case forwardGap, overlap, reset, missingHost, missingSample, clockForward, clockBackward
     case formatChange, unsupportedFormat, unsupportedBuffer, rejectedClaim
@@ -225,10 +333,10 @@ enum FrameFault: CaseIterable, Sendable {
 final class FrameFixture {
     enum Signal { case ramp, constant, silence }
 
-    let feed = AmbientEchoReferenceFeed()
+    let feed: AmbientEchoReferenceFeed
     let admission = AudioCaptureAdmission()
     let route: MacAmbientEchoRoute
-    let clock = VirtualFrameClock()
+    let clock: VirtualFrameClock
     let probe = FrameProbe()
     let owner: AmbientFrameEchoCapture
     let binding: AmbientFrameEchoCapture.Binding
@@ -239,11 +347,15 @@ final class FrameFixture {
     private let startTick: UInt64
 
     init(micRate: Int = 48_000, renderRate: Int = 44_100, knownTiming: Bool = true, offset: Int64 = 0,
-         latency: Int64 = 0, warmup: Int = 0, startTick: UInt64 = 0, route: MacAmbientEchoRoute? = nil) throws {
+         uncertainty: UInt64 = 0, latency: Int64 = 0, warmup: Int = 0, startTick: UInt64 = 0,
+         route: MacAmbientEchoRoute? = nil, bindOnInit: Bool = true, configureFailures: Int = 0,
+         clock: VirtualFrameClock = VirtualFrameClock(), storage: AmbientEchoTapRing.Storage = .live) throws {
         self.micRate = micRate
         self.renderRate = renderRate
         self.startTick = startTick
         self.route = route ?? MacAmbientEchoRoute(observers: [], qualify: { .roomSpeaker })
+        self.clock = clock
+        feed = AmbientEchoReferenceFeed(storage: storage)
         clock.set(tick: startTick)
         feed.ingress.admission = admission.enableEpochSnapshot()
         mic = try AmbientEchoTapPort(feed.ring(.microphone))
@@ -251,17 +363,20 @@ final class FrameFixture {
         let token = try #require(self.route.takeSpeakerQualification())
         let timing = AmbientFrameEchoCapture.TimingProof(
             route: token, replyEngine: ObjectIdentifier(feed), mixerToPlayoutNanoseconds: offset,
-            uncertaintyNanoseconds: 0
+            uncertaintyNanoseconds: uncertainty
         )
         binding = .init(feed: feed, captureEngine: ObjectIdentifier(feed), route: token,
                         qualifiedAt: feed.qualify(at: clock.input),
                         timing: knownTiming ? timing : nil)
         let probe = probe
+        probe.failConfigures(configureFailures)
         owner = AmbientFrameEchoCapture(clock: clock.input, makeCanceller: {
             FrameProbe.Canceller(probe, latency: latency, warmup: warmup)
         }, automaticTicks: false, receive: probe.receive)
-        owner.bind(binding)
-        owner.tickForTesting()
+        if bindOnInit {
+            owner.bind(binding)
+            owner.tickForTesting()
+        }
     }
 
     isolated deinit {
@@ -393,13 +508,16 @@ final class VirtualFrameClock: Sendable {
 }
 
 final class FrameProbe: Sendable {
-    enum Edge: Equatable { case render, process, receive }
+    enum Edge: Equatable { case configure, render, process, receive }
 
     private struct State {
         var references: [EchoPCMFrame] = []
         var captures: [EchoPCMFrame] = []
         var pending: [AmbientFrameEchoCapture.Pending] = []
         var latency: Int64 = 0
+        var configureAttempts = 0
+        var configureFailures = 0
+        var nextLatency: Int64?
         var calledOnMain = false
         var edge: Edge?
         var action: (@Sendable () -> Void)?
@@ -410,6 +528,7 @@ final class FrameProbe: Sendable {
     var captures: [EchoPCMFrame] { state.withLock { $0.captures } }
     var pending: [AmbientFrameEchoCapture.Pending] { state.withLock { $0.pending } }
     var latency: Int64 { state.withLock { $0.latency } }
+    var configureAttempts: Int { state.withLock { $0.configureAttempts } }
     var calledOnMain: Bool { state.withLock { $0.calledOnMain } }
 
     func receive(_ pending: AmbientFrameEchoCapture.Pending) {
@@ -420,6 +539,10 @@ final class FrameProbe: Sendable {
     func intercept(_ edge: Edge, perform action: @escaping @Sendable () -> Void) {
         state.withLock { $0.edge = edge; $0.action = action }
     }
+
+    func failConfigures(_ count: Int) { state.withLock { $0.configureFailures = count } }
+
+    func changeLatencyOnConfigure(to latency: Int64) { state.withLock { $0.nextLatency = latency } }
 
     private func observe(_ edge: Edge) {
         let action = state.withLock { state in
@@ -433,7 +556,7 @@ final class FrameProbe: Sendable {
 
     final class Canceller: FrameEchoCanceller {
         let probe: FrameProbe
-        let outputLatencySamples: Int64
+        private(set) var outputLatencySamples: Int64
         let warmup: Int
         var submissions = 0
         var diagnostics: EchoDiagnostics { EchoDiagnostics(state: submissions <= warmup ? .adapting : .ready) }
@@ -448,6 +571,19 @@ final class FrameProbe: Sendable {
         func reset() { submissions = 0 }
         func configure(format: EchoPCMFormat) throws(EchoCancellerError) {
             #expect(format == EchoPCMFormat(sampleRate: 16_000, channels: 1))
+            probe.observe(.configure)
+            let negotiated = probe.state.withLock { state -> Int64? in
+                state.configureAttempts += 1
+                if state.configureFailures > 0 {
+                    state.configureFailures -= 1
+                    return nil
+                }
+                let latency = state.nextLatency ?? outputLatencySamples
+                state.nextLatency = nil
+                return latency
+            }
+            guard let negotiated else { throw .processingFailed }
+            outputLatencySamples = negotiated
         }
 
         func render(reference: EchoPCMFrame) throws(EchoCancellerError) {

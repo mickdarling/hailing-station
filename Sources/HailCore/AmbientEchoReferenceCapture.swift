@@ -8,6 +8,14 @@ import Synchronization
 final class AmbientEchoReferenceFeed: Sendable {
     enum Source { case microphone, render }
 
+    struct Drainer: Sendable {
+        fileprivate let feed: AmbientEchoReferenceFeed
+
+        func drain(_ source: Source, _ receive: (AmbientEchoTapRing.Event) -> Void) -> AmbientEchoTapRing.Publication? {
+            feed.ringDrainer(source).drain(receive)
+        }
+    }
+
     struct Stamp: Equatable, Sendable {
         let feed: UUID
         let admission: UInt64?
@@ -31,16 +39,18 @@ final class AmbientEchoReferenceFeed: Sendable {
 
     let ingress = Ingress()
     var generation: UUID { ingress.generation }
-    fileprivate let microphone: AmbientEchoTapRing
-    fileprivate let render: AmbientEchoTapRing
+    private enum Consumer { case legacySink, frameOwner }
+    private let consumer = Mutex<Consumer?>(nil)
+    private let microphone: AmbientEchoTapRing.Drainer
+    private let render: AmbientEchoTapRing.Drainer
 
     init(storage: AmbientEchoTapRing.Storage = .live) {
-        microphone = AmbientEchoTapRing(storage: storage, ingress: ingress, countsDelivery: true)
-        render = AmbientEchoTapRing(storage: storage, ingress: ingress)
+        microphone = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress, countsDelivery: true)
+        render = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
     }
 
     var stamp: Stamp { ingress.stamp() }
-    var isRetired: Bool { stamp.route == 2 || microphone.isClosed || render.isClosed }
+    var isRetired: Bool { stamp.route == 2 || microphone.ring.isClosed || render.ring.isClosed }
 
     @MainActor func retire() { ingress.route.store(2, ordering: .sequentiallyConsistent) }
 
@@ -52,15 +62,31 @@ final class AmbientEchoReferenceFeed: Sendable {
 
     func publication(_ source: Source) -> AmbientEchoTapRing.Publication { ring(source).publication }
 
-    /// Call from one non-reentrant, serialized consumer off the audio thread. Events belong to this feed's
-    /// generation and preserve each tap's native format and timestamp validity. The consumer owns
-    /// continuity, revocation, alignment, pairing, and availability decisions.
-    @discardableResult
-    func drain(_ source: Source, _ receive: (AmbientEchoTapRing.Event) -> Void) -> AmbientEchoTapRing.Publication? {
-        ring(source).drain(receive)
+    /// A feed is bound for its lifetime. A restart installs a new pair of rings.
+    func bindDrainer() -> Drainer? {
+        claim(.frameOwner) ? Drainer(feed: self) : nil
     }
 
-    func ring(_ source: Source) -> AmbientEchoTapRing {
+    fileprivate func bindLegacySink() -> Bool { claim(.legacySink) }
+
+    private func claim(_ role: Consumer) -> Bool {
+        consumer.withLock { owner in
+            guard owner == nil else { return false }
+            owner = role
+            return true
+        }
+    }
+
+    /// The S3a sink drains owned native PCM off the audio thread through its existing feed API.
+    @discardableResult
+    func drain(_ source: Source, _ receive: (AmbientEchoTapRing.Event) -> Void) -> AmbientEchoTapRing.Publication? {
+        guard consumer.withLock({ $0 == .legacySink }) else { return nil }
+        return ringDrainer(source).drain(receive)
+    }
+
+    func ring(_ source: Source) -> AmbientEchoTapRing { ringDrainer(source).ring }
+
+    private func ringDrainer(_ source: Source) -> AmbientEchoTapRing.Drainer {
         switch source {
         case .microphone: microphone
         case .render: render
@@ -179,14 +205,17 @@ final class AmbientEchoReferenceCapture {
         try operations.capture.start(engine)
         let route = operations.qualify(engine)
         installation?.route = route
-        frameDelivery?.publish(feed, route: route, engine: engine)
-        sink(feed, route)
+        if let frameDelivery {
+            frameDelivery.publish(feed, route: route, engine: engine)
+        } else if feed.bindLegacySink() {
+            sink(feed, route)
+        }
     }
 
     private func install(_ feed: AmbientEchoReferenceFeed) throws -> Installation {
-        let microphone = try AmbientEchoTapPort(feed.microphone)
+        let microphone = try AmbientEchoTapPort(feed.ring(.microphone))
         do {
-            let render = try AmbientEchoTapPort(feed.render)
+            let render = try AmbientEchoTapPort(feed.ring(.render))
             do {
                 let remove = try operations.install(engine, (Self.callback(microphone), Self.callback(render)))
                 return Installation(feed: feed, microphone: microphone, render: render, remove: remove)

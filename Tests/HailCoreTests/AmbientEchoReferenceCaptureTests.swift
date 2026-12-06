@@ -165,8 +165,16 @@ extension AmbientEchoReferenceCaptureTests {
         let probe = FrameProbe()
         let clock = VirtualFrameClock()
         var installed: AmbientEchoReferenceFeed?
+        var operations = fixture.referenceOperations
+        let makeFeed = operations.makeFeed
+        operations.makeFeed = {
+            let feed = makeFeed()
+            installed = feed
+            return feed
+        }
         let capture = AmbientEchoReferenceCapture.make(
-            engine: AVAudioEngine(), sink: { feed, _ in installed = feed }, operations: fixture.referenceOperations,
+            engine: AVAudioEngine(), sink: { _, _ in Issue.record("The frame feed reached the S3a sink") },
+            operations: operations,
             frames: .init(makeCanceller: { FrameProbe.Canceller(probe, latency: 0, warmup: 0) },
                           timing: { engine, route in .init(
                               route: route, replyEngine: ObjectIdentifier(engine), mixerToPlayoutNanoseconds: 0,
@@ -185,6 +193,84 @@ extension AmbientEchoReferenceCaptureTests {
         #expect(feed.publication(.microphone).cursor > 0)
         capture.stop()
         #expect(feed.isRetired && capture.inputEngineState == .stopped)
+    }
+
+    @Test func automaticFrameOwnerObservesTheGapAndPermanentlyRevokesTheHeldPair() throws {
+        let fixture = EchoTapFixture()
+        let probe = FrameProbe()
+        let clock = VirtualFrameClock()
+        let anchored = DispatchSemaphore(value: 0)
+        let received = DispatchSemaphore(value: 0)
+        let feed = AmbientEchoReferenceFeed()
+        var operations = fixture.referenceOperations
+        operations.makeFeed = { feed }
+        let input = AmbientFrameEchoCapture.Clock(ticks: clock.input.ticks, nanoseconds: { ticks in
+            if ticks == ClockOrigin.at(0) { anchored.signal() }
+            return ticks
+        })
+        let capture = makeAutomaticFrameCapture(operations: operations, clock: input, probe: probe) { pending in
+            probe.receive(pending)
+            received.signal()
+        }
+        let stream = try capture.start()
+        defer { capture.stop(); withExtendedLifetime(stream) {} }
+        try #require(anchored.wait(timeout: .now() + .seconds(5)) == .success)
+        let taps = try #require(fixture.referenceTaps)
+        try seedFrameTaps(taps)
+        for tick in UInt64(25)...26 {
+            clock.set(tick: tick)
+            try #require(received.wait(timeout: .now() + .seconds(5)) == .success)
+        }
+        let held = try #require(probe.pending.last)
+        try #require(held.delivery.allowsPCM && probe.captures.count == 1)
+        #expect(held.release().frame.samples.contains { $0 != 0 })
+
+        try injectRenderGapAndAttemptCompetingDrains(feed, tap: taps.render)
+        #expect(!held.delivery.allowsPCM)
+
+        for tick in UInt64(27)...28 {
+            clock.set(tick: tick)
+            try #require(received.wait(timeout: .now() + .seconds(5)) == .success)
+            #expect(!held.delivery.allowsPCM)
+            #expect(probe.pending.last?.release().frame.samples == Array(repeating: 0, count: 160))
+        }
+        #expect(held.release().frame.samples == Array(repeating: 0, count: 160))
+        #expect(probe.captures.count == 1)
+    }
+
+    private func injectRenderGapAndAttemptCompetingDrains(
+        _ feed: AmbientEchoReferenceFeed, tap: AudioEngineOperations.Tap
+    ) throws {
+        let oversized = try EchoTapFixture.buffer(frames: AmbientEchoTapRing.maximumFrames + 1)
+        tap(oversized, AVAudioTime(hostTime: ClockOrigin.at(17), sampleTime: 8_192, atRate: 48_000))
+        #expect(feed.publication(.render).faults == 1)
+        #expect(feed.bindDrainer() == nil)
+        #expect(feed.drain(.render) { _ in Issue.record("A legacy drain consumed frame-owner events") } == nil)
+        #expect(feed.ring(.render).drain { _ in Issue.record("A producer borrow drained frame-owner events") } == nil)
+    }
+
+    private func makeAutomaticFrameCapture(
+        operations: AmbientEchoReferenceCapture.Operations, clock: AmbientFrameEchoCapture.Clock, probe: FrameProbe,
+        receive: @escaping @Sendable (AmbientFrameEchoCapture.Pending) -> Void
+    ) -> AVAudioEngineCapture {
+        AmbientEchoReferenceCapture.make(
+            engine: AVAudioEngine(), sink: { _, _ in Issue.record("A competing sink received the frame feed") },
+            operations: operations,
+            frames: .init(makeCanceller: { FrameProbe.Canceller(probe, latency: 0, warmup: 0) },
+                          timing: { engine, route in .init(
+                              route: route, replyEngine: ObjectIdentifier(engine), mixerToPlayoutNanoseconds: 0,
+                              uncertaintyNanoseconds: 0
+                          ) }, receive: receive, clock: clock, automaticTicks: true)
+        )
+    }
+
+    private func seedFrameTaps(_ taps: AmbientEchoReferenceCapture.Taps) throws {
+        let pcm = try EchoTapFixture.buffer(frames: 4_096)
+        for (position, elapsed) in [(Int64(0), UInt64(0)), (4_096, 85_333_333)] {
+            let host = ClockOrigin.at(0) + elapsed
+            taps.microphone(pcm, AVAudioTime(hostTime: host + 5_000_000, sampleTime: position, atRate: 48_000))
+            taps.render(pcm, AVAudioTime(hostTime: host, sampleTime: position, atRate: 48_000))
+        }
     }
 
     @Test func nilOwnerCopiesLegacyPCMAndMetadataThroughTheOriginalTap() async throws {
