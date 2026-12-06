@@ -31,15 +31,15 @@ import Testing
         let resume = DispatchSemaphore(value: 0)
         let returned = DispatchSemaphore(value: 0)
         port.withRing { $0.submit(buffer, timing: .init(AVAudioTime(hostTime: 10))) }
-        DispatchQueue.global().async {
+        defer { resume.signal() }
+        startEchoTapTestThread {
+            defer { returned.signal() }
             port.withRing {
                 entered.signal()
                 #expect(resume.wait(timeout: .now() + .seconds(5)) == .success)
                 $0.submit(owned.pcmBuffer, timing: .init(AVAudioTime(hostTime: 20)))
             }
-            returned.signal()
         }
-        defer { resume.signal() }
         try #require(entered.wait(timeout: .now() + .seconds(3)) == .success)
         port.withRing { _ in Issue.record("An overlapping callback acquired the tap") }
         #expect(events(in: ring) == [.pcm(10)])

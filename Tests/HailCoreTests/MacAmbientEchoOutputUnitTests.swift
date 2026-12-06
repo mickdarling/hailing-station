@@ -68,9 +68,9 @@ import Testing
             if !removed { remove() }
         }
         let invocation = try #require(listener)
-        DispatchQueue.global().async {
+        startEchoTapTestThread {
+            defer { returned.signal() }
             invocation.invoke()
-            returned.signal()
         }
         try #require(entered.wait(timeout: .now() + .seconds(3)) == .success)
 
@@ -132,7 +132,7 @@ private struct CurrentDeviceInvocation: Sendable {
 
     func returnsOnNotifyingThread() -> Bool {
         let returned = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        startEchoTapTestThread {
             if invoke() { returned.signal() }
         }
         return returned.wait(timeout: .now() + .seconds(3)) == .success

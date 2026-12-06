@@ -3,6 +3,13 @@ import Foundation
 import Testing
 @testable import HailCore
 
+func startEchoTapTestThread(_ callback: @escaping @Sendable () -> Void) {
+    // These callbacks must start even when parallel tests occupy the shared executors.
+    let thread = Thread(block: callback)
+    thread.stackSize = 2 * 1024 * 1024
+    thread.start()
+}
+
 @MainActor
 final class EchoTapFixture {
     enum StartError: Error { case synthetic }

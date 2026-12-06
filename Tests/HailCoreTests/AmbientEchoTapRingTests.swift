@@ -79,7 +79,9 @@ import Testing
         let timing = AmbientEchoTapRing.Timing(AVAudioTime(hostTime: 11))
         ring.submit(buffer, timing: timing)
         // Only the synthetic consumer holds this lock. The injected storage operations also need it.
-        Thread.detachNewThread {
+        defer { releaseConsumer.signal() }
+        startEchoTapTestThread {
+            defer { consumerReturned.signal() }
             ring.drain { _ in
                 audit.counts.withLock { _ in
                     consumerEntered.signal()
@@ -87,14 +89,12 @@ import Testing
                     consumerWasReleased.store(released, ordering: .relaxed)
                 }
             }
-            consumerReturned.signal()
         }
-        defer { releaseConsumer.signal() }
         try #require(await observed(consumerEntered))
         let owned = try #require(AudioCaptureBuffer(copying: buffer))
-        Thread.detachNewThread {
+        startEchoTapTestThread {
+            defer { producerReturned.signal() }
             ring.submit(owned.pcmBuffer, timing: timing)
-            producerReturned.signal()
         }
         try #require(await observed(producerReturned))
         releaseConsumer.signal()
@@ -111,7 +111,7 @@ import Testing
     // Use a native thread for the bounded wait so the test leaves the Swift executor free.
     private func observed(_ signal: DispatchSemaphore) async -> Bool {
         await withCheckedContinuation { continuation in
-            Thread.detachNewThread {
+            startEchoTapTestThread {
                 continuation.resume(returning: signal.wait(timeout: .now() + .seconds(20)) == .success)
             }
         }
@@ -125,14 +125,14 @@ import Testing
         let callbackEntered = DispatchSemaphore(value: 0)
         let resumeCallback = DispatchSemaphore(value: 0)
         let callbackReturned = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        defer { resumeCallback.signal() }
+        startEchoTapTestThread {
+            defer { callbackReturned.signal() }
             port.withRing { _ in
                 callbackEntered.signal()
                 #expect(resumeCallback.wait(timeout: .now() + .seconds(5)) == .success)
             }
-            callbackReturned.signal()
         }
-        defer { resumeCallback.signal() }
         try #require(callbackEntered.wait(timeout: .now() + .seconds(3)) == .success)
         port.close()
         var tick: (@MainActor @Sendable () -> Void)?
