@@ -6,10 +6,10 @@ import Testing
 @MainActor
 @Suite struct StationModeSnapshotFieldTests {
     @Test(arguments: ExtraField.allCases)
-    func liveOnlySnapshotFieldsFailNegotiationBeforePublishing(_ extra: ExtraField) async throws {
+    func invalidSnapshotFieldsFailNegotiationBeforePublishing(_ extra: ExtraField) async throws {
         let rig = try await connect()
         try await rig.socket.push(extra.frame(for: .duckMode(on: true), position: .duck))
-        try await rig.socket.push(extra.frame(for: .mediaMode(on: false), position: .media))
+        try await rig.socket.push(extra.frame(for: .mediaMode(on: true), position: .media))
 
         let failure = HostConnectionFailure.malformed("invalid mode snapshot frame")
         try await waitUntil { await rig.snapshots.states().contains(.failed(reason: failure.description)) }
@@ -39,6 +39,7 @@ import Testing
 
     enum ExtraField: CaseIterable {
         case duckExpiry, duckReason, mediaReason, nullDuckExpiry, nullDuckReason, nullMediaReason
+        case nullMediaExpiry, zeroMediaExpiry, negativeMediaExpiry, fractionalMediaExpiry
 
         func frame(for control: ControlPayload, position: Position) throws -> Data {
             let frame = Frame(timestamp: 1, source: "haild", payload: .control(control))
@@ -47,8 +48,11 @@ import Testing
             switch (self, position) {
             case (.duckExpiry, .duck): field = ("expires", 1_800_000_000_000 as Int64)
             case (.duckReason, .duck), (.mediaReason, .media): field = ("reason", "voice")
-            case (.nullDuckExpiry, .duck): field = ("expires", NSNull())
+            case (.nullDuckExpiry, .duck), (.nullMediaExpiry, .media): field = ("expires", NSNull())
             case (.nullDuckReason, .duck), (.nullMediaReason, .media): field = ("reason", NSNull())
+            case (.zeroMediaExpiry, .media): field = ("expires", 0)
+            case (.negativeMediaExpiry, .media): field = ("expires", -1)
+            case (.fractionalMediaExpiry, .media): field = ("expires", 1.5)
             default: return data
             }
             var envelope = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])

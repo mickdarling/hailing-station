@@ -85,8 +85,6 @@ public final class HostConnectionStore {
     private var reportedDuckMode: [HostEndpoint.Identifier: DuckModeStatus] = [:]
     @ObservationIgnored private var snapshotPrivacyHosts: Set<HostEndpoint.Identifier> = []
     private var snapshotPrivacyAwaitingNotice: Set<HostEndpoint.Identifier> = []
-    private enum StreamPrivacyEvidence { case started, confirmed }
-    @ObservationIgnored private var streamPrivacyEvidence: [HostEndpoint.Identifier: StreamPrivacyEvidence] = [:]
     @ObservationIgnored private var livePrivacyHost: HostEndpoint.Identifier?
     /// Each host's privacy switch state on this side (#735 S-6): a tap waiting for its notice, and whether the host
     /// stopped listening after confirming privacy. Reset when a notice settles privacy; dropped with `duckMode`.
@@ -590,15 +588,17 @@ extension HostConnectionStore {
             reportedDuckMode[host] = status
             return
         }
-        if status.on { revokeProactiveSpeech(host) }
-        if status.on, status.reason == "held_elsewhere", streamPrivacyEvidence[host] != .confirmed {
-            // Another holder can release Privacy before this stream starts. Only a stream notice can settle it.
+        let heldElsewhere = status.reason == "held_elsewhere"
+        if status.on || heldElsewhere { revokeProactiveSpeech(host) }
+        if heldElsewhere {
+            // Another holder affects the next fresh start. Keep speech and diagnostics fail-closed while waiting
+            // for a notice about this stream, and retire the owner Off request this reply answered.
             snapshotPrivacyHosts.insert(host)
             reportedDuckMode[host] = DuckModeStatus(on: true, reason: status.reason)
             markSnapshotPrivacyUnconfirmed(host: host)
+            if privacyLocal[host]?.request?.on == false { privacyLocal[host]?.request = nil }
             return
         }
-        if streamPrivacyEvidence[host] == .started { streamPrivacyEvidence[host] = .confirmed }
         snapshotPrivacyHosts.remove(host)
         snapshotPrivacyAwaitingNotice.remove(host)
         reportedDuckMode[host] = status
@@ -637,7 +637,6 @@ extension HostConnectionStore {
             guard AmbientSendAdmission.isCurrent,
                   ambientBinding(host: binding.hostID, targetID: binding.targetID) == binding,
                   connections[binding.hostID] === connection else { throw HostConnectionFailure.notReady }
-            if streamPrivacyEvidence[binding.hostID] == nil { streamPrivacyEvidence[binding.hostID] = .started }
             markSnapshotPrivacyUnconfirmed(host: binding.hostID)
         }
         do {
@@ -730,7 +729,6 @@ extension HostConnectionStore {
         (reportedMediaMode[id], reportedDuckMode[id], privacyLocal[id]) = (nil, nil, nil)
         snapshotPrivacyHosts.remove(id)
         snapshotPrivacyAwaitingNotice.remove(id)
-        streamPrivacyEvidence[id] = nil
     }
 
     private func markSnapshotPrivacyUnconfirmed(host: HostEndpoint.Identifier) {

@@ -75,7 +75,8 @@ extension HostConnection {
         guard let frame = try? FrameCoding.decode(data), frame.version == version,
               let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = envelope["payload"] as? [String: Any],
-              payload["reason"] == nil, allowsExpiry || payload["expires"] == nil else {
+              payload["reason"] == nil,
+              payload["expires"] == nil || (allowsExpiry && !(payload["expires"] is NSNull)) else {
             throw HostConnectionFailure.malformed("invalid mode snapshot frame")
         }
         return frame
