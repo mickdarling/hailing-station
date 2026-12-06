@@ -588,17 +588,18 @@ extension HostConnectionStore {
             reportedDuckMode[host] = status
             return
         }
-        let heldElsewhere = status.reason == "held_elsewhere"
-        if status.on || heldElsewhere { revokeProactiveSpeech(host) }
-        if heldElsewhere {
-            // Another holder affects the next fresh start. Keep speech and diagnostics fail-closed while waiting
-            // for a notice about this stream, and retire the owner Off request this reply answered.
-            snapshotPrivacyHosts.insert(host)
-            reportedDuckMode[host] = DuckModeStatus(on: true, reason: status.reason)
-            markSnapshotPrivacyUnconfirmed(host: host)
+        if status.reason == "held_elsewhere" {
+            // Another holder affects the next fresh start. Keep any live notice for this stream authoritative.
+            if reportedDuckMode[host] == nil || snapshotPrivacyHosts.contains(host) {
+                revokeProactiveSpeech(host)
+                snapshotPrivacyHosts.insert(host)
+                reportedDuckMode[host] = DuckModeStatus(on: true, reason: status.reason)
+                markSnapshotPrivacyUnconfirmed(host: host)
+            }
             if privacyLocal[host]?.request?.on == false { privacyLocal[host]?.request = nil }
             return
         }
+        if status.on { revokeProactiveSpeech(host) }
         snapshotPrivacyHosts.remove(host)
         snapshotPrivacyAwaitingNotice.remove(host)
         reportedDuckMode[host] = status

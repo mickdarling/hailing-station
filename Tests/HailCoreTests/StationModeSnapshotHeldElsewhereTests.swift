@@ -19,7 +19,7 @@ import Testing
         #expect(store.privacySwitch(host, now: request.at).pending)
         #expect(store.privacySwitch(host, now: request.at).shown == .unconfirmed)
         #expect(try await audioFrames(socket).isEmpty)
-        try await reportHeldElsewhere(on: ready)
+        try await reportHeldElsewhere(on: socket, store: store, host: host)
         #expect(store.privacyLocal[host]?.request == nil)
         #expect(store.privacySwitch(host, now: request.at).shown == .unconfirmed)
 
@@ -30,7 +30,8 @@ import Testing
         let unknown = store.privacySwitch(host, now: afterTimeout)
         #expect(!unknown.pending && unknown.shown == .unconfirmed && !unknown.isPrivate)
         #expect(store.duckMode[host]?.isOn(now: afterTimeout) == true)
-        #expect(!permitsNewSpeech(on: ready, binding: binding))
+        let waitingSpeech = recordSpeech(on: store, binding: binding)
+        #expect(!permitsSpeech(on: store, binding: binding, descriptor: waitingSpeech))
 
         if live != .none {
             let on = live == .privacyOn
@@ -39,54 +40,76 @@ import Testing
             try await waitUntil { @MainActor in store.privacySwitch(host).shown == expected }
             #expect(store.privacyLocal[host]?.request == nil)
             #expect(store.snapshots[host]?.connectionGeneration == binding.connectionGeneration)
-            #expect(permitsNewSpeech(on: ready, binding: binding) == !on)
+            let speech = recordSpeech(on: store, binding: binding)
+            #expect(permitsSpeech(on: store, binding: binding, descriptor: speech) == !on)
         }
         #expect(try await privacyCommands(on: socket) == [.control(.setPrivacy(on: false))])
         await store.disconnect(host)
     }
 
-    @Test func heldElsewhereAfterLiveOffWaitsForGenuineLivePrivacy() async throws {
-        let ready = try await readyStore()
-        let (store, host, socket) = (ready.store, ready.endpoint.id, ready.socket)
-        let binding = try #require(store.ambientBinding(host: host, targetID: CardsArrivalRig.target.id))
-        store.ambientStreaming = true
-        try await store.sendAudio(ambientSegment(), to: binding)
-        try await socket.push(.duckMode(on: true, reason: "device"))
-        try await waitUntil { @MainActor in store.duckMode[host]?.reason == "device" }
-        try await store.setPrivacy(on: false, host: host)
-        try await socket.push(.duckMode(on: false, reason: "voice"))
-        try await waitUntil { @MainActor in store.privacySwitch(host).shown == .confirmedNotPrivate }
-        #expect(permitsNewSpeech(on: ready, binding: binding))
-
-        try await reportHeldElsewhere(on: ready)
-        let waiting = store.privacySwitch(host)
-        #expect(waiting.shown == .unconfirmed && !waiting.isPrivate && !waiting.pending)
-        #expect(waiting.detail == "The Mac has not confirmed privacy.")
-        #expect(store.privacyLocal[host]?.request == nil)
-        #expect(store.duckMode[host]?.isOn() == true)
-        #expect(!permitsNewSpeech(on: ready, binding: binding))
-
-        try await socket.push(.duckMode(on: true, reason: "voice"))
-        try await waitUntil { @MainActor in store.privacySwitch(host).shown == .confirmedPrivate }
-        try await socket.push(.duckMode(on: false, reason: "voice"))
-        try await waitUntil { @MainActor in store.privacySwitch(host).shown == .confirmedNotPrivate }
-        #expect(permitsNewSpeech(on: ready, binding: binding))
-        #expect(try await privacyCommands(on: socket) == [.control(.setPrivacy(on: false))])
-        await store.disconnect(host)
-    }
-
-    @Test func heldElsewhereAfterLiveOffDoesNotRestorePrivate() async throws {
+    @Test func heldElsewhereAfterLiveOnStillRequiresPrivateRestoreConfirmation() async throws {
         let rig = try AmbientReconnectRig()
         try await rig.start()
         let (store, host, first) = (rig.store, rig.endpoint.id, rig.socket)
         let binding = try rig.currentBinding()
         try await store.sendAudio(ambientSegment(), to: binding)
+        try await first.push(.duckMode(on: true, reason: "voice"))
+        try await waitUntil { @MainActor in store.privacySwitch(host).shown == .confirmedPrivate }
+        try await store.setPrivacy(on: false, host: host)
+        #expect(store.privacySwitch(host).pending)
+        try await reportHeldElsewhere(on: first, store: store, host: host)
+        #expect(store.privacyLocal[host]?.request == nil)
+        #expect(store.duckMode[host] == DuckModeStatus(on: true, reason: "voice"))
+        #expect(store.privacySwitch(host).shown == .confirmedPrivate)
+        #expect(try await privacyCommands(on: first) == [.control(.setPrivacy(on: false))])
+        try await rig.drop()
+
+        let replacement = try await rig.privateReconnect()
+        try await reportHeldElsewhere(on: rig.socket, store: store, host: host)
+        let staleOn = HostReplyEvent(endpointID: host, frame: Frame(
+            timestamp: 1, source: "haild", payload: .control(.duckMode(on: true, reason: "device"))
+        ))
+        HostNoticeOrigin.$generation.withValue(binding.connectionGeneration) {
+            #expect(store.receiveAmbientNotice(staleOn))
+        }
+        #expect(store.privacySwitch(host).shown == .unconfirmed)
+        #expect(rig.controller.reconnect.isPending && rig.controller.binding == binding)
+        try rig.discardWhileWaiting()
+        try await rig.expectNoRestoredPCM()
+        try await replacement.answer()
+        try await waitUntil { @MainActor in rig.controller.binding != binding }
+        try await rig.feed()
+        #expect(rig.controller.binding == (try rig.currentBinding()))
+        #expect(store.privacySwitch(host).shown == .confirmedPrivate)
+        #expect(rig.notices.map(\.outcome) == [.applied])
+        #expect(await replacement.audioBeforeConfirmation() == 0)
+        #expect(try await privacyCommands(on: rig.socket) == [.control(.setPrivacy(on: true))])
+        await rig.close()
+    }
+
+    @Test func heldElsewhereAfterLiveOffKeepsPublicSpeechAndRestore() async throws {
+        let rig = try AmbientReconnectRig()
+        rig.capabilities.append(SessionUpdateCard.audioCapability)
+        try await rig.start()
+        let (store, host, first) = (rig.store, rig.endpoint.id, rig.socket)
+        let binding = try rig.currentBinding()
+        store.ambientStreaming = true
+        try await store.sendAudio(ambientSegment(), to: binding)
         try await first.push(.duckMode(on: true, reason: "device"))
         try await waitUntil { @MainActor in store.privacySwitch(host).shown == .confirmedPrivate }
         try await store.setPrivacy(on: false, host: host)
         try await first.push(.duckMode(on: false, reason: "voice"))
-        try await first.push(.duckMode(on: true, reason: "held_elsewhere"))
-        try await waitUntil { @MainActor in store.duckMode[host]?.reason == "held_elsewhere" }
+        try await waitUntil { @MainActor in store.privacySwitch(host).shown == .confirmedNotPrivate }
+        let speech = recordSpeech(on: store, binding: binding)
+        #expect(permitsSpeech(on: store, binding: binding, descriptor: speech))
+
+        try await reportHeldElsewhere(on: first, store: store, host: host)
+        #expect(store.privacySwitch(host).shown == .confirmedNotPrivate)
+        #expect(store.duckMode[host] == DuckModeStatus(on: false, reason: "voice"))
+        #expect(store.privacyLocal[host]?.request == nil)
+        #expect(permitsSpeech(on: store, binding: binding, descriptor: speech))
+        let newSpeech = recordSpeech(on: store, binding: binding)
+        #expect(permitsSpeech(on: store, binding: binding, descriptor: newSpeech))
         try await rig.drop()
         #expect(rig.controller.reconnect.isPending)
 
@@ -102,11 +125,13 @@ import Testing
 
     enum LiveNotice: CaseIterable { case none, privacyOn, privacyOff }
 
-    private func reportHeldElsewhere(on ready: HostConnectionStoreAmbientBindingTests.ReadyStore) async throws {
-        let (store, host, socket) = (ready.store, ready.endpoint.id, ready.socket)
-        #expect(try await privacyCommands(on: socket) == [.control(.setPrivacy(on: false))])
+    private func reportHeldElsewhere(
+        on socket: ScriptedSocket, store: HostConnectionStore, host: HostEndpoint.Identifier
+    ) async throws {
         try await socket.push(.duckMode(on: true, reason: "held_elsewhere"))
-        try await waitUntil { @MainActor in store.duckMode[host]?.reason == "held_elsewhere" }
+        // The receive loop awaits store delivery. A subsequent Media Off proves the reply was processed.
+        try await socket.push(.mediaMode(on: false, reason: "voice"))
+        try await waitUntil { @MainActor in store.mediaMode[host]?.reason == "voice" }
     }
 
     private func privacyCommands(on socket: ScriptedSocket) async throws -> [FramePayload] {
@@ -137,9 +162,10 @@ import Testing
         try await HostConnectionStoreAmbientBindingTests().select(CardsArrivalRig.target.id, on: ready)
         return ready
     }
+}
 
-    private func permitsNewSpeech(on ready: HostConnectionStoreAmbientBindingTests.ReadyStore,
-                                  binding: AmbientAudioBinding) -> Bool {
+private extension StationModeSnapshotHeldElsewhereTests {
+    func recordSpeech(on store: HostConnectionStore, binding: AmbientAudioBinding) -> ReplyDescriptor {
         let update = UUID()
         let descriptor = ReplyDescriptor(id: update, hostID: "host", targetID: binding.targetID, audioStreamID: UUID(),
                                          priority: .background, sessionUpdateID: update)
@@ -148,9 +174,13 @@ import Testing
             payload: .control(.sessionUpdate(update: update, session: "Synthetic", priority: "action",
                                              text: "Synthetic decision.", card: "Choose an option."))))
         HostNoticeOrigin.$generation.withValue(binding.connectionGeneration) {
-            ready.store.recordSessionUpdateSpeech(event, allowed: true)
+            store.recordSessionUpdateSpeech(event, allowed: true)
         }
-        return ready.store.permitsProactiveSpeech(binding.hostID, generation: binding.connectionGeneration,
-                                                  descriptor: descriptor)
+        return descriptor
+    }
+
+    func permitsSpeech(on store: HostConnectionStore, binding: AmbientAudioBinding,
+                       descriptor: ReplyDescriptor) -> Bool {
+        store.permitsProactiveSpeech(binding.hostID, generation: binding.connectionGeneration, descriptor: descriptor)
     }
 }
