@@ -1,3 +1,4 @@
+// swiftlint:disable file_length
 import AVFAudio
 import Dispatch
 import Foundation
@@ -175,5 +176,93 @@ private final class StorageAudit: Sendable {
             }
             AmbientEchoTapRing.Storage.live.release(pointer)
         })
+    }
+}
+
+extension AmbientEchoTapRingTests {
+    @MainActor
+    @Test func aSlotStaysPinnedBetweenPlaneCopiesEvenWithACompetingDrain() throws {
+        let copying = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let firstCopy = Atomic(true)
+        let resumed = Atomic(false)
+        var storage = AmbientEchoTapRing.Storage.live
+        storage.duringDrainCopy = {
+            guard firstCopy.exchange(false, ordering: .relaxed) else { return }
+            copying.signal()
+            resumed.store(resume.wait(timeout: .now() + .seconds(5)) == .success, ordering: .relaxed)
+        }
+        let ring = AmbientEchoTapRing(storage: storage)
+        let original = try EchoTapFixture.buffer(frames: 3, channels: 2)
+        let replacement = try EchoTapFixture.buffer(frames: 3, channels: 2)
+        replacement.floatChannelData?[1][0] = -0.5
+        let timing = AmbientEchoTapRing.Timing(AVAudioTime(hostTime: 3))
+        for _ in 0..<AmbientEchoTapRing.capacity { ring.submit(original, timing: timing) }
+        let full = ring.publication
+        let finished = DispatchSemaphore(value: 0)
+        let events = Mutex([AmbientEchoTapRing.Event]())
+        Thread.detachNewThread {
+            ring.drain { event in events.withLock { $0.append(event) } }
+            finished.signal()
+        }
+        defer { resume.signal() }
+        // Keep the controller on the main thread until it releases the native drainer.
+        try #require(copying.wait(timeout: .now() + .seconds(5)) == .success)
+        let competing = ring.drain { _ in Issue.record("A second drain entered during the PCM copy") }
+        #expect(competing == nil)
+        ring.submit(replacement, timing: timing)
+        #expect(ring.publication.cursor == full.cursor)
+        #expect(ring.publication.faults == full.faults + 1)
+        resume.signal()
+        try #require(finished.wait(timeout: .now() + .seconds(5)) == .success)
+        let didResume = resumed.load(ordering: .relaxed)
+        #expect(didResume)
+        let first = events.withLock { $0.first }
+        guard case .block(let block) = first else { Issue.record("The first retained block was lost"); return }
+        #expect(block.pcm == EchoTapFixture.planes(original))
+        var trailing: [AmbientEchoTapRing.Gap] = []
+        ring.drain { if case .gap(let gap) = $0 { trailing.append(gap) } }
+        #expect(trailing == [.overflow])
+    }
+
+    @Test func drainingWatermarkDoesNotIncludePublicationsMadeDuringTheCallout() throws {
+        let ring = AmbientEchoTapRing()
+        let buffer = try EchoTapFixture.buffer(frames: 3)
+        let timing = AmbientEchoTapRing.Timing(AVAudioTime(hostTime: 3))
+        ring.submit(buffer, timing: timing)
+        let first = try #require(ring.drain { _ in ring.submit(buffer, timing: timing) })
+        #expect(first.cursor != ring.publication.cursor)
+        #expect(first.faults == ring.publication.faults)
+        #expect(ring.drain { _ in } == ring.publication)
+    }
+
+    @MainActor
+    @Test func carry5StampedTapRetirementReleasesStorageOffTapWithNoConsumerCalloutLock() throws {
+        let audit = StorageAudit()
+        let ingress = AmbientEchoReferenceFeed.Ingress()
+        ingress.admission = AudioCaptureAdmission().enableEpochSnapshot()
+        let port = try AmbientEchoTapPort(AmbientEchoTapRing(storage: audit.storage, ingress: ingress))
+        let entered = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            port.withStampedRing { _, stamp in
+                #expect(stamp?.admission == 0)
+                entered.signal()
+                #expect(resume.wait(timeout: .now() + .seconds(5)) == .success)
+            }
+            returned.signal()
+        }
+        defer { resume.signal(); port.close(); port.retire() }
+        try #require(entered.wait(timeout: .now() + .seconds(3)) == .success)
+        port.close()
+        var retire: (@MainActor @Sendable () -> Void)?
+        port.retire { retire = $0 }
+        #expect(audit.counts.withLock { $0.releases } == 0)
+        resume.signal()
+        try #require(returned.wait(timeout: .now() + .seconds(3)) == .success)
+        let finishRetirement = try #require(retire)
+        finishRetirement()
+        #expect(audit.counts.withLock { $0.releases == 1 && $0.releasedOnMain })
     }
 }

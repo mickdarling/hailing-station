@@ -23,6 +23,7 @@ public struct AudioCaptureBuffer: @unchecked Sendable {
     /// Monotonic time of the owned callback copy, preserved through queues; never wall-clock or persisted.
     let capturedAt: ContinuousClock.Instant
     let admissionEpoch: UInt64
+    let delivery: AmbientFrameEchoCapture.Delivery?
 
     public init?(copying buffer: AVAudioPCMBuffer) {
         self.init(copying: buffer, admissionEpoch: 0)
@@ -34,6 +35,15 @@ public struct AudioCaptureBuffer: @unchecked Sendable {
         pcmBuffer = copy
         self.capturedAt = capturedAt
         self.admissionEpoch = admissionEpoch
+        delivery = nil
+    }
+
+    init(ownedPCM: AVAudioPCMBuffer, admissionEpoch: UInt64, capturedAt: ContinuousClock.Instant,
+         delivery: AmbientFrameEchoCapture.Delivery) {
+        pcmBuffer = ownedPCM
+        self.capturedAt = capturedAt
+        self.admissionEpoch = admissionEpoch
+        self.delivery = delivery
     }
 }
 
@@ -107,6 +117,7 @@ public final class AVAudioEngineCapture: AudioCapturing {
     private let sleep: @Sendable (Duration) async throws -> Void
     /// Buffers delivered this run, counted on the audio thread; the watchdog only compares it with its last read.
     private let delivered = DeliveredBuffers()
+    var frameDelivery: AmbientEchoReferenceCapture.FrameDelivery?
     private var watchdog: Task<Void, Never>?
     private var routeEnd: Task<Void, Never>?
     private let routeInterruptionWindow: Duration
@@ -153,8 +164,11 @@ public final class AVAudioEngineCapture: AudioCapturing {
             }
         }
 
-        admission = AudioCaptureAdmission.current ?? AudioCaptureAdmission()
-        endingAdmission = AudioCaptureAdmission()
+        let runAdmission = AudioCaptureAdmission.current ?? AudioCaptureAdmission()
+        admission = runAdmission
+        let endingAdmission = AudioCaptureAdmission()
+        self.endingAdmission = endingAdmission
+        frameDelivery?.begin(admission: runAdmission, ending: endingAdmission, delivered: delivered)
         installTap(streamContinuation)
         observeEndingSignals()
         do {
@@ -187,6 +201,7 @@ public final class AVAudioEngineCapture: AudioCapturing {
 
     public func stop() {
         runID = nil // Retire before finishing the stream can enqueue its termination callback.
+        frameDelivery?.end()
         routeEnd?.cancel()
         routeEnd = nil
         watchdog?.cancel()
@@ -234,8 +249,11 @@ public final class AVAudioEngineCapture: AudioCapturing {
         if interrupted { info[Self.endedCauseKey] = Self.interruptionCause }
         notificationCenter.post(name: Self.endedBySystem, object: self, userInfo: info)
     }
+}
 
+extension AVAudioEngineCapture {
     private func installTap(_ continuation: AsyncStream<AudioCaptureBuffer>.Continuation) {
+        guard frameDelivery == nil else { return }
         let delivered = delivered
         let admission = admission
         let endingAdmission = endingAdmission
@@ -253,7 +271,7 @@ public final class AVAudioEngineCapture: AudioCapturing {
 extension AVAudioEngineCapture {
     /// Read this capture owner's input tap and engine together. A running output engine alone proves nothing.
     public var inputEngineState: MicEngineState {
-        guard tap.installed, operations.isRunning(engine) else { return .stopped }
+        guard tap.installed || frameDelivery?.hasInput == true, operations.isRunning(engine) else { return .stopped }
         guard admission?.isPaused == false, endingAdmission?.isPaused == false else { return .unknown }
         return .running
     }
@@ -483,13 +501,47 @@ final class AudioCaptureEndingObserver {
 /// discards before copying or yielding. Epochs also retire buffers/encoders/queues already ahead of the drop.
 final class AudioCaptureAdmission: Sendable {
     @TaskLocal static var current: AudioCaptureAdmission?
-    private struct State { var epoch: UInt64 = 0; var paused = false }
+    final class EpochSnapshot: Sendable {
+        private let packed: Atomic<UInt64>
+
+        fileprivate init(epoch: UInt64, paused: Bool) {
+            packed = Atomic((epoch << 1) | (paused ? 1 : 0))
+        }
+
+        fileprivate func publish(epoch: UInt64, paused: Bool) {
+            packed.store((epoch << 1) | (paused ? 1 : 0), ordering: .sequentiallyConsistent)
+        }
+
+        var openEpoch: UInt64? {
+            let value = packed.load(ordering: .sequentiallyConsistent)
+            return value & 1 == 0 ? value >> 1 : nil
+        }
+    }
+
+    private struct State {
+        var epoch: UInt64 = 0
+        var paused = false
+        var snapshot: EpochSnapshot?
+    }
     private let state = Mutex(State())
     var epoch: UInt64 { state.withLock { $0.epoch } }
     var isPaused: Bool { state.withLock { $0.paused } }
     func accepts(_ epoch: UInt64) -> Bool { state.withLock { !$0.paused && $0.epoch == epoch } }
     func setPaused(_ paused: Bool) {
-        state.withLock { $0.epoch &+= 1; $0.paused = paused }
+        state.withLock {
+            $0.epoch &+= 1
+            $0.paused = paused
+            $0.snapshot?.publish(epoch: $0.epoch, paused: paused)
+        }
+    }
+
+    func enableEpochSnapshot() -> EpochSnapshot {
+        state.withLock {
+            if let snapshot = $0.snapshot { return snapshot }
+            let snapshot = EpochSnapshot(epoch: $0.epoch, paused: $0.paused)
+            $0.snapshot = snapshot
+            return snapshot
+        }
     }
     func copy(_ buffer: AVAudioPCMBuffer) -> AudioCaptureBuffer? {
         state.withLock { state in

@@ -1,3 +1,4 @@
+// swiftlint:disable file_length
 import AudioToolbox
 import AVFAudio
 import Synchronization
@@ -22,6 +23,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         let frameCount: AVAudioFrameCount
         /// One byte array per native AudioBuffer, in bus order, with only the actual sample bytes.
         let pcm: [[UInt8]]
+        let stamp: AmbientEchoReferenceFeed.Stamp?
     }
 
     struct Gap: Sendable, Equatable, OptionSet {
@@ -36,6 +38,19 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         case gap(Gap)
     }
 
+    struct Publication: Equatable, Sendable {
+        let cursor: UInt
+        let faults: UInt64
+    }
+
+    struct Drainer: Sendable {
+        let ring: AmbientEchoTapRing
+
+        fileprivate init(ring: AmbientEchoTapRing) { self.ring = ring }
+
+        func drain(_ receive: (Event) -> Void) -> Publication? { ring.drainOwned(receive) }
+    }
+
     private struct Span {
         let timing: Timing
         let format: AudioStreamBasicDescription
@@ -43,6 +58,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         let planeCount: Int
         let planeBytes: Int
         let dropsBefore: UInt64
+        let stamp: AmbientEchoReferenceFeed.Stamp?
     }
 
     static let capacity = 16
@@ -62,13 +78,20 @@ final class AmbientEchoTapRing: @unchecked Sendable {
     private let cursorMask: UInt
     private let pcm: UnsafeMutableRawPointer
     private let release: @Sendable (UnsafeMutableRawPointer) -> Void
+    private let duringDrainCopy: (@Sendable () -> Void)?
     private let spans: UnsafeMutablePointer<Span?>
     private let producer = Producer()
+    private let ingress: AmbientEchoReferenceFeed.Ingress?
+    private let countsDelivery: Bool
+    private let closed = Atomic(false)
     private let consumed = Atomic<UInt>(0)
+    private let draining = Atomic(false)
     private var dropsBeforeCallback: UInt64 = 0 // Producer-owned.
     private var lastSeenDrops: UInt64 = 0 // Consumer-owned.
 
-    init(storage: Storage = .live) {
+    init(storage: Storage = .live, ingress: AmbientEchoReferenceFeed.Ingress? = nil, countsDelivery: Bool = false) {
+        self.ingress = ingress
+        self.countsDelivery = countsDelivery
         capacity = Self.capacity
         maximumFrames = Self.maximumFrames
         slotBytes = maximumFrames * maximumChannels * MemoryLayout<UInt64>.size
@@ -79,6 +102,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         pcm = storage.allocate(byteCount)
         pcm.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
         release = storage.release
+        duringDrainCopy = storage.duringDrainCopy
         spans = .allocate(capacity: capacity)
         spans.initialize(repeating: nil, count: capacity)
         assert(gapBits & producer.finished == 0 && cursorStep.nonzeroBitCount == 1)
@@ -88,6 +112,12 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         spans.deinitialize(count: capacity)
         spans.deallocate()
         release(pcm)
+    }
+
+    // Only the creator of a feed ring receives its drain capability. Producer borrows cannot drain it.
+    static func makeFeedRing(storage: Storage, ingress: AmbientEchoReferenceFeed.Ingress,
+                             countsDelivery: Bool = false) -> Drainer {
+        Drainer(ring: Self(storage: storage, ingress: ingress, countsDelivery: countsDelivery))
     }
 
     func withProducer(
@@ -100,7 +130,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         }
     }
 
-    func submit(_ buffer: AVAudioPCMBuffer, timing: Timing) {
+    func submit(_ buffer: AVAudioPCMBuffer, timing: Timing, stamp: AmbientEchoReferenceFeed.Stamp? = nil) {
         let write = producer.published.load(ordering: .relaxed)
         let cursor = write & cursorMask
         let queued = cursor &- consumed.load(ordering: .acquiring)
@@ -111,19 +141,33 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         }
         let planes = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
         let slot = slot(cursor)
-        guard let span = span(buffer, timing: timing, planes: planes), copy(planes, span: span, slot: slot) else {
+        guard let span = span(buffer, timing: timing, planes: planes, stamp: stamp),
+              copy(planes, span: span, slot: slot) else {
             mark(unsupportedBuffer)
             return
         }
         spans[slot] = span
         producer.published.store(write &+ cursorStep, ordering: .sequentiallyConsistent)
     }
+}
 
-    /// Pull the events visible at entry in bus order. PCM and metadata are owned by the consumer.
-    /// Continuity, revocation, alignment, and availability are the consumer's responsibility.
-    func drain(_ receive: (Event) -> Void) {
+extension AmbientEchoTapRing {
+    /// Standalone rings used by the S3a fixtures have no feed drainer.
+    @discardableResult
+    func drain(_ receive: (Event) -> Void) -> Publication? {
+        guard ingress == nil else { return nil }
+        return drainOwned(receive)
+    }
+
+    /// Pull events visible at entry in bus order. Each slot stays pinned until its PCM is owned.
+    private func drainOwned(_ receive: (Event) -> Void) -> Publication? {
+        guard draining.compareExchange(expected: false, desired: true, ordering: .acquiring).exchanged else {
+            return nil
+        }
+        defer { draining.store(false, ordering: .releasing) }
         var read = consumed.load(ordering: .relaxed)
-        let (end, trailingDrops) = producer.snapshot()
+        let progress = producer.snapshot()
+        let end = progress.end
         while read != end & cursorMask {
             let slot = slot(read)
             let span = spans[slot]
@@ -143,25 +187,42 @@ final class AmbientEchoTapRing: @unchecked Sendable {
             let old = producer.published.bitwiseAnd(~gapBits, ordering: .sequentiallyConsistent).oldValue
             gap = Gap(rawValue: old & gapBits)
         }
-        if let trailingDrops, trailingDrops != lastSeenDrops {
+        if let trailingDrops = progress.trailingDrops, trailingDrops != lastSeenDrops {
             lastSeenDrops = trailingDrops
             gap.formUnion(overlappingCallback)
         }
         if !gap.isEmpty { receive(.gap(gap)) }
+        return progress.faults.map { Publication(cursor: end & cursorMask, faults: $0) }
     }
 }
 
 extension AmbientEchoTapRing {
+    var isClosed: Bool { closed.load(ordering: .sequentiallyConsistent) }
+    func close() { closed.store(true, ordering: .sequentiallyConsistent) }
+
+    func entryStamp() -> AmbientEchoReferenceFeed.Stamp? {
+        let stamp = ingress?.stamp()
+        if countsDelivery { ingress?.delivered?.increment() }
+        return stamp
+    }
+
+    var publication: Publication {
+        Publication(cursor: producer.published.load(ordering: .sequentiallyConsistent) & cursorMask,
+                    faults: producer.faults)
+    }
+
     private func slot(_ cursor: UInt) -> Int {
         Int((cursor / cursorStep) % UInt(capacity))
     }
 
     private func mark(_ gap: Gap) {
+        producer.bufferFaults.wrappingAdd(1, ordering: .sequentiallyConsistent)
         producer.published.bitwiseOr(gap.rawValue, ordering: .sequentiallyConsistent)
     }
 
     private func span(
-        _ buffer: AVAudioPCMBuffer, timing: Timing, planes: UnsafeMutableAudioBufferListPointer
+        _ buffer: AVAudioPCMBuffer, timing: Timing, planes: UnsafeMutableAudioBufferListPointer,
+        stamp: AmbientEchoReferenceFeed.Stamp?
     ) -> Span? {
         let format = buffer.format.streamDescription.pointee
         let frames = buffer.frameLength
@@ -174,7 +235,7 @@ extension AmbientEchoTapRing {
         let planeBytes = Int(format.mBytesPerFrame) * Int(frames)
         guard planes.count == planeCount, planeBytes > 0, planeBytes * planeCount <= slotBytes else { return nil }
         return Span(timing: timing, format: format, frames: frames, planeCount: planeCount, planeBytes: planeBytes,
-                    dropsBefore: dropsBeforeCallback)
+                    dropsBefore: dropsBeforeCallback, stamp: stamp)
     }
 
     private func copy(_ planes: UnsafeMutableAudioBufferListPointer, span: Span, slot: Int) -> Bool {
@@ -193,8 +254,10 @@ extension AmbientEchoTapRing {
         let storage = pcm.advanced(by: slot * slotBytes)
         let planes = (0..<span.planeCount).map { index in
             let start = storage.advanced(by: index * span.planeBytes)
-            return Array(UnsafeRawBufferPointer(start: start, count: span.planeBytes))
+            let bytes = Array(UnsafeRawBufferPointer(start: start, count: span.planeBytes))
+            if index == 0 { duringDrainCopy?() }
+            return bytes
         }
-        return Block(timing: span.timing, format: span.format, frameCount: span.frames, pcm: planes)
+        return Block(timing: span.timing, format: span.format, frameCount: span.frames, pcm: planes, stamp: span.stamp)
     }
 }

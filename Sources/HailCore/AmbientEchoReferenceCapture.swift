@@ -1,26 +1,137 @@
 import AVFAudio
 import Foundation
+import Synchronization
+
+// swiftlint:disable file_length
 
 /// One installation of the two taps. A restart publishes a new feed with a new generation.
 final class AmbientEchoReferenceFeed: Sendable {
     enum Source { case microphone, render }
 
-    let generation = UUID()
-    fileprivate let microphone: AmbientEchoTapRing
-    fileprivate let render: AmbientEchoTapRing
+    struct Drainer: Sendable {
+        fileprivate let feed: AmbientEchoReferenceFeed
 
-    init(storage: AmbientEchoTapRing.Storage = .live) {
-        microphone = AmbientEchoTapRing(storage: storage)
-        render = AmbientEchoTapRing(storage: storage)
+        func drain(_ source: Source, _ receive: (AmbientEchoTapRing.Event) -> Void) -> AmbientEchoTapRing.Publication? {
+            feed.ringDrainer(source).drain(receive)
+        }
     }
 
-    /// Call from one non-reentrant, serialized consumer off the audio thread. Events belong to this feed's
-    /// generation and preserve each tap's native format and timestamp validity. The consumer owns
-    /// continuity, revocation, alignment, pairing, and availability decisions.
-    func drain(_ source: Source, _ receive: (AmbientEchoTapRing.Event) -> Void) {
+    struct Stamp: Equatable, Sendable {
+        let feed: UUID
+        let admission: UInt64?
+        let route: UInt64
+    }
+
+    /// Set up before the ports publish their keys. Tap entry reads only preallocated storage and atomics.
+    final class Ingress: Sendable {
+        let generation = UUID()
+        let route = Atomic<UInt64>(0)
+        nonisolated(unsafe) var admission: AudioCaptureAdmission.EpochSnapshot?
+        nonisolated(unsafe) var endingAdmission: AudioCaptureAdmission.EpochSnapshot?
+        nonisolated(unsafe) var delivered: DeliveredBuffers?
+
+        func stamp() -> Stamp {
+            let epoch = route.load(ordering: .sequentiallyConsistent)
+            let open = endingAdmission == nil || endingAdmission?.openEpoch != nil
+            return Stamp(feed: generation, admission: open ? admission?.openEpoch : nil, route: epoch)
+        }
+    }
+
+    let ingress = Ingress()
+    var generation: UUID { ingress.generation }
+    private enum Consumer { case legacySink, frameOwner }
+    private let consumer = Mutex<Consumer?>(nil)
+    private let microphone: AmbientEchoTapRing.Drainer
+    private let render: AmbientEchoTapRing.Drainer
+
+    init(storage: AmbientEchoTapRing.Storage = .live) {
+        microphone = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress, countsDelivery: true)
+        render = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
+    }
+
+    var stamp: Stamp { ingress.stamp() }
+    var isRetired: Bool { stamp.route == 2 || microphone.ring.isClosed || render.ring.isClosed }
+
+    @MainActor func retire() { ingress.route.store(2, ordering: .sequentiallyConsistent) }
+
+    @MainActor func qualify(at clock: AmbientFrameEchoCapture.Clock) -> UInt64 {
+        ingress.route.store(1, ordering: .sequentiallyConsistent)
+        // Bound the sample-time cut after publishing the ingress epoch.
+        return clock.ticks()
+    }
+
+    func publication(_ source: Source) -> AmbientEchoTapRing.Publication { ring(source).publication }
+
+    /// A feed is bound for its lifetime. A restart installs a new pair of rings.
+    func bindDrainer() -> Drainer? {
+        claim(.frameOwner) ? Drainer(feed: self) : nil
+    }
+
+    fileprivate func bindLegacySink() -> Bool { claim(.legacySink) }
+
+    private func claim(_ role: Consumer) -> Bool {
+        consumer.withLock { owner in
+            guard owner == nil else { return false }
+            owner = role
+            return true
+        }
+    }
+
+    /// The S3a sink drains owned native PCM off the audio thread through its existing feed API.
+    @discardableResult
+    func drain(_ source: Source, _ receive: (AmbientEchoTapRing.Event) -> Void) -> AmbientEchoTapRing.Publication? {
+        guard consumer.withLock({ $0 == .legacySink }) else { return nil }
+        return ringDrainer(source).drain(receive)
+    }
+
+    func ring(_ source: Source) -> AmbientEchoTapRing { ringDrainer(source).ring }
+
+    private func ringDrainer(_ source: Source) -> AmbientEchoTapRing.Drainer {
         switch source {
-        case .microphone: microphone.drain(receive)
-        case .render: render.drain(receive)
+        case .microphone: microphone
+        case .render: render
+        }
+    }
+}
+
+extension AmbientEchoReferenceCapture {
+    @MainActor
+    final class FrameDelivery {
+        private let options: AmbientFrameEchoCapture.Options
+        private var owner: AmbientFrameEchoCapture?
+        private var admission: AudioCaptureAdmission.EpochSnapshot?
+        private var endingAdmission: AudioCaptureAdmission.EpochSnapshot?
+        private var delivered: DeliveredBuffers?
+        var hasInput = false
+
+        init(_ options: AmbientFrameEchoCapture.Options) { self.options = options }
+
+        func begin(admission: AudioCaptureAdmission, ending: AudioCaptureAdmission, delivered: DeliveredBuffers) {
+            self.admission = admission.enableEpochSnapshot()
+            endingAdmission = ending.enableEpochSnapshot()
+            self.delivered = delivered
+            owner = AmbientFrameEchoCapture(clock: options.clock, makeCanceller: options.makeCanceller,
+                                            automaticTicks: options.automaticTicks, receive: options.receive)
+        }
+
+        func prepare(_ feed: AmbientEchoReferenceFeed) {
+            feed.ingress.admission = admission
+            feed.ingress.endingAdmission = endingAdmission
+            feed.ingress.delivered = delivered
+        }
+
+        func publish(_ feed: AmbientEchoReferenceFeed, route: MacAmbientEchoRoute, engine: AVAudioEngine) {
+            let qualification = route.takeSpeakerQualification()
+            let timing = qualification.flatMap { options.timing(engine, $0) }
+            let boundary = qualification == nil ? UInt64.max : feed.qualify(at: options.clock)
+            hasInput = true
+            owner?.bind(.init(feed: feed, captureEngine: ObjectIdentifier(engine), route: qualification,
+                              qualifiedAt: boundary, timing: timing))
+        }
+
+        func end() {
+            owner?.stop()
+            owner = nil
         }
     }
 }
@@ -48,6 +159,7 @@ final class AmbientEchoReferenceCapture {
     }
 
     private struct Installation {
+        let feed: AmbientEchoReferenceFeed
         let microphone: AmbientEchoTapPort
         let render: AmbientEchoTapPort
         let remove: @MainActor () -> Void
@@ -57,40 +169,56 @@ final class AmbientEchoReferenceCapture {
     private let engine: AVAudioEngine
     private let sink: Sink
     private let operations: Operations
+    private let frameDelivery: FrameDelivery?
     private var installation: Installation?
 
-    private init(engine: AVAudioEngine, sink: @escaping Sink, operations: Operations) {
+    private init(engine: AVAudioEngine, sink: @escaping Sink, operations: Operations, frameDelivery: FrameDelivery?) {
         self.engine = engine
         self.sink = sink
         self.operations = operations
+        self.frameDelivery = frameDelivery
     }
 
-    isolated deinit { if installation != nil { stop() } }
+    isolated deinit {
+        frameDelivery?.end()
+        if installation != nil { stop() }
+    }
 
-    static func make(engine: AVAudioEngine, sink: @escaping Sink, operations: Operations) -> AVAudioEngineCapture {
-        let wrapper = Self(engine: engine, sink: sink, operations: operations)
+    static func make(
+        engine: AVAudioEngine, sink: @escaping Sink, operations: Operations,
+        frames: AmbientFrameEchoCapture.Options? = nil
+    ) -> AVAudioEngineCapture {
+        let delivery = frames.map(FrameDelivery.init)
+        let wrapper = Self(engine: engine, sink: sink, operations: operations, frameDelivery: delivery)
         var capture = operations.capture
         capture.start = { _ in try wrapper.start() }
         capture.stop = { _ in wrapper.stop() }
-        return AVAudioEngineCapture(engine: engine, notificationCenter: .default, operations: capture)
+        let input = AVAudioEngineCapture(engine: engine, notificationCenter: .default, operations: capture)
+        input.frameDelivery = delivery
+        return input
     }
 
     private func start() throws {
         let feed = operations.makeFeed()
+        frameDelivery?.prepare(feed)
         installation = try install(feed)
         try operations.capture.start(engine)
         let route = operations.qualify(engine)
         installation?.route = route
-        sink(feed, route)
+        if let frameDelivery {
+            frameDelivery.publish(feed, route: route, engine: engine)
+        } else if feed.bindLegacySink() {
+            sink(feed, route)
+        }
     }
 
     private func install(_ feed: AmbientEchoReferenceFeed) throws -> Installation {
-        let microphone = try AmbientEchoTapPort(feed.microphone)
+        let microphone = try AmbientEchoTapPort(feed.ring(.microphone))
         do {
-            let render = try AmbientEchoTapPort(feed.render)
+            let render = try AmbientEchoTapPort(feed.ring(.render))
             do {
                 let remove = try operations.install(engine, (Self.callback(microphone), Self.callback(render)))
-                return Installation(microphone: microphone, render: render, remove: remove)
+                return Installation(feed: feed, microphone: microphone, render: render, remove: remove)
             } catch {
                 render.close()
                 render.retire(schedule: operations.scheduleRetirement)
@@ -105,6 +233,8 @@ final class AmbientEchoReferenceCapture {
 
     private func stop() {
         let prior = installation
+        prior?.feed.retire()
+        frameDelivery?.hasInput = false
         installation = nil
         prior?.microphone.close()
         prior?.render.close()
@@ -117,7 +247,9 @@ final class AmbientEchoReferenceCapture {
 
     private nonisolated static func callback(_ port: AmbientEchoTapPort) -> AudioEngineOperations.Tap {
         { buffer, time in
-            port.withRing { $0.submit(buffer, timing: AmbientEchoTapRing.Timing(time)) }
+            port.withStampedRing { ring, stamp in
+                ring.submit(buffer, timing: AmbientEchoTapRing.Timing(time), stamp: stamp)
+            }
         }
     }
 

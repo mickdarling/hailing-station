@@ -148,3 +148,19 @@ import Testing
         return events
     }
 }
+
+extension AmbientEchoTapPortTests {
+    @Test func carry10DrainClearingParkedGapCanDropAClaimWithoutOverlap() throws {
+        let ring = AmbientEchoTapRing()
+        let port = try AmbientEchoTapPort(ring)
+        defer { port.close(); port.retire() }
+        let oversized = try EchoTapFixture.buffer(frames: AmbientEchoTapRing.maximumFrames + 1)
+        port.withRing { $0.submit(oversized, timing: .init(AVAudioTime(hostTime: 2))) }
+        let fault = ring.publication.faults
+        port.withStampedRing(beforeClaim: {
+            #expect(events(in: ring) == [.gap(.unsupportedBuffer)])
+        }, { _, _ in Issue.record("The drain changed the parked publication word during acquisition") })
+        #expect(ring.publication.faults == fault + 1)
+        #expect(events(in: ring) == [.gap(.overlappingCallback)])
+    }
+}

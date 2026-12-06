@@ -1,11 +1,39 @@
 #if os(macOS)
 import AudioToolbox
 import Dispatch
+import Foundation
+import Synchronization
 import Testing
 @testable import HailCore
 
 @MainActor
 @Suite struct MacAmbientEchoOutputUnitTests {
+    @Test func carry6And7NotifierRevokesHandedOverPairBeforeUnknownIsObserved() throws {
+        var listener: CurrentDeviceInvocation?
+        let route = MacAmbientEchoRoute.nativeQualification(binding: ({ 19 }, { handler in
+            try AmbientEchoUnitListeners.observe(handler, add: { callback, context in
+                listener = CurrentDeviceInvocation(callback: callback, key: Int(bitPattern: context))
+                return noErr
+            }, remove: { _, _ in noErr })
+        }), observers: [], qualify: { _, _ in .roomSpeaker })
+        let fixture = try FrameFixture(route: route)
+        let pair = try fixture.ready()
+        #expect(route.takeSpeakerQualification() == nil)
+        let invocation = try #require(listener)
+        let revokedOnNotifier = Atomic(false)
+        let returned = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            guard invocation.invoke() else { return }
+            revokedOnNotifier.store(!pair.delivery.allowsPCM, ordering: .sequentiallyConsistent)
+            returned.signal()
+        }
+        #expect(returned.wait(timeout: .now() + .seconds(3)) == .success)
+        let revoked = revokedOnNotifier.load(ordering: .sequentiallyConsistent)
+        #expect(revoked)
+        #expect(route.output == .unknown)
+        #expect(pair.release().frame.samples.allSatisfy { $0 == 0 })
+    }
+
     @Test func currentDeviceCallbackInvalidatesWhileRegistrationIsLocked() throws {
         var listener: CurrentDeviceInvocation?
         let route = MacAmbientEchoRoute.nativeQualification(binding: ({ 19 }, { handler in
