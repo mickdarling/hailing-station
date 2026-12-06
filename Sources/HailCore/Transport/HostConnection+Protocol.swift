@@ -61,7 +61,8 @@ extension HostConnection {
             throw HostConnectionFailure.malformed("expected media mode snapshot")
         }
         // Validate both frames before either can reach the store.
-        try await HostNoticeOrigin.$isModeSnapshot.withValue(true) {
+        guard let attempt = loopTask, !attempt.isCancelled else { throw CancellationError() }
+        try await HostNoticeOrigin.$modeSnapshotAttempt.withValue(attempt) {
             await publishNotice(duck, streamID: nil)
             guard isCurrent(token), wantsConnection else { throw CancellationError() }
             await publishNotice(media, streamID: nil)
@@ -318,7 +319,8 @@ extension HostConnection {
 enum HostNoticeOrigin {
     @TaskLocal static var generation: UUID?
     @TaskLocal static var streamID: UUID?
-    @TaskLocal static var isModeSnapshot = false
+    /// Replacement cancels this task before it can publish a new connection generation to the store.
+    @TaskLocal static var modeSnapshotAttempt: Task<Void, Never>?
 }
 
 extension HostConnection {
