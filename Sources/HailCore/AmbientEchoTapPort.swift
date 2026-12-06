@@ -35,14 +35,16 @@ struct AmbientEchoTapPort: Sendable {
     /// Pin before checking the key so a rejected acquisition can record its drop safely.
     /// The nonescaping hooks let synthetic tests interleave callbacks at the claim boundaries.
     nonisolated func withRing(
-        beforeClaim: () -> Void = {}, beforeRelease: () -> Void = {},
+        beforeClaim: () -> Void = {}, afterClaim: () -> Void = {}, beforeRelease: () -> Void = {},
         _ body: (borrowing AmbientEchoTapRing) -> Void
     ) {
         let slot = slotAddress.takeUnretainedValue()
         // The pin and key check share a total order with close and retirement.
         slot.callbacks.wrappingAdd(1, ordering: .sequentiallyConsistent)
         if slot.state.load(ordering: .sequentiallyConsistent) == key {
-            borrow(slot) { $0.withProducer(beforeClaim: beforeClaim, beforeRelease: beforeRelease, body) }
+            borrow(slot) {
+                $0.withProducer(beforeClaim: beforeClaim, afterClaim: afterClaim, beforeRelease: beforeRelease, body)
+            }
         }
         slot.callbacks.wrappingSubtract(1, ordering: .sequentiallyConsistent)
     }
@@ -86,41 +88,50 @@ extension AmbientEchoTapRing {
         }, release: { $0.deallocate() })
     }
 
-    /// The write cursor shares an atomic word with the producer phases and pending buffer gaps.
+    /// The write cursor shares an atomic word with the completion flag and pending buffer gaps.
     struct Producer: ~Copyable {
-        private let active: UInt = 4
-        private let writing: UInt = 8
-        private let droppedCallbacks = Atomic<UInt64>(0)
+        private let active: UInt64 = 1
+        // Bit 0 is the claim, and the upper bits count drops for this generation.
+        private let claimState = Atomic<UInt64>(0)
+        let finished: UInt = 4
         let published = Atomic<UInt>(0)
-        let flags: UInt
 
-        init() { flags = active | writing }
-
-        func withClaim(beforeClaim: () -> Void, beforeRelease: () -> Void, _ body: (UInt64) -> Void) {
-            let state = published.load(ordering: .sequentiallyConsistent)
+        func withClaim(
+            beforeClaim: () -> Void = {}, afterClaim: () -> Void = {}, beforeRelease: () -> Void = {},
+            _ body: (UInt64) -> Void
+        ) {
+            let state = claimState.load(ordering: .sequentiallyConsistent)
             if state & active == 0 {
+                let end = published.load(ordering: .sequentiallyConsistent)
                 beforeClaim()
-                let claimed = published.compareExchange(
-                    expected: state, desired: state | flags, ordering: .sequentiallyConsistent
-                ).exchanged
-                if claimed {
-                    body(droppedCallbacks.load(ordering: .sequentiallyConsistent))
-                    published.bitwiseAnd(~writing, ordering: .sequentiallyConsistent)
-                    beforeRelease()
-                    published.bitwiseAnd(~active, ordering: .sequentiallyConsistent)
+                let claim = claimState.compareExchange(
+                    expected: state, desired: state | active, ordering: .sequentiallyConsistent
+                )
+                if claim.exchanged {
+                    // A whole publication can intervene while the packed state goes idle to idle.
+                    if published.load(ordering: .sequentiallyConsistent) == end {
+                        afterClaim()
+                        body(claim.original >> 1)
+                        published.bitwiseOr(finished, ordering: .sequentiallyConsistent)
+                        beforeRelease()
+                        published.bitwiseAnd(~finished, ordering: .sequentiallyConsistent)
+                    } else {
+                        claimState.wrappingAdd(2, ordering: .sequentiallyConsistent)
+                    }
+                    claimState.bitwiseAnd(~active, ordering: .sequentiallyConsistent)
                     return
                 }
             }
-            droppedCallbacks.wrappingAdd(1, ordering: .sequentiallyConsistent)
+            claimState.wrappingAdd(2, ordering: .sequentiallyConsistent)
         }
 
         func snapshot() -> (end: UInt, trailingDrops: UInt64?) {
             let end = published.load(ordering: .sequentiallyConsistent)
-            let drops = droppedCallbacks.load(ordering: .sequentiallyConsistent)
-            // A trailing gap must follow any PCM already in flight. A queued block carries
-            // its own watermark for drops that precede it.
-            let stable = end & writing == 0 && published.load(ordering: .sequentiallyConsistent) == end
-            return (end, stable ? drops : nil)
+            let state = claimState.load(ordering: .sequentiallyConsistent)
+            // An active claim can still publish PCM unless it has marked publication finished.
+            let stable = (state & active == 0 || end & finished != 0)
+                && published.load(ordering: .sequentiallyConsistent) == end
+            return (end, stable ? state >> 1 : nil)
         }
     }
 }

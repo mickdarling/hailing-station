@@ -83,6 +83,39 @@ import Testing
         #expect(events(in: ring).isEmpty)
     }
 
+    @Test func overlapImmediatelyAfterClaimKeepsTheClaimedBlockBeforeTheGap() throws {
+        let ring = AmbientEchoTapRing()
+        let port = try AmbientEchoTapPort(ring)
+        defer { port.close(); port.retire() }
+        let buffer = try EchoTapFixture.buffer(frames: 3)
+
+        port.withRing(afterClaim: {
+            port.withRing { _ in Issue.record("An overlapping callback acquired the tap") }
+            #expect(events(in: ring).isEmpty)
+        }, {
+            $0.submit(buffer, timing: .init(AVAudioTime(hostTime: 10)))
+        })
+        port.withRing { $0.submit(buffer, timing: .init(AVAudioTime(hostTime: 30))) }
+        #expect(events(in: ring) == [.pcm(10), .gap(.overlappingCallback), .pcm(30)])
+        #expect(events(in: ring).isEmpty)
+    }
+
+    @Test func failedClaimsPreserveTheActiveBitAndReleasePreservesTheDropCount() {
+        let producer = AmbientEchoTapRing.Producer()
+        producer.withClaim(beforeClaim: {
+            producer.withClaim { drops in
+                #expect(drops == 0)
+                for _ in 0..<2 {
+                    producer.withClaim { _ in Issue.record("A drop released the active claim") }
+                }
+            }
+        }, { _ in
+            Issue.record("A compare-exchange succeeded with a stale drop count")
+        })
+        producer.withClaim { drops in #expect(drops == 3) }
+        #expect(producer.snapshot().trailingDrops == 3)
+    }
+
     @Test func staleCallbackDoesNotMarkGapOnBusyReplacementTap() throws {
         let stale = try AmbientEchoTapPort(AmbientEchoTapRing())
         stale.close()

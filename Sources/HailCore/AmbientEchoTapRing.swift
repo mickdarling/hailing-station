@@ -73,7 +73,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         maximumFrames = Self.maximumFrames
         slotBytes = maximumFrames * maximumChannels * MemoryLayout<UInt64>.size
         gapBits = overflow.rawValue | unsupportedBuffer.rawValue
-        cursorStep = (gapBits | producer.flags) + 1
+        cursorStep = (gapBits | producer.finished) + 1
         cursorMask = ~(cursorStep - 1)
         let byteCount = capacity * slotBytes
         pcm = storage.allocate(byteCount)
@@ -81,7 +81,7 @@ final class AmbientEchoTapRing: @unchecked Sendable {
         release = storage.release
         spans = .allocate(capacity: capacity)
         spans.initialize(repeating: nil, count: capacity)
-        assert(gapBits & producer.flags == 0 && cursorStep.nonzeroBitCount == 1)
+        assert(gapBits & producer.finished == 0 && cursorStep.nonzeroBitCount == 1)
     }
 
     deinit {
@@ -91,12 +91,13 @@ final class AmbientEchoTapRing: @unchecked Sendable {
     }
 
     func withProducer(
-        beforeClaim: () -> Void, beforeRelease: () -> Void, _ body: (borrowing AmbientEchoTapRing) -> Void
+        beforeClaim: () -> Void, afterClaim: () -> Void, beforeRelease: () -> Void,
+        _ body: (borrowing AmbientEchoTapRing) -> Void
     ) {
-        producer.withClaim(beforeClaim: beforeClaim, beforeRelease: beforeRelease, { drops in
+        producer.withClaim(beforeClaim: beforeClaim, afterClaim: afterClaim, beforeRelease: beforeRelease) { drops in
             dropsBeforeCallback = drops
             body(self)
-        })
+        }
     }
 
     func submit(_ buffer: AVAudioPCMBuffer, timing: Timing) {
