@@ -6,7 +6,7 @@ import Dispatch
 import Foundation
 import Synchronization
 
-/// One capture run. The queue owns the canceller, both ring drains, and the 10 ms delivery clock.
+/// One capture run. The pacing queue owns both ring drains and the 10 ms delivery clock.
 final class AmbientFrameEchoCapture: Sendable {
     static let format = EchoPCMFormat(sampleRate: 16_000, channels: 1)
     static let frameSamples = 160
@@ -94,15 +94,17 @@ final class AmbientFrameEchoCapture: Sendable {
     }
 
     private let run = RunState()
-    // Accessed only on queue, including construction and final reset of the processor.
+    private let worker: CancellerContext
+    // Accessed only on the pacing queue.
     private nonisolated(unsafe) var processor: Processor?
     private nonisolated(unsafe) var timer: (any DispatchSourceTimer)?
 
     init(clock: Clock, makeCanceller: @escaping @Sendable () -> any FrameEchoCanceller,
          automaticTicks: Bool = true, receive: @escaping @Sendable (Pending) -> Void) {
+        worker = CancellerContext(makeCanceller: makeCanceller)
         queue.async { [self] in
             guard run.isRunning else { return }
-            processor = Processor(clock: clock, canceller: makeCanceller(), run: run, receive: receive)
+            processor = Processor(clock: clock, worker: worker, queue: queue, run: run, receive: receive)
             if automaticTicks { startTimer() }
         }
     }
@@ -121,8 +123,8 @@ final class AmbientFrameEchoCapture: Sendable {
         queue.async { [self] in
             timer?.cancel()
             timer = nil
-            processor?.stop()
             processor = nil
+            worker.stop()
         }
     }
 
@@ -134,6 +136,12 @@ final class AmbientFrameEchoCapture: Sendable {
             finished.signal()
         }
         finished.wait()
+    }
+
+    /// Wait for already submitted canceller work and its completion during synthetic runs.
+    func settleForTesting() {
+        worker.queue.sync {}
+        queue.sync {}
     }
 
     private func tick() {
@@ -190,25 +198,111 @@ extension AmbientFrameEchoCapture {
         }
     }
 
-    private final class Processor {
+    private struct Submission: Sendable {
+        let reference: EchoPCMFrame
+        let capture: EchoPCMFrame
+        let slot: Pace.Slot
+        let ticket: Revocation
+    }
+
+    /// All calls, including construction, latency access, reset, and final release, stay on this queue.
+    private final class CancellerContext: Sendable {
+        typealias Result = (frame: EchoPCMFrame, diagnostics: EchoDiagnostics)
+
+        let queue = DispatchQueue(label: "HailCore.AmbientFrameEchoCanceller", qos: .userInitiated)
+        private let makeCanceller: @Sendable () -> any FrameEchoCanceller
+        private nonisolated(unsafe) var canceller: (any FrameEchoCanceller)?
+        private nonisolated(unsafe) var needsReset = false
+
+        init(makeCanceller: @escaping @Sendable () -> any FrameEchoCanceller) {
+            self.makeCanceller = makeCanceller
+        }
+
+        func configure(expectedLatency: Int64?, run: RunState, complete: @escaping @Sendable (Int64?) -> Void) {
+            queue.async { [self] in
+                guard run.isRunning else { return }
+                let canceller = canceller ?? makeCanceller()
+                self.canceller = canceller
+                guard run.isRunning else { return }
+                needsReset = true
+                if (try? canceller.configure(format: AmbientFrameEchoCapture.format)) != nil {
+                    let latency = canceller.outputLatencySamples
+                    if latency >= 0, expectedLatency == nil || expectedLatency == latency {
+                        complete(latency)
+                        return
+                    }
+                }
+                // AEC3 latches creation failures until explicitly reset.
+                resetIfNeeded()
+                complete(nil)
+            }
+        }
+
+        func submit(_ job: Submission, clock: Clock, complete: @escaping @Sendable (Result?) -> Void) {
+            queue.async { [self] in complete(process(job, clock: clock)) }
+        }
+
+        private func process(_ job: Submission, clock: Clock) -> Result? {
+            guard let canceller else { return nil }
+            do {
+                guard job.slot.isOpen(on: clock), job.ticket.isCurrent else { return nil }
+                try canceller.render(reference: job.reference)
+                guard job.slot.isOpen(on: clock), job.ticket.isCurrent else { return nil }
+                return try canceller.process(capture: job.capture)
+            } catch {
+                return nil
+            }
+        }
+
+        func reset() {
+            queue.async { [self] in resetIfNeeded() }
+        }
+
+        func stop() {
+            queue.async { [self] in
+                resetIfNeeded()
+                canceller = nil
+            }
+        }
+
+        private func resetIfNeeded() {
+            if needsReset { canceller?.reset(); needsReset = false }
+        }
+    }
+
+    // State is confined to the pacing queue. Worker callbacks only enqueue completions here.
+    private final class Processor: @unchecked Sendable {
+        private struct InFlight {
+            let slot: Pace.Slot
+            let due: Int64
+            let generation: UInt64
+        }
+
+        private static let configureRetryNanoseconds: UInt64 = 100_000_000
         private let clock: Clock
-        private let canceller: any FrameEchoCanceller
+        private let worker: CancellerContext
+        private let queue: DispatchQueue
         private let run: RunState
         private let receive: @Sendable (Pending) -> Void
         private var input: Input?
         private var pace: Pace?
-        private var latency: Int64 = 0
-        private var hasConfiguredLatency = false
+        private var deliveryOffset: Int64?
+        private var latency: Int64?
         private var firstSubmission: Int64?
-        private var configured = false
+        private var configuredLatency: Int64?
+        private var nextConfigure: UInt64 = 0
+        private var generation: UInt64 = 0
+        private var busy = false
+        private var workerNeedsReset = false
+        private var inFlight: InFlight?
 
-        init(clock: Clock, canceller: any FrameEchoCanceller, run: RunState,
+        init(clock: Clock, worker: CancellerContext, queue: DispatchQueue, run: RunState,
              receive: @escaping @Sendable (Pending) -> Void) {
             self.clock = clock
-            self.canceller = canceller
+            self.worker = worker
+            self.queue = queue
             self.run = run
             self.receive = receive
-            configure()
         }
 
         func bind(_ binding: Binding, drainer: AmbientEchoReferenceFeed.Drainer) {
@@ -220,109 +314,131 @@ extension AmbientFrameEchoCapture {
             if pace == nil, let now = clock.now { pace = Pace(now: now) }
         }
 
-        func stop() {
-            input?.validation.invalidate()
-            canceller.reset()
-        }
-
         func tick() {
-            guard let input, let now = clock.now else { return }
-            if !hasConfiguredLatency, pace?.isDue(at: now) == true { configure() }
-            let slot = hasConfiguredLatency ? pace?.take(at: now) : nil
+            guard let input, let now = clock.now, run.isRunning else { return }
+            if pace == nil { pace = Pace(now: now) }
+            expireSubmission(at: now, input: input)
+            let slot = pace?.take(at: now)
             if let slot, slot.missed > 0 { input.breakContinuity(); resetAdaptation() }
             if input.poll(clock) { resetAdaptation() }
-            guard let slot else { return }
-            if !configured { configure() }
-            receive(process(slot, input: input))
+            guard run.isRunning else { return }
+            if let slot { deliver(slot, input: input) }
+            if run.isRunning, !busy, configuredLatency == nil, now >= nextConfigure,
+               let stamp = input.configurationStamp {
+                configure(at: now, stamp: stamp)
+            }
         }
 
-        private func process(_ slot: Pace.Slot, input: Input) -> Pending {
-            let due = slot.sample - latency
-            guard slot.isOpen(on: clock) else { return interrupted(slot, due: due, input: input) }
-            guard configured, let mic = input.takeMicrophone(at: slot.sourceTime) else {
-                if firstSubmission != nil { input.breakContinuity() }
-                resetAdaptation()
-                return unavailable(slot, due: due)
+        private func deliver(_ slot: Pace.Slot, input: Input) {
+            // Once delivery starts its sample origin cannot move, even if configuration is still pending.
+            let offset = deliveryOffset ?? configuredLatency ?? 0
+            deliveryOffset = offset
+            let due = slot.sample - offset
+            let mic = input.takeMicrophone(at: slot.sourceTime)
+            guard !busy, let configuredLatency, let mic else {
+                if firstSubmission != nil { input.breakContinuity(); resetAdaptation() }
+                receive(unavailable(slot, due: due))
+                return
             }
             let ticket = input.validation.ticket(mic.stamp)
-            guard ticket.isCurrent, let pair = input.pair(mic, sample: slot.sample), ticket.isCurrent else {
-                if firstSubmission != nil { input.breakContinuity() }
-                resetAdaptation()
-                return unavailable(slot, due: due)
+            let (sample, overflow) = due.addingReportingOverflow(configuredLatency)
+            guard !overflow, ticket.isCurrent, let pair = input.pair(mic, sample: sample), ticket.isCurrent else {
+                if firstSubmission != nil { input.breakContinuity(); resetAdaptation() }
+                receive(unavailable(slot, due: due))
+                return
             }
-            do {
-                guard slot.isOpen(on: clock) else { return interrupted(slot, due: due, input: input) }
-                try canceller.render(reference: pair.reference)
-                guard ticket.isCurrent, slot.isOpen(on: clock) else {
-                    return interrupted(slot, due: due, input: input)
-                }
-                let result = try canceller.process(capture: pair.capture)
-                guard ticket.isCurrent, slot.isOpen(on: clock) else {
-                    return interrupted(slot, due: due, input: input)
-                }
-                return checkedResult(result, slot: slot, due: due, ticket: ticket)
-            } catch {
-                return interrupted(slot, due: due, input: input)
+            latency = configuredLatency
+            busy = true
+            inFlight = InFlight(slot: slot, due: due, generation: generation)
+            let job = Submission(reference: pair.reference, capture: pair.capture, slot: slot, ticket: ticket)
+            worker.submit(job, clock: clock) { [weak self] result in
+                guard let self else { return }
+                queue.async { [self] in completeSubmission(job, result: result) }
             }
+        }
+
+        private func expireSubmission(at now: UInt64, input: Input) {
+            guard let flight = inFlight, now >= flight.slot.expires else { return }
+            inFlight = nil
+            receive(interrupted(flight, input: input))
+        }
+
+        private func completeSubmission(_ job: Submission, result: CancellerContext.Result?) {
+            busy = false
+            guard let input, let flight = inFlight, run.isRunning else { return }
+            inFlight = nil
+            guard let result, flight.generation == generation, job.slot.isOpen(on: clock), job.ticket.isCurrent
+            else {
+                if run.isRunning { receive(interrupted(flight, input: input)) }
+                return
+            }
+            receive(checkedResult(result, flight: flight, job: job))
         }
 
         private func checkedResult(
-            _ result: (frame: EchoPCMFrame, diagnostics: EchoDiagnostics), slot: Pace.Slot, due: Int64,
-            ticket: Revocation
+            _ result: CancellerContext.Result, flight: InFlight, job: Submission
         ) -> Pending {
-            if firstSubmission == nil { firstSubmission = slot.sample }
-            guard result.frame.startSample == due, result.frame.format == AmbientFrameEchoCapture.format,
+            if firstSubmission == nil { firstSubmission = job.capture.startSample }
+            guard result.frame.startSample == flight.due, result.frame.format == AmbientFrameEchoCapture.format,
                   result.frame.samples.count == AmbientFrameEchoCapture.frameSamples else {
-                ticket.validation.invalidate()
+                job.ticket.validation.invalidate()
                 resetAdaptation()
-                return unavailable(slot, due: due)
+                return unavailable(flight.slot, due: flight.due)
             }
-            guard let firstSubmission, due >= firstSubmission, !result.diagnostics.requiresMasking else {
+            guard let firstSubmission, flight.due >= firstSubmission, !result.diagnostics.requiresMasking else {
                 let diagnostics = result.diagnostics.requiresMasking
                     ? result.diagnostics : EchoDiagnostics(state: .outputUnavailable)
-                return unavailable(slot, due: due, diagnostics: diagnostics)
+                return unavailable(flight.slot, due: flight.due, diagnostics: diagnostics)
             }
-            let delivery = Delivery(startSample: due, outputLatencySamples: latency, missedSlots: slot.missed,
-                                    revocation: ticket)
+            let delivery = Delivery(startSample: flight.due, outputLatencySamples: latency ?? 0,
+                                    missedSlots: flight.slot.missed, revocation: job.ticket)
             return Pending(candidate: result.frame, delivery: delivery, diagnostics: result.diagnostics)
         }
 
-        private func interrupted(_ slot: Pace.Slot, due: Int64, input: Input) -> Pending {
-            input.breakContinuity()
-            resetAdaptation()
-            return unavailable(slot, due: due)
+        private func interrupted(_ flight: InFlight, input: Input) -> Pending {
+            if flight.generation == generation {
+                input.breakContinuity()
+                resetAdaptation()
+            }
+            return unavailable(flight.slot, due: flight.due)
         }
 
         private func unavailable(
             _ slot: Pace.Slot, due: Int64, diagnostics: EchoDiagnostics = EchoDiagnostics(state: .outputUnavailable)
         ) -> Pending {
-            let delivery = Delivery(startSample: due, outputLatencySamples: latency, missedSlots: slot.missed,
-                                    revocation: nil)
+            let delivery = Delivery(startSample: due, outputLatencySamples: latency ?? configuredLatency ?? 0,
+                                    missedSlots: slot.missed, revocation: nil)
             return Pending(candidate: nil, delivery: delivery, diagnostics: diagnostics)
         }
 
-        private func configure() {
-            guard (try? canceller.configure(format: AmbientFrameEchoCapture.format)) != nil else { return }
-            let negotiatedLatency = canceller.outputLatencySamples
-            guard negotiatedLatency >= 0 else { return }
-            if hasConfiguredLatency, negotiatedLatency != latency {
-                canceller.reset()
-                return
+        private func configure(at now: UInt64, stamp: AmbientEchoReferenceFeed.Stamp) {
+            busy = true
+            workerNeedsReset = true
+            let requested = generation
+            let (retry, overflow) = now.addingReportingOverflow(Self.configureRetryNanoseconds)
+            nextConfigure = overflow ? .max : retry
+            worker.configure(expectedLatency: latency, run: run) { [weak self] negotiated in
+                guard let self else { return }
+                queue.async { [self] in
+                    busy = false
+                    if run.isRunning, requested == generation, input?.configurationStamp == stamp {
+                        configuredLatency = negotiated
+                    }
+                }
             }
-            latency = negotiatedLatency
-            hasConfiguredLatency = true
-            configured = true
         }
 
         private func resetAdaptation() {
-            if configured { canceller.reset() }
-            configured = false
+            if workerNeedsReset { worker.reset(); workerNeedsReset = false }
+            generation &+= 1
+            configuredLatency = nil
             firstSubmission = nil
+            nextConfigure = 0
         }
     }
 
     private struct Pace {
-        struct Slot {
+        struct Slot: Sendable {
             let sample: Int64
             let sourceTime: UInt64
             let expires: UInt64
@@ -395,16 +511,25 @@ extension AmbientFrameEchoCapture {
             playoutTimes.removeAll(keepingCapacity: true)
         }
 
+        var configurationStamp: AmbientEchoReferenceFeed.Stamp? {
+            let stamp = binding.feed.stamp
+            return isQualified(stamp) ? stamp : nil
+        }
+
+        private func isQualified(_ stamp: AmbientEchoReferenceFeed.Stamp) -> Bool {
+            guard stamp.route == 1, !binding.feed.isRetired, binding.route?.isValid == true,
+                  let timing = binding.timing, timing.route === binding.route,
+                  timing.replyEngine == binding.captureEngine, stamp.admission != nil else { return false }
+            return timing.uncertaintyNanoseconds <= Self.alignmentTolerance - Self.alignmentReserve
+        }
+
         func poll(_ clock: Clock) -> Bool {
             let stamp = binding.feed.stamp
             let changed = previousStamp != stamp
             if changed { breakContinuity(); previousStamp = stamp }
             let mic = read(.microphone)
             let played = read(.render)
-            guard !binding.feed.isRetired, binding.route?.isValid == true,
-                  let timing = binding.timing, timing.route === binding.route,
-                  timing.replyEngine == binding.captureEngine, stamp.admission != nil,
-                  timing.uncertaintyNanoseconds <= Self.alignmentTolerance - Self.alignmentReserve else {
+            guard isQualified(stamp) else {
                 if !changed, microphone.hasAnchor || render.hasAnchor { breakContinuity() }
                 return true
             }
