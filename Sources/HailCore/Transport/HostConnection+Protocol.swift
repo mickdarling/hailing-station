@@ -50,13 +50,13 @@ extension HostConnection {
     private func receiveModeSnapshot(on opened: any WebSocketTransport, version: Int, token: UInt64) async throws {
         let duckData = try await opened.receive()
         guard isCurrent(token), wantsConnection else { throw CancellationError() }
-        let duck = try decodeModeSnapshotFrame(duckData, version: version)
+        let duck = try decodeModeSnapshotFrame(duckData, version: version, allowsExpiry: false)
         guard case .control(.duckMode) = duck.payload else {
             throw HostConnectionFailure.malformed("expected duck mode snapshot")
         }
         let mediaData = try await opened.receive()
         guard isCurrent(token), wantsConnection else { throw CancellationError() }
-        let media = try decodeModeSnapshotFrame(mediaData, version: version)
+        let media = try decodeModeSnapshotFrame(mediaData, version: version, allowsExpiry: true)
         guard case .control(.mediaMode) = media.payload else {
             throw HostConnectionFailure.malformed("expected media mode snapshot")
         }
@@ -70,8 +70,12 @@ extension HostConnection {
         }
     }
 
-    private func decodeModeSnapshotFrame(_ data: Data, version: Int) throws -> Frame {
-        guard let frame = try? FrameCoding.decode(data), frame.version == version else {
+    private func decodeModeSnapshotFrame(_ data: Data, version: Int, allowsExpiry: Bool) throws -> Frame {
+        // Inspect wire keys because the shared live decoder treats explicit nulls as absent.
+        guard let frame = try? FrameCoding.decode(data), frame.version == version,
+              let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = envelope["payload"] as? [String: Any],
+              payload["reason"] == nil, allowsExpiry || payload["expires"] == nil else {
             throw HostConnectionFailure.malformed("invalid mode snapshot frame")
         }
         return frame
