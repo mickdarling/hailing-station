@@ -1,6 +1,7 @@
 #if os(macOS)
 import AudioToolbox
 import Dispatch
+import Foundation
 import Synchronization
 import Testing
 @testable import HailCore
@@ -20,9 +21,13 @@ import Testing
         #expect(route.takeSpeakerQualification() == nil)
         let invocation = try #require(listener)
         let revokedOnNotifier = Atomic(false)
-        #expect(invocation.returnsOnNotifyingThread {
+        let returned = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            guard invocation.invoke() else { return }
             revokedOnNotifier.store(!pair.delivery.allowsPCM, ordering: .sequentiallyConsistent)
-        })
+            returned.signal()
+        }
+        #expect(returned.wait(timeout: .now() + .seconds(3)) == .success)
         let revoked = revokedOnNotifier.load(ordering: .sequentiallyConsistent)
         #expect(revoked)
         #expect(route.output == .unknown)
@@ -153,10 +158,10 @@ private struct CurrentDeviceInvocation: Sendable {
     let callback: AudioUnitPropertyListenerProc
     let key: Int
 
-    func returnsOnNotifyingThread(after: @escaping @Sendable () -> Void = {}) -> Bool {
+    func returnsOnNotifyingThread() -> Bool {
         let returned = DispatchSemaphore(value: 0)
         startEchoTapTestThread {
-            if invoke() { after(); returned.signal() }
+            if invoke() { returned.signal() }
         }
         return returned.wait(timeout: .now() + .seconds(3)) == .success
     }

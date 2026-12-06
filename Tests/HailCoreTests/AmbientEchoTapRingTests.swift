@@ -180,15 +180,17 @@ private final class StorageAudit: Sendable {
 }
 
 extension AmbientEchoTapRingTests {
-    @Test func aSlotStaysPinnedBetweenPlaneCopiesEvenWithACompetingDrain() async throws {
+    @MainActor
+    @Test func aSlotStaysPinnedBetweenPlaneCopiesEvenWithACompetingDrain() throws {
         let copying = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let firstCopy = Atomic(true)
+        let resumed = Atomic(false)
         var storage = AmbientEchoTapRing.Storage.live
         storage.duringDrainCopy = {
             guard firstCopy.exchange(false, ordering: .relaxed) else { return }
             copying.signal()
-            #expect(resume.wait(timeout: .now() + .seconds(60)) == .success)
+            resumed.store(resume.wait(timeout: .now() + .seconds(5)) == .success, ordering: .relaxed)
         }
         let ring = AmbientEchoTapRing(storage: storage)
         let original = try EchoTapFixture.buffer(frames: 3, channels: 2)
@@ -204,14 +206,17 @@ extension AmbientEchoTapRingTests {
             finished.signal()
         }
         defer { resume.signal() }
-        try #require(await observed(copying))
+        // Keep the controller on the main thread until it releases the native drainer.
+        try #require(copying.wait(timeout: .now() + .seconds(5)) == .success)
         let competing = ring.drain { _ in Issue.record("A second drain entered during the PCM copy") }
         #expect(competing == nil)
         ring.submit(replacement, timing: timing)
         #expect(ring.publication.cursor == full.cursor)
         #expect(ring.publication.faults == full.faults + 1)
         resume.signal()
-        try #require(await observed(finished))
+        try #require(finished.wait(timeout: .now() + .seconds(5)) == .success)
+        let didResume = resumed.load(ordering: .relaxed)
+        #expect(didResume)
         let first = events.withLock { $0.first }
         guard case .block(let block) = first else { Issue.record("The first retained block was lost"); return }
         #expect(block.pcm == EchoTapFixture.planes(original))
@@ -240,7 +245,7 @@ extension AmbientEchoTapRingTests {
         let entered = DispatchSemaphore(value: 0)
         let resume = DispatchSemaphore(value: 0)
         let returned = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             port.withStampedRing { _, stamp in
                 #expect(stamp?.admission == 0)
                 entered.signal()

@@ -195,7 +195,7 @@ extension AmbientEchoReferenceCaptureTests {
         #expect(feed.isRetired && capture.inputEngineState == .stopped)
     }
 
-    @Test func automaticFrameOwnerObservesTheGapAndPermanentlyRevokesTheHeldPair() throws {
+    @Test func automaticFrameOwnerObservesTheGapAndPermanentlyRevokesTheHeldPair() async throws {
         let fixture = EchoTapFixture()
         let probe = FrameProbe()
         let clock = VirtualFrameClock()
@@ -214,12 +214,12 @@ extension AmbientEchoReferenceCaptureTests {
         }
         let stream = try capture.start()
         defer { capture.stop(); withExtendedLifetime(stream) {} }
-        try #require(anchored.wait(timeout: .now() + .seconds(5)) == .success)
+        try #require(await anchored.waitOnEchoTestThread())
         let taps = try #require(fixture.referenceTaps)
         try seedFrameTaps(taps)
         for tick in UInt64(25)...26 {
             clock.set(tick: tick)
-            try #require(received.wait(timeout: .now() + .seconds(5)) == .success)
+            try #require(await received.waitOnEchoTestThread())
         }
         let held = try #require(probe.pending.last)
         try #require(held.delivery.allowsPCM && probe.captures.count == 1)
@@ -230,7 +230,7 @@ extension AmbientEchoReferenceCaptureTests {
 
         for tick in UInt64(27)...28 {
             clock.set(tick: tick)
-            try #require(received.wait(timeout: .now() + .seconds(5)) == .success)
+            try #require(await received.waitOnEchoTestThread())
             #expect(!held.delivery.allowsPCM)
             #expect(probe.pending.last?.release().frame.samples == Array(repeating: 0, count: 160))
         }
@@ -287,6 +287,7 @@ extension AmbientEchoReferenceCaptureTests {
         tap(source, AVAudioTime(hostTime: 1, sampleTime: -3, atRate: 44_100))
         let after = ContinuousClock.now
         source.floatChannelData?[0][0] = 0
+        capture.stop() // Close the stream so missing PCM fails the requirement immediately.
         var iterator = stream.makeAsyncIterator()
         let received = try #require(await iterator.next())
         #expect(EchoTapFixture.planes(received.pcmBuffer) == EchoTapFixture.planes(original.pcmBuffer))
@@ -300,6 +301,16 @@ extension AmbientEchoReferenceCaptureTests {
 
     @Test(arguments: [true, false])
     func carry8And9PrequalificationIngressAndSampleTimeCannotBePaired(earlyEntry: Bool) throws {
+        let rejected = try qualificationProbe(earlyEntry: earlyEntry, qualified: false)
+        #expect(rejected.pending.count == 2 && rejected.captures.isEmpty)
+        #expect(rejected.references.isEmpty && rejected.pending.allSatisfy { !$0.delivery.allowsPCM })
+
+        let control = try qualificationProbe(earlyEntry: earlyEntry, qualified: true)
+        #expect(control.pending.count == 2)
+        #expect(control.references.map(\.startSample) == [160] && control.captures.map(\.startSample) == [160])
+    }
+
+    private func qualificationProbe(earlyEntry: Bool, qualified: Bool) throws -> FrameProbe {
         let feed = AmbientEchoReferenceFeed()
         let clock = VirtualFrameClock()
         let admission = AudioCaptureAdmission()
@@ -310,14 +321,15 @@ extension AmbientEchoReferenceCaptureTests {
         let token = try #require(route.takeSpeakerQualification())
         let pcm = try EchoTapFixture.buffer(frames: 4_096)
         let origin = ClockOrigin.at(0)
-        let first = earlyEntry ? origin + 5_000_000 : origin - 5_000_000
+        let unqualifiedEntry = earlyEntry && !qualified
+        let first = earlyEntry || qualified ? origin + 5_000_000 : origin - 5_000_000
         defer { mic.close(); render.close(); mic.retire(); render.retire() }
 
-        if !earlyEntry { _ = feed.qualify(at: clock.input) }
+        if !unqualifiedEntry { _ = feed.qualify(at: clock.input) }
         mic.withStampedRing(beforeClaim: {
-            if earlyEntry { _ = feed.qualify(at: clock.input) }
+            if unqualifiedEntry { _ = feed.qualify(at: clock.input) }
         }, { ring, stamp in
-            #expect(stamp?.route == (earlyEntry ? 0 : 1))
+            #expect(stamp?.route == (unqualifiedEntry ? 0 : 1))
             let time = AVAudioTime(hostTime: first, sampleTime: -4_096, atRate: 48_000)
             ring.submit(pcm, timing: .init(time), stamp: stamp)
         })
@@ -335,12 +347,21 @@ extension AmbientEchoReferenceCaptureTests {
         )
         owner.bind(.init(feed: feed, captureEngine: ObjectIdentifier(feed), route: token,
                              qualifiedAt: origin, timing: timing))
+        try driveQualificationProbe(owner, clock: clock, probe: probe)
+        return probe
+    }
+
+    private func driveQualificationProbe(
+        _ owner: AmbientFrameEchoCapture, clock: VirtualFrameClock, probe: FrameProbe
+    ) throws {
         owner.tickForTesting()
+        owner.settleForTesting()
+        try #require(probe.configureAttempts == 1)
         for tick in UInt64(25)...26 {
             clock.set(tick: tick)
             owner.tickForTesting()
+            owner.settleForTesting()
         }
-        #expect(probe.pending.count == 2 && probe.captures.isEmpty)
     }
 
     private func push(_ pcm: AVAudioPCMBuffer, through port: AmbientEchoTapPort, host: UInt64, position: Int64) {
