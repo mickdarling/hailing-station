@@ -102,15 +102,17 @@ struct PowerStationModeTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
         let events = PowerSamplingEvents(sampler: sampler)
-        let deadline = clock.instant + .seconds(60)
         let off = DuckModeStatus(on: false)
         let host = "selected"
+        let binding = AmbientAudioBinding(hostID: host, targetID: "synthetic", connectionGeneration: UUID(),
+                                          selection: 0)
+        let expiry = PowerMediaExpiry.Deadline(binding: binding, instant: clock.instant + .seconds(60))
         var privacyLocal = [host: PrivacySwitchLocal(listeningStopped: true)]
         let initial = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
                                             privacy: (off, privacyLocal[host]?.request),
-                                            mediaOn: true, mediaDeadline: deadline)
+                                            mediaOn: true, mediaExpiry: expiry)
         let update = events.observeMode(initial.mode, expiration: initial.privacyExpiration)
-        #expect(initial.mediaDeadline == deadline)
+        #expect(initial.mediaExpiry == expiry)
         #expect(update.expiration == .unchanged)
         try await update.sample?.value
 
@@ -119,9 +121,9 @@ struct PowerStationModeTests {
             clock.advance(1)
             let reading = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
                                                 privacy: (off, privacyLocal[host]?.request),
-                                                mediaOn: true, mediaDeadline: deadline)
+                                                mediaOn: true, mediaExpiry: expiry)
             let unchanged = events.observeMode(reading.mode, expiration: reading.privacyExpiration)
-            #expect(reading.mediaDeadline == deadline)
+            #expect(reading.mediaExpiry == expiry)
             #expect(unchanged.sample == nil)
             #expect(unchanged.expiration == .unchanged)
         }

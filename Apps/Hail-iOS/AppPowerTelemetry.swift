@@ -7,6 +7,12 @@ import UIKit
 /// Owned for the lifetime of the iPhone/iPad app process; station windows only supply mode inputs.
 @MainActor
 final class AppPowerTelemetry: NSObject {
+    private struct ModeReading {
+        let mode: PowerMode
+        let privacyExpiration: Date?
+        let mediaExpiries: [PowerMediaExpiry.Deadline]
+    }
+
     static let shared: AppPowerTelemetry? = {
         guard !ProcessInfo.processInfo.isiOSAppOnMac else { return nil }
         let directory = URL.applicationSupportDirectory.appendingPathComponent("PowerTelemetry", isDirectory: true)
@@ -20,7 +26,7 @@ final class AppPowerTelemetry: NSObject {
     private let sources = StationPowerSources()
     private var periodicTask: Task<Void, Never>?
     private var privacyTimer: (deadline: Date, task: Task<Void, Never>)?
-    private var mediaTimer: (deadline: ContinuousClock.Instant, task: Task<Void, Never>)?
+    private let mediaTimer = PowerMediaExpiry()
 
     private init(directory: URL) {
         let store = PowerTelemetryStore(directory: directory)
@@ -80,29 +86,18 @@ final class AppPowerTelemetry: NSObject {
         recordMode(currentModes(at: .now))
     }
 
-    private func currentModes(at now: Date) -> (mode: PowerMode, privacyExpiration: Date?) {
+    private func currentModes(at now: Date) -> ModeReading {
         let instant = ContinuousClock.now
         let readings = sources.stations.values.map { $0.read(at: now, instant: instant) }
-        armMediaTimer(readings.compactMap(\.mediaDeadline).min())
-        return (PowerSamplingEvents.processMode(stationModes: readings.map(\.mode)),
-                readings.compactMap(\.privacyExpiration).min())
-    }
-
-    private func armMediaTimer(_ deadline: ContinuousClock.Instant?) {
-        guard deadline != mediaTimer?.deadline else { return }
-        mediaTimer?.task.cancel()
-        mediaTimer = deadline.map { expiration in
-            let task = Task { [weak self] in
-                do {
-                    try await Task.sleep(until: expiration, clock: .continuous)
-                    try Task.checkCancellation()
-                    guard let self else { return }
-                    self.mediaTimer = nil
-                    self.recordMode(self.currentModes(at: .now))
-                } catch {}
-            }
-            return (expiration, task)
+        let expiries = readings.compactMap(\.mediaExpiry)
+        mediaTimer.update(expiries, at: instant) { [weak self] expired in
+            guard let self else { return }
+            let reading = self.currentModes(at: .now)
+            // The connection can change before its observation task runs.
+            if reading.mediaExpiries.contains(expired) { self.recordMode(reading) }
         }
+        return ModeReading(mode: PowerSamplingEvents.processMode(stationModes: readings.map(\.mode)),
+                           privacyExpiration: readings.compactMap(\.privacyExpiration).min(), mediaExpiries: expiries)
     }
 
     private func observeModes() {
@@ -116,7 +111,7 @@ final class AppPowerTelemetry: NSObject {
         recordMode(reading)
     }
 
-    private func recordMode(_ reading: (mode: PowerMode, privacyExpiration: Date?)) {
+    private func recordMode(_ reading: ModeReading) {
         let update = events.observeMode(reading.mode, expiration: reading.privacyExpiration,
                                         scheduledExpiration: privacyTimer?.deadline)
         guard case .replace(let deadline) = update.expiration else { return }

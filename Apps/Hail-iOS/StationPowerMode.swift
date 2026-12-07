@@ -7,40 +7,56 @@ struct StationPowerMode {
     struct Reading {
         let mode: PowerMode
         let privacyExpiration: Date?
-        let mediaDeadline: ContinuousClock.Instant?
+        let mediaExpiry: PowerMediaExpiry.Deadline?
+    }
+
+    struct Listening {
+        let ambientOn: Bool
+        let binding: AmbientAudioBinding?
+        let recoveryPending: Bool
     }
 
     weak var connections: HostConnectionStore?
     let selectedHost: @MainActor () -> HostEndpoint.Identifier?
 
-    static func canUseAmbientNotices(
+    private static func canUseAmbientNotices(
         for binding: AmbientAudioBinding?, snapshot: HostConnectionSnapshot?, recoveryPending: Bool
     ) -> Bool {
         guard let binding, let snapshot else { return false }
         // Recovery owns Privacy reassertion without creating a local switch request.
-        return snapshot.state == .ready && snapshot.connectionGeneration == binding.connectionGeneration
+        return snapshot.state == .ready && snapshot.id == binding.hostID
+            && snapshot.connectionGeneration == binding.connectionGeneration
             && !recoveryPending
     }
 
     /// Both classification and timer scheduling use the same receipt-time deadline.
     static func read(
         at now: Date, instant: ContinuousClock.Instant, in connections: HostConnectionStore,
-        host: HostEndpoint.Identifier, listening: (ambientOn: Bool, ready: Bool)
+        host: HostEndpoint.Identifier, listening: Listening
     ) -> Reading {
+        let snapshot = connections.snapshots[host]
+        let ready = listening.ambientOn ? canUseAmbientNotices(
+            for: listening.binding, snapshot: snapshot, recoveryPending: listening.recoveryPending
+        ) : snapshot?.state == .ready
+        let mediaBinding = listening.ambientOn && ready ? listening.binding : nil
         // Reading the status also tracks every notice, including an identical refresh.
-        let status = listening.ambientOn ? connections.mediaMode[host] : nil
-        let deadline = listening.ambientOn ? connections.mediaDeadline(for: host) : nil
-        let mediaOn = deadline.map { instant < $0 } ?? (status?.on == true)
+        let status = mediaBinding.flatMap { connections.mediaMode[$0.hostID] }
+        let expiry = mediaBinding.flatMap { binding in
+            connections.mediaDeadline(for: binding.hostID).map {
+                PowerMediaExpiry.Deadline(binding: binding, instant: $0)
+            }
+        }
+        let mediaOn = expiry.map { instant < $0.instant } ?? (status?.on == true)
         return read(
-            at: now, ambientOn: listening.ambientOn, ready: listening.ready,
+            at: now, ambientOn: listening.ambientOn, ready: ready,
             privacy: (connections.duckMode[host], connections.privacyLocal[host]?.request),
-            mediaOn: mediaOn, mediaDeadline: mediaOn ? deadline : nil
+            mediaOn: mediaOn, mediaExpiry: expiry
         )
     }
 
     static func read(
         at now: Date, ambientOn: Bool, ready: Bool, privacy: (notice: DuckModeStatus?, request: PrivacyRequest?),
-        mediaOn: Bool, mediaDeadline: ContinuousClock.Instant? = nil
+        mediaOn: Bool, mediaExpiry: PowerMediaExpiry.Deadline? = nil
     ) -> Reading {
         // The station switch can stop showing a request while the store still awaits the host's notice.
         let confirmedOff = ready && privacy.request == nil && privacy.notice?.on == false
@@ -51,7 +67,7 @@ struct StationPowerMode {
         case (true, true, false): .ambientOn
         }
         return Reading(mode: mode, privacyExpiration: privacy.notice?.expires.flatMap { $0 > now ? $0 : nil },
-                       mediaDeadline: mediaDeadline)
+                       mediaExpiry: mediaExpiry)
     }
 }
 

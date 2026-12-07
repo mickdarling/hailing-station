@@ -27,12 +27,16 @@ struct PowerStationModeSnapshotTests {
             #expect(connection.local == nil)
             let reading = connection.read()
             #expect(reading.mode == .media)
-            #expect(reading.mediaDeadline == connection.clock.now() + .seconds(60))
+            #expect(reading.mediaExpiry?.instant == connection.clock.now() + .seconds(60))
 
             connection.clock.advance(by: .seconds(60))
             #expect(connection.media == MediaModeStatus(on: false))
             #expect(connection.read(at: expiry).mode == .ambientOn)
-            #expect(connection.read(at: expiry).mediaDeadline == nil)
+            let timer = PowerMediaExpiry()
+            timer.update(connection.read(at: expiry).mediaExpiry.map { [$0] } ?? [], at: connection.clock.now()) { _ in
+                Issue.record("An already expired snapshot rearmed the timer")
+            }
+            #expect(timer.armed == nil)
         }
     }
 

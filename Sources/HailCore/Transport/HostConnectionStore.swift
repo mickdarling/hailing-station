@@ -202,6 +202,7 @@ extension HostConnectionStore {
         } ?? connector
         let token = UUID()
         tokens[endpoint.id] = token
+        mediaDeadlines[endpoint.id] = nil
         snapshots[endpoint.id] = HostConnectionSnapshot(endpoint: endpoint)
         if !order.contains(endpoint.id) { order.append(endpoint.id) }
         let connection = await makeConnection(endpoint, connector: connectionConnector, token: token)
@@ -371,7 +372,8 @@ extension HostConnectionStore {
     private func receive(_ snapshot: HostConnectionSnapshot, token: UUID) {
         guard tokens[snapshot.id] == token else { return }
         let old = snapshots[snapshot.id]
-        if snapshot.state != .ready || old?.connectionGeneration != snapshot.connectionGeneration {
+        let generationChanged = old?.connectionGeneration != snapshot.connectionGeneration
+        if snapshot.state != .ready || generationChanged {
             revokeProactiveSpeech(snapshot.id)
         }
         retireUnavailableProactiveTargets(snapshot)
@@ -386,9 +388,10 @@ extension HostConnectionStore {
         let previous = old?.state
         withLivePrivacy(for: snapshot.id) { ambientController?.reconnect.receive(snapshot, previous: old, store: self) }
         if snapshot.state != .ready { selectedTargets[snapshot.id] = nil; selectionRequests[snapshot.id] = nil }
-        if snapshot.state != .ready || snapshots[snapshot.id]?.connectionGeneration != snapshot.connectionGeneration {
+        if snapshot.state != .ready || generationChanged {
             conversation.forgetHeardTurns(snapshot.id)
         }
+        if generationChanged { mediaDeadlines[snapshot.id] = nil }
         snapshots[snapshot.id] = snapshot
         for card in sessionUpdateDisplay.ready(snapshot) { conversation.noteSessionUpdate(card) }
         recordDiagnostics(from: previous, to: snapshot.state)

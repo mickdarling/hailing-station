@@ -25,33 +25,23 @@ extension PowerStationModeSnapshotTests {
             let events = PowerSamplingEvents(sampler: sampler)
             let privateMode = connection.read(at: clock.date)
             #expect(privateMode.mode == .privacy)
-            #expect(privateMode.mediaDeadline == deadline)
+            #expect(privateMode.mediaExpiry?.instant == deadline)
             try await events.observeMode(privateMode.mode).sample?.value
 
             try await setDuckMode(on: false, for: connection)
             let initial = connection.read(at: clock.date)
             #expect(initial.mode == .media)
-            #expect(initial.mediaDeadline == deadline)
+            let expiry = try #require(initial.mediaExpiry)
+            #expect(expiry.instant == deadline)
             try await events.observeMode(initial.mode).sample?.value
 
-            connection.clock.advance(by: .seconds(59))
-            clock.date.addTimeInterval(59)
-            let before = connection.read(at: clock.date)
-            #expect(before.mode == .media)
-            #expect(before.mediaDeadline == deadline)
-            #expect(events.observeMode(before.mode).sample == nil)
-
-            connection.clock.advance(by: .seconds(1))
-            clock.date.addTimeInterval(1)
+            try await expectTimerWake(expiry, connection: connection, wall: clock, events: events)
             #expect(connection.media == (fromSnapshot ? MediaModeStatus(on: false) : timedMediaStatus))
             let expired = connection.read(at: clock.date)
             #expect(expired.mode == .ambientOn)
-            #expect(expired.mediaDeadline == nil)
-            try await events.observeMode(expired.mode).sample?.value
 
             try await setDuckMode(on: true, for: connection)
             #expect(connection.read(at: clock.date).mode == .privacy)
-            #expect(connection.read(at: clock.date).mediaDeadline == nil)
             try await events.observeMode(connection.read(at: clock.date).mode).sample?.value
             try await expectMediaTransition(in: fixture, at: clock.date)
         }
@@ -84,7 +74,7 @@ extension PowerStationModeSnapshotTests {
             let refreshed = firstDeadline - .milliseconds(wallStep)
             #expect(invalidated.withLock { $0 })
             #expect(connection.store.mediaDeadline(for: connection.host) == refreshed)
-            #expect(connection.read().mediaDeadline == refreshed)
+            #expect(connection.read().mediaExpiry?.instant == refreshed)
             connection.clock.advance(by: .seconds(60))
             #expect(connection.read().mode == .ambientOn)
             #expect(connection.media == timedMediaStatus)
@@ -111,7 +101,16 @@ extension PowerStationModeSnapshotTests {
     func disconnectOrRemovalClearsLiveMediaDeadline(remove: Bool) async throws {
         try await withConnection { connection in
             try await startTimedMedia(connection, fromSnapshot: false)
-            #expect(connection.store.mediaDeadline(for: connection.host) != nil)
+            let expiry = try #require(connection.read().mediaExpiry)
+            let sleeper = PowerMediaTimerSleeper(clock: connection.clock)
+            defer { sleeper.finish() }
+            let timer = PowerMediaExpiry(sleep: sleeper.sleep)
+            timer.update([expiry], at: connection.clock.now()) { _ in
+                Issue.record("The retired timer re-fired the sampler")
+            }
+            let retired = try #require(timer.armed?.task)
+            try await waitUntil { @MainActor in !sleeper.deadlines.isEmpty }
+            try #require(sleeper.deadlines == [expiry.instant])
             if remove {
                 await connection.store.remove(connection.host)
             } else {
@@ -119,7 +118,45 @@ extension PowerStationModeSnapshotTests {
             }
             #expect(connection.store.mediaDeadline(for: connection.host) == nil)
             #expect(connection.media == nil)
+            let current = connection.read()
+            #expect(current.mode == .privacy)
+            #expect(current.mediaExpiry == nil)
+            timer.update(current.mediaExpiry.map { [$0] } ?? [], at: connection.clock.now()) { _ in
+                Issue.record("A disconnected host armed the timer")
+            }
+            #expect(timer.armed == nil)
+            #expect(retired.isCancelled)
+            sleeper.advance(by: .seconds(60))
+            await retired.value
         }
+    }
+
+    private func expectTimerWake(
+        _ expiry: PowerMediaExpiry.Deadline, connection: Connection, wall: PowerSamplerTests.FakeClock,
+        events: PowerSamplingEvents
+    ) async throws {
+        let sleeper = PowerMediaTimerSleeper(clock: connection.clock)
+        defer { sleeper.finish() }
+        let timer = PowerMediaExpiry(sleep: sleeper.sleep)
+        var sample: Task<Void, any Error>?
+        timer.update([expiry], at: connection.clock.now()) { _ in
+            sample = events.observeMode(connection.read(at: wall.date).mode).sample
+        }
+        let wake = try #require(timer.armed?.task)
+        try await waitUntil { @MainActor in !sleeper.deadlines.isEmpty }
+        try #require(sleeper.deadlines == [expiry.instant])
+
+        wall.date.addTimeInterval(59)
+        sleeper.advance(by: .seconds(59))
+        #expect(sleeper.deadlines == [expiry.instant])
+        #expect(sample == nil)
+
+        wall.date.addTimeInterval(1)
+        sleeper.advance(by: .seconds(1))
+        await wake.value
+        let writtenSample = try #require(sample)
+        try await writtenSample.value
+        #expect(timer.armed == nil)
     }
 
     private var timedMediaNotice: ControlPayload {
