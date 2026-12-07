@@ -119,10 +119,9 @@ private struct PowerSettingsView: View {
     private func valueRow(
         _ title: String, _ value: PowerScreenSnapshot.Value?, missing: String = "Not available", id: String
     ) -> some View {
-        let label = Text(title).accessibilityHidden(true)
+        let label = Text(title)
         let measurement = Text(value?.text ?? missing).foregroundStyle(.secondary)
-            .accessibilityLabel(Text(title))
-            .accessibilityValue(Text(value?.spoken ?? missing))
+            .accessibilityLabel(Text(value?.spoken ?? missing))
             .accessibilityIdentifier("settings.power.\(id).measurement")
         let stacked = VStack(alignment: .leading, spacing: 4) {
             label

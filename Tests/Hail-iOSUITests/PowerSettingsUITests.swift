@@ -65,7 +65,8 @@ final class PowerSettingsUITests: XCTestCase {
             let (row, measurement) = checkValue(id, label: label, value: spoken, in: app)
             let frame = measurement.frame
             XCTAssertFalse(frame.isEmpty, id)
-            XCTAssertTrue(row.frame.contains(frame), "\(id): \(frame) outside row \(row.frame)")
+            // The row and its text can round to different fractions of a point.
+            XCTAssertTrue(row.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(id): \(frame) outside row \(row)")
             XCTAssertTrue(viewport.contains(frame), "\(id): \(frame) outside viewport \(viewport)")
             // The full string must fit in the Text itself at this Dynamic Type size.
             let fullSize = (displayed as NSString).size(withAttributes: [.font: font])
@@ -101,7 +102,7 @@ final class PowerSettingsUITests: XCTestCase {
         let first = app.staticTexts["settings.power.ambientOn.measurement"].firstMatch
         reveal(first, in: app, towardTop: true)
         let cleared = app.staticTexts.matching(identifier: "settings.power.ambientOn.measurement")
-            .matching(NSPredicate(format: "value == %@", empty)).firstMatch
+            .matching(NSPredicate(format: "label == %@", empty)).firstMatch
         XCTAssertTrue(cleared.waitForExistence(timeout: 5))
         for (id, label) in [("ambientOff", "Ambient Off"), ("privacy", "Privacy"), ("media", "Media")] {
             checkValue(id, label: label, value: empty, in: app)
@@ -115,18 +116,18 @@ final class PowerSettingsUITests: XCTestCase {
     @discardableResult
     private func checkValue(
         _ id: String, label: String, value: String, in app: XCUIApplication, towardTop: Bool = false
-    ) -> (row: XCUIElement, measurement: XCUIElement) {
+    ) -> (row: CGRect, measurement: XCUIElement) {
         let row = app.otherElements["settings.power.\(id)"].firstMatch
         let measurement = row.staticTexts["settings.power.\(id).measurement"].firstMatch
         reveal(measurement, in: app, towardTop: towardTop)
-        XCTAssertEqual(measurement.label, label)
-        XCTAssertEqual(measurement.value as? String, value)
+        XCTAssertTrue(row.staticTexts[label].exists)
+        XCTAssertEqual(measurement.label, value)
         let frame = row.frame
         let viewport = app.frame
         XCTAssertGreaterThan(frame.width, 0)
         XCTAssertGreaterThanOrEqual(frame.minX, viewport.minX)
         XCTAssertLessThanOrEqual(frame.maxX, viewport.maxX)
-        return (row, measurement)
+        return (frame, measurement)
     }
 
     @MainActor
