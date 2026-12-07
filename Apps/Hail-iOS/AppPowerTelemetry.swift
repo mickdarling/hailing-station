@@ -18,11 +18,9 @@ final class AppPowerTelemetry: NSObject {
     private let events: PowerSamplingEvents
     private let metrics: PowerMetricsSubscriber
     private let sources = StationPowerSources()
-    private let mediaConnections = NSHashTable<HostConnectionStore>.weakObjects()
     private var periodicTask: Task<Void, Never>?
     private var privacyTimer: (deadline: Date, task: Task<Void, Never>)?
     private var mediaTimer: (deadline: ContinuousClock.Instant, task: Task<Void, Never>)?
-    private var mediaExpiry = PowerMediaExpiry()
 
     private init(directory: URL) {
         let store = PowerTelemetryStore(directory: directory)
@@ -53,7 +51,6 @@ final class AppPowerTelemetry: NSObject {
     }
 
     func attach(_ connections: HostConnectionStore, selectedHost: @escaping @MainActor () -> HostEndpoint.Identifier?) {
-        mediaConnections.add(connections)
         sources.stations[ObjectIdentifier(connections)] = StationPowerMode(
             connections: connections, selectedHost: selectedHost
         )
@@ -83,24 +80,10 @@ final class AppPowerTelemetry: NSObject {
         recordMode(currentModes(at: .now))
     }
 
-    private func currentModes(at now: Date, mediaTimerFired: Bool = false)
-        -> (mode: PowerMode, privacyExpiration: Date?) {
-        var notices: Set<PowerMediaExpiry.Notice> = []
-        // Keep observing each live store's notices across selection changes and temporary view detaches.
-        let mediaByStore = Dictionary(uniqueKeysWithValues: mediaConnections.allObjects.map { connections in
-            let media = connections.mediaMode
-            notices.formUnion(media.compactMap { host, status in
-                guard let generation = connections.snapshots[host]?.connectionGeneration else { return nil }
-                return PowerMediaExpiry.Notice(host: host, generation: generation, status: status)
-            })
-            return (ObjectIdentifier(connections), media)
-        })
-        let readings = sources.stations.values.map { station -> (mode: PowerMode, privacyExpiration: Date?) in
-            guard let connections = station.connections else { return (.privacy, nil) }
-            return station.read(at: now, in: connections, media: mediaByStore[ObjectIdentifier(connections)] ?? [:])
-        }
-        let deadline = mediaExpiry.nextDeadline(for: notices, wallNow: now, instant: .now, timerFired: mediaTimerFired)
-        armMediaTimer(deadline)
+    private func currentModes(at now: Date) -> (mode: PowerMode, privacyExpiration: Date?) {
+        let instant = ContinuousClock.now
+        let readings = sources.stations.values.map { $0.read(at: now, instant: instant) }
+        armMediaTimer(readings.compactMap(\.mediaDeadline).min())
         return (PowerSamplingEvents.processMode(stationModes: readings.map(\.mode)),
                 readings.compactMap(\.privacyExpiration).min())
     }
@@ -115,7 +98,7 @@ final class AppPowerTelemetry: NSObject {
                     try Task.checkCancellation()
                     guard let self else { return }
                     self.mediaTimer = nil
-                    self.recordMode(self.currentModes(at: .now, mediaTimerFired: true))
+                    self.recordMode(self.currentModes(at: .now))
                 } catch {}
             }
             return (expiration, task)

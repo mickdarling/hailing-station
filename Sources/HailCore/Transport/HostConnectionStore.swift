@@ -75,6 +75,13 @@ public final class HostConnectionStore {
     }
     private var reportedMediaMode: [HostEndpoint.Identifier: MediaModeStatus] = [:]
     @ObservationIgnored private var snapshotMediaDeadlines: [HostEndpoint.Identifier: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var mediaDeadlines: [HostEndpoint.Identifier: ContinuousClock.Instant] = [:]
+
+    /// Receipt-time expiry for power telemetry, including live notices. Observe `mediaMode` for notice changes.
+    public func mediaDeadline(for host: HostEndpoint.Identifier) -> ContinuousClock.Instant? {
+        mediaDeadlines[host]
+    }
+
     /// Each host's last `duck_mode` for this device's stream (#735), kept and forgotten exactly like `mediaMode`.
     public var duckMode: [HostEndpoint.Identifier: DuckModeStatus] {
         guard let host = livePrivacyHost, snapshotPrivacyHosts.contains(host) else { return reportedDuckMode }
@@ -561,13 +568,16 @@ extension HostConnectionStore {
         case .control(.mediaMode(let on, let reason, let expires)):
             if let origin = HostNoticeOrigin.generation,
                origin != snapshots[event.endpointID]?.connectionGeneration { return true }
-            if fromSnapshot, on, let expires {
-                // The host can discard a park at stream start without sending an Off notice.
+            let deadline: ContinuousClock.Instant?
+            if on, let expires {
                 let remaining = Duration.milliseconds(expires) - .milliseconds(wallNow())
-                snapshotMediaDeadlines[event.endpointID] = monotonicNow() + max(.zero, remaining)
+                deadline = monotonicNow() + max(.zero, remaining)
             } else {
-                snapshotMediaDeadlines[event.endpointID] = nil
+                deadline = nil
             }
+            mediaDeadlines[event.endpointID] = deadline
+            // The host can discard a snapshot park at stream start without sending an Off notice.
+            snapshotMediaDeadlines[event.endpointID] = fromSnapshot ? deadline : nil
             if on, !fromSnapshot { revokeProactiveSpeech(event.endpointID) }
             reportedMediaMode[event.endpointID] = MediaModeStatus(on: on, reason: reason, expiresMilliseconds: expires)
         case .control(.duckMode(let on, let reason, let expires)):
@@ -727,6 +737,7 @@ extension HostConnectionStore {
     /// ready or the host is removed, so nothing confirmed outlives the connection it was confirmed on.
     func forgetModes(_ id: HostEndpoint.Identifier) {
         snapshotMediaDeadlines[id] = nil
+        mediaDeadlines[id] = nil
         (reportedMediaMode[id], reportedDuckMode[id], privacyLocal[id]) = (nil, nil, nil)
         snapshotPrivacyHosts.remove(id)
         snapshotPrivacyAwaitingNotice.remove(id)

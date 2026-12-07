@@ -105,8 +105,7 @@ struct PowerStationModeRecoveryTests {
         let ready = StationPowerMode.canUseAmbientNotices(for: binding, snapshot: store.snapshots[host],
                                                           recoveryPending: recoveryPending)
         return StationPowerMode.read(
-            at: PowerStoreFixture.date, ambientOn: true, ready: ready,
-            privacy: (store.duckMode[host], store.privacyLocal[host]?.request), media: store.mediaMode[host]
+            at: PowerStoreFixture.date, instant: .now, in: store, host: host, listening: (true, ready)
         ).mode
     }
 

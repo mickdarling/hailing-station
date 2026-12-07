@@ -7,9 +7,7 @@ struct StationPowerMode {
     struct Reading {
         let mode: PowerMode
         let privacyExpiration: Date?
-        let mediaExpiration: Date?
-
-        var expiration: Date? { [privacyExpiration, mediaExpiration].compactMap { $0 }.min() }
+        let mediaDeadline: ContinuousClock.Instant?
     }
 
     weak var connections: HostConnectionStore?
@@ -24,21 +22,36 @@ struct StationPowerMode {
             && !recoveryPending
     }
 
-    /// The store's current Media reading already applies snapshot expiry on its monotonic clock.
+    /// Both classification and timer scheduling use the same receipt-time deadline.
+    static func read(
+        at now: Date, instant: ContinuousClock.Instant, in connections: HostConnectionStore,
+        host: HostEndpoint.Identifier, listening: (ambientOn: Bool, ready: Bool)
+    ) -> Reading {
+        // Reading the status also tracks every notice, including an identical refresh.
+        let status = listening.ambientOn ? connections.mediaMode[host] : nil
+        let deadline = listening.ambientOn ? connections.mediaDeadline(for: host) : nil
+        let mediaOn = deadline.map { instant < $0 } ?? (status?.on == true)
+        return read(
+            at: now, ambientOn: listening.ambientOn, ready: listening.ready,
+            privacy: (connections.duckMode[host], connections.privacyLocal[host]?.request),
+            mediaOn: mediaOn, mediaDeadline: mediaOn ? deadline : nil
+        )
+    }
+
     static func read(
         at now: Date, ambientOn: Bool, ready: Bool, privacy: (notice: DuckModeStatus?, request: PrivacyRequest?),
-        media: MediaModeStatus?
+        mediaOn: Bool, mediaDeadline: ContinuousClock.Instant? = nil
     ) -> Reading {
         // The station switch can stop showing a request while the store still awaits the host's notice.
         let confirmedOff = ready && privacy.request == nil && privacy.notice?.on == false
-        let mode: PowerMode = switch (confirmedOff, ambientOn, media?.on == true) {
+        let mode: PowerMode = switch (confirmedOff, ambientOn, mediaOn) {
         case (false, _, _): .privacy
         case (true, false, _): .ambientOff
         case (true, true, true): .media
         case (true, true, false): .ambientOn
         }
         return Reading(mode: mode, privacyExpiration: privacy.notice?.expires.flatMap { $0 > now ? $0 : nil },
-                       mediaExpiration: media?.expires.flatMap { $0 > now ? $0 : nil })
+                       mediaDeadline: mediaDeadline)
     }
 }
 

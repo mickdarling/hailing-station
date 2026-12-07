@@ -22,14 +22,14 @@ extension PowerStationModeSnapshotTests {
         }
 
         func read(at now: Date = PowerStoreFixture.date, ambientOn: Bool = true) -> StationPowerMode.Reading {
-            // Use the same inputs as StationScreenListening for this host and the mirrored app mapper.
-            StationPowerMode.read(at: now, ambientOn: ambientOn, ready: store.snapshots[host]?.state == .ready,
-                                  privacy: (duck, local?.request), media: ambientOn ? media : nil)
+            StationPowerMode.read(at: now, instant: clock.now(), in: store, host: host,
+                                  listening: (ambientOn, store.snapshots[host]?.state == .ready))
         }
     }
 
     func withConnection(
         socket: ScriptedSocket = ScriptedSocket(), transport: (any WebSocketTransport)? = nil,
+        wallNow: HostConnection.WallNow? = nil,
         _ check: (Connection) async throws -> Void
     ) async throws {
         let endpoint = try endpoint()
@@ -38,7 +38,7 @@ extension PowerStationModeSnapshotTests {
         let wallMilliseconds = Self.wallMilliseconds
         await connector.enqueue(.socket(transport ?? socket), for: endpoint.url)
         let store = HostConnectionStore(connector: connector, negotiationScheduler: { _, _ in },
-                                        monotonicNow: clock.now, wallNow: { wallMilliseconds })
+                                        monotonicNow: clock.now, wallNow: wallNow ?? { wallMilliseconds })
         await store.upsert(endpoint)
         await store.connect(endpoint.id)
         do {
