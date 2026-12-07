@@ -97,8 +97,8 @@ extension PowerStationModeSnapshotTests {
         try await withConnection { connection in
             try await startTimedMedia(connection, fromSnapshot: false)
             #expect(connection.store.mediaDeadline(for: connection.host) != nil)
-            try await connection.socket.push(.mediaMode(on: on, reason: "untimed"))
-            let status = MediaModeStatus(on: on, reason: "untimed")
+            let status = MediaModeStatus(on: on, reason: "voice")
+            try await connection.socket.push(.mediaMode(on: on, reason: status.reason))
             try await waitUntil { @MainActor in connection.media == status }
             #expect(connection.store.mediaDeadline(for: connection.host) == nil)
             connection.clock.advance(by: .seconds(60))
