@@ -75,7 +75,7 @@ extension PowerStationModeSnapshotTests {
         }
     }
 
-    private func observeLiveMedia(
+    func observeLiveMedia(
         _ connection: Connection, recorder: PowerModeRecorder
     ) async throws -> Task<Void, Never> {
         try await connection.finishSnapshot()
