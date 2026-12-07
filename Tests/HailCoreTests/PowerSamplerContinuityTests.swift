@@ -4,7 +4,7 @@ import Testing
 
 extension PowerSamplerTests {
     @Test(arguments: PowerMode.allCases, [1.0, 1_800.0])
-    func replayedLaunchKeepsAFullHourOfUnpluggedTime(mode: PowerMode, replayAt: TimeInterval) throws {
+    func replayedLaunchKeepsAFullHourOfUnpluggedTime(mode: PowerMode, replayAt: TimeInterval) async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
@@ -12,16 +12,16 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: mode)
+        try await sampler.sample(.launch, mode: mode)?.value
         clock.advance(0.25)
-        try sampler.sample(.foreground, mode: mode)
+        try await sampler.sample(.foreground, mode: mode)?.value
         clock.advance(replayAt - 0.25)
-        try sampler.sample(.launch, mode: mode)
+        try await sampler.sample(.launch, mode: mode)?.value
         clock.advance(3_600 - replayAt)
         battery.level = 0.70
-        try sampler.sample(.periodic, mode: mode)
+        try await sampler.sample(.periodic, mode: mode)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.appLaunched) == [true, false, false])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 0.25, 3_600])
         #expect(battery.reads == 3)
@@ -31,24 +31,24 @@ extension PowerSamplerTests {
         #expect(abs((try #require(estimate.percentPerHour)) - 5) < 0.000_001)
     }
 
-    @Test func newSamplerRecordsLaunchAndExcludesTheRestartGap() throws {
+    @Test func newSamplerRecordsLaunchAndExcludesTheRestartGap() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
         let first = PowerSampler(battery: FakeBattery(), store: fixture.store,
                                  now: { clock.date }, instant: { clock.instant })
-        try first.sample(.launch, mode: .privacy)
+        try await first.sample(.launch, mode: .privacy)?.value
         clock.advance(900)
-        try first.sample(.periodic, mode: .privacy)
+        try await first.sample(.periodic, mode: .privacy)?.value
 
         clock.advance(1_800)
         let second = PowerSampler(battery: FakeBattery(), store: fixture.store,
                                   now: { clock.date }, instant: { clock.instant })
-        try second.sample(.launch, mode: .privacy)
+        try await second.sample(.launch, mode: .privacy)?.value
         clock.advance(900)
-        try second.sample(.periodic, mode: .privacy)
+        try await second.sample(.periodic, mode: .privacy)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.appLaunched) == [true, false, true, false])
         #expect(samples.map { $0.timestamp.timeIntervalSince(PowerStoreFixture.date) } == [0, 900, 2_700, 3_600])
         let rollup = PowerRollup(samples: samples, now: clock.date)
@@ -57,23 +57,23 @@ extension PowerSamplerTests {
         #expect(privacy.percentPerHour == nil)
     }
 
-    @Test func privateSamplesPersistOnlyTimestampModeBatteryAndLaunchFlag() throws {
+    @Test func privateSamplesPersistOnlyTimestampModeBatteryAndLaunchFlag() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
         let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .ambientOn)
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.modeChange, mode: .privacy)
-        try sampler.sample(.modeChange, mode: .privacy)
+        try await sampler.sample(.modeChange, mode: .privacy)?.value
+        try await sampler.sample(.modeChange, mode: .privacy)?.value
         clock.advance(1)
-        try sampler.sample(.modeChange, mode: .ambientOn)
+        try await sampler.sample(.modeChange, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.modeChange, mode: .privacy)
+        try await sampler.sample(.modeChange, mode: .privacy)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.mode) == [.ambientOn, .privacy, .ambientOn, .privacy])
         let sample = try #require(samples.last)
         #expect(sample.batteryLevel == 0.75)
@@ -92,7 +92,7 @@ extension PowerSamplerTests {
         }
     }
 
-    @Test func privacyLaunchStartsAFullHourOfUnpluggedReadings() throws {
+    @Test func privacyLaunchStartsAFullHourOfUnpluggedReadings() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
@@ -100,14 +100,14 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .privacy)
+        try await sampler.sample(.launch, mode: .privacy)?.value
         for level in [0.74, 0.73, 0.72, 0.71] {
             clock.advance(900)
             battery.level = level
-            try sampler.sample(.periodic, mode: .privacy)
+            try await sampler.sample(.periodic, mode: .privacy)?.value
         }
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.batteryLevel) == [0.75, 0.74, 0.73, 0.72, 0.71])
         #expect(samples.map(\.appLaunched) == [true, false, false, false, false])
         let rollup = PowerRollup(samples: samples, now: clock.date)
@@ -116,7 +116,7 @@ extension PowerSamplerTests {
         #expect(abs((try #require(privacy.percentPerHour)) - 4) < 0.000_001)
     }
 
-    @Test func skipsDuplicateForegroundAcrossASameModePeriodicReading() throws {
+    @Test func skipsDuplicateForegroundAcrossASameModePeriodicReading() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
@@ -124,19 +124,19 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.launch, mode: .ambientOn)
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
         clock.advance(899)
-        try sampler.sample(.foreground, mode: .ambientOn)
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.periodic, mode: .ambientOn)
-        try sampler.sample(.foreground, mode: .ambientOn)
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.trigger) == [.launch, .foreground, .periodic])
         #expect(battery.reads == 3)
     }
 
-    @Test func recordsForegroundReturnAfterPrivacyInsideTheDuplicateWindow() throws {
+    @Test func recordsForegroundReturnAfterPrivacyInsideTheDuplicateWindow() async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
@@ -144,34 +144,36 @@ extension PowerSamplerTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.foreground, mode: .ambientOn)
-        try sampler.sample(.modeChange, mode: .privacy)
+        try await sampler.sample(.launch, mode: .ambientOn)?.value
         clock.advance(1)
-        try sampler.sample(.foreground, mode: .ambientOn)
-        try sampler.sample(.foreground, mode: .ambientOn)
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
+        try await sampler.sample(.modeChange, mode: .privacy)?.value
+        clock.advance(1)
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
-        #expect(samples.map(\.trigger) == [.foreground, nil, .foreground])
-        #expect(samples.map(\.mode) == [.ambientOn, .privacy, .ambientOn])
-        #expect(battery.reads == 3)
+        let samples = try await fixture.store.load(now: clock.date).value
+        #expect(samples.map(\.trigger) == [.launch, .foreground, nil, .foreground])
+        #expect(samples.map(\.mode) == [.ambientOn, .ambientOn, .privacy, .ambientOn])
+        #expect(battery.reads == 4)
     }
 
     @Test(arguments: [-1_800.0, 5_400.0])
-    func wallClockChangesDoNotCreditTimeBetweenReadings(wallChange: TimeInterval) throws {
+    func wallClockChangesDoNotCreditTimeBetweenReadings(wallChange: TimeInterval) async throws {
         let fixture = try PowerStoreFixture()
         defer { fixture.remove() }
         let clock = FakeClock()
         let sampler = PowerSampler(battery: FakeBattery(), store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
 
-        try sampler.sample(.background, mode: .ambientOn)
+        try await sampler.sample(.background, mode: .ambientOn)?.value
         clock.advance(1)
         clock.date.addTimeInterval(wallChange)
-        try sampler.sample(.foreground, mode: .ambientOn)
+        try await sampler.sample(.foreground, mode: .ambientOn)?.value
         clock.advance(3_600)
-        try sampler.sample(.periodic, mode: .ambientOn)
+        try await sampler.sample(.periodic, mode: .ambientOn)?.value
 
-        let samples = try fixture.store.load(now: clock.date)
+        let samples = try await fixture.store.load(now: clock.date).value
         let rollup = PowerRollup(samples: samples, now: clock.date)
         let ambient = try #require(rollup.estimates.first { $0.mode == .ambientOn })
         #expect(ambient.unpluggedHours == 0)

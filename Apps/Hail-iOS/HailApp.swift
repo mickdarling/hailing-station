@@ -15,6 +15,9 @@ struct HailApp: App {
 
     init() {
         _appearance = State(initialValue: Self.makeAppearancePreferences())
+        #if os(iOS)
+        _ = AppPowerTelemetry.shared
+        #endif
     }
 
     var body: some Scene {

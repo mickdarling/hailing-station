@@ -33,71 +33,71 @@ struct PowerStoreFixture {
 struct PowerTelemetryStoreTests {
     private typealias Fixture = PowerStoreFixture
 
-    @Test func roundTripUsesAtomicReplacementAndExcludesBothVersionsFromBackup() throws {
+    @Test func roundTripUsesAtomicReplacementAndExcludesBothVersionsFromBackup() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let first = Fixture.sample()
         let second = Fixture.sample(at: Fixture.date.addingTimeInterval(900), level: nil)
-        try fixture.store.append(first, now: Fixture.date)
+        try await fixture.store.append(first, now: Fixture.date).value
         try expectBackupExclusion(fixture.file)
 
         let original = try Data(contentsOf: fixture.file)
         let heldOpen = try FileHandle(forReadingFrom: fixture.file)
         defer { try? heldOpen.close() }
-        try fixture.store.append(second, now: second.timestamp)
+        try await fixture.store.append(second, now: second.timestamp).value
 
         #expect(try heldOpen.readToEnd() == original)
         try expectBackupExclusion(fixture.file)
         let reopened = PowerTelemetryStore(directory: fixture.directory)
-        #expect(try reopened.load(now: second.timestamp) == [first, second])
+        #expect(try await reopened.load(now: second.timestamp).value == [first, second])
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path) == [
             fixture.file.lastPathComponent
         ])
     }
 
-    @Test func prunesOnAppendAndLoadAndDeletesWhenAllSamplesExpire() throws {
+    @Test func prunesOnAppendAndLoadAndDeletesWhenAllSamplesExpire() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let cutoff = Fixture.date.addingTimeInterval(-14 * Fixture.day)
         let expired = Fixture.sample(at: cutoff.addingTimeInterval(-1))
         let edge = Fixture.sample(at: cutoff)
-        try fixture.store.append(expired, now: expired.timestamp)
-        try fixture.store.append(edge, now: edge.timestamp)
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
+        try await fixture.store.append(expired, now: expired.timestamp).value
+        try await fixture.store.append(edge, now: edge.timestamp).value
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
         #expect(try storedCount(fixture.file) == 2)
-        #expect(try fixture.store.load(now: Fixture.date) == [edge, Fixture.sample()])
+        #expect(try await fixture.store.load(now: Fixture.date).value == [edge, Fixture.sample()])
 
-        #expect(try fixture.store.load(now: Fixture.date.addingTimeInterval(1)) == [Fixture.sample()])
+        #expect(try await fixture.store.load(now: Fixture.date.addingTimeInterval(1)).value == [Fixture.sample()])
         #expect(try storedCount(fixture.file) == 1)
-        #expect(try fixture.store.load(now: Fixture.date.addingTimeInterval(15 * Fixture.day)).isEmpty)
+        #expect(try await fixture.store.load(now: Fixture.date.addingTimeInterval(15 * Fixture.day)).value.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: fixture.file.path))
     }
 
-    @Test func clearDeletesImmediatelyAndAllowsNewSamples() throws {
+    @Test func clearDeletesImmediatelyAndAllowsNewSamples() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
-        try fixture.store.clear()
-        try fixture.store.clear()
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
+        try await fixture.store.clear().value
+        try await fixture.store.clear().value
         #expect(!FileManager.default.fileExists(atPath: fixture.file.path))
-        #expect(try fixture.store.load(now: Fixture.date).isEmpty)
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
-        #expect(try fixture.store.load(now: Fixture.date) == [Fixture.sample()])
+        #expect(try await fixture.store.load(now: Fixture.date).value.isEmpty)
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
+        #expect(try await fixture.store.load(now: Fixture.date).value == [Fixture.sample()])
     }
 
     @Test(arguments: ["{invalid", "{\"version\":999,\"samples\":[]}"])
-    func recoversFromCorruptOrFutureArchives(contents: String) throws {
+    func recoversFromCorruptOrFutureArchives(contents: String) async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         try Data(contents.utf8).write(to: fixture.file)
-        #expect(try fixture.store.load(now: Fixture.date).isEmpty)
+        #expect(try await fixture.store.load(now: Fixture.date).value.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: fixture.file.path))
         try Data(contents.utf8).write(to: fixture.file)
-        try fixture.store.append(Fixture.sample(), now: Fixture.date)
-        #expect(try fixture.store.load(now: Fixture.date) == [Fixture.sample()])
+        try await fixture.store.append(Fixture.sample(), now: Fixture.date).value
+        #expect(try await fixture.store.load(now: Fixture.date).value == [Fixture.sample()])
     }
 
-    @Test func limitsSampleCountAndRejectsOversizedArchives() throws {
+    @Test func limitsSampleCountAndRejectsOversizedArchives() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let old = Fixture.sample(at: Fixture.date.addingTimeInterval(-1))
@@ -107,33 +107,33 @@ struct PowerTelemetryStoreTests {
         let rows = Array(repeating: row, count: 4_096).joined(separator: ",")
         try Data("{\"version\":1,\"samples\":[\(rows)]}".utf8).write(to: fixture.file)
 
-        try fixture.store.append(sample, now: Fixture.date)
-        let loaded = try fixture.store.load(now: Fixture.date)
+        try await fixture.store.append(sample, now: Fixture.date).value
+        let loaded = try await fixture.store.load(now: Fixture.date).value
         #expect(loaded.count == 4_096)
         #expect(loaded.last == sample)
 
         var oversized = Data("{\"version\":1,\"samples\":[\(row)]}".utf8)
         oversized.append(Data(repeating: 32, count: 1_048_577 - oversized.count))
         try oversized.write(to: fixture.file)
-        #expect(try fixture.store.load(now: Fixture.date).isEmpty)
+        #expect(try await fixture.store.load(now: Fixture.date).value.isEmpty)
     }
 
-    @Test func pruningFutureSamplesOnReloadDoesNotJoinBothSidesOfTheRollback() throws {
+    @Test func pruningFutureSamplesOnReloadDoesNotJoinBothSidesOfTheRollback() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let earlier = Fixture.sample(at: Fixture.date.addingTimeInterval(-3_600), level: 0.90)
         let future = Fixture.sample(at: Fixture.date.addingTimeInterval(3_600), level: 0.81)
-        try fixture.store.append(earlier, now: earlier.timestamp)
-        try fixture.store.append(future, now: future.timestamp)
+        try await fixture.store.append(earlier, now: earlier.timestamp).value
+        try await fixture.store.append(future, now: future.timestamp).value
 
         let reopened = PowerTelemetryStore(directory: fixture.directory)
-        #expect(try reopened.load(now: Fixture.date).count == 1)
-        try reopened.append(Fixture.sample(level: 0.84), now: Fixture.date)
-        let rollup = PowerRollup(samples: try reopened.load(now: Fixture.date), now: Fixture.date)
+        #expect(try await reopened.load(now: Fixture.date).value.count == 1)
+        try await reopened.append(Fixture.sample(level: 0.84), now: Fixture.date).value
+        let rollup = PowerRollup(samples: try await reopened.load(now: Fixture.date).value, now: Fixture.date)
         #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
     }
 
-    @Test func legacyArchiveKeepsKnownLaunchBoundariesAndDoesNotBridgeUnknownOnes() throws {
+    @Test func legacyArchiveKeepsKnownLaunchBoundariesAndDoesNotBridgeUnknownOnes() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let legacy = [
@@ -146,13 +146,13 @@ struct PowerTelemetryStoreTests {
         for index in rows.indices { rows[index].removeValue(forKey: "appLaunched") }
         try JSONSerialization.data(withJSONObject: ["version": 1, "samples": rows]).write(to: fixture.file)
 
-        let decoded = try fixture.store.load(now: Fixture.date)
+        let decoded = try await fixture.store.load(now: Fixture.date).value
         #expect(decoded.map(\.timestamp) == legacy.map(\.timestamp))
         #expect(decoded.map(\.batteryLevel) == [0.95, 0.89, nil])
         #expect(decoded.map(\.appLaunched) == [false, true, false])
 
-        try fixture.store.append(Fixture.sample(level: 0.80), now: Fixture.date)
-        let rollup = PowerRollup(samples: try fixture.store.load(now: Fixture.date), now: Fixture.date)
+        try await fixture.store.append(Fixture.sample(level: 0.80), now: Fixture.date).value
+        let rollup = PowerRollup(samples: try await fixture.store.load(now: Fixture.date).value, now: Fixture.date)
         #expect(rollup.estimates.allSatisfy { $0.unpluggedHours == 0 && $0.percentPerHour == nil })
     }
 
