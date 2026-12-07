@@ -17,6 +17,9 @@ struct AdvancedSettingsView<Tools: View>: View {
     var body: some View {
         Form {
             diagnosticsSection
+            #if os(iOS)
+            PowerSettingsEntry()
+            #endif
             Section {
                 tools()
             } header: {

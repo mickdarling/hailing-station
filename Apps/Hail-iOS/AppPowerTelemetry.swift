@@ -9,6 +9,9 @@ import UIKit
 final class AppPowerTelemetry: NSObject {
     static let shared: AppPowerTelemetry? = {
         guard !ProcessInfo.processInfo.isiOSAppOnMac else { return nil }
+        #if STATION_UI_FIXTURES && targetEnvironment(simulator)
+        guard PowerSettingsFixture.requested == nil else { return nil }
+        #endif
         let directory = URL.applicationSupportDirectory.appendingPathComponent("PowerTelemetry", isDirectory: true)
         return AppPowerTelemetry(directory: directory)
     }()
@@ -85,22 +88,20 @@ final class AppPowerTelemetry: NSObject {
 
     private func currentModes(at now: Date, mediaTimerFired: Bool = false)
         -> (mode: PowerMode, privacyExpiration: Date?) {
-        var notices: Set<PowerMediaExpiry.Notice> = []
         // Keep observing each live store's notices across selection changes and temporary view detaches.
-        let mediaByStore = Dictionary(uniqueKeysWithValues: mediaConnections.allObjects.map { connections in
-            let media = connections.mediaMode
-            notices.formUnion(media.compactMap { host, status in
+        let notices = Set(mediaConnections.allObjects.flatMap { connections in
+            connections.mediaMode.compactMap { host, status -> PowerMediaExpiry.Notice? in
                 guard let generation = connections.snapshots[host]?.connectionGeneration else { return nil }
                 return PowerMediaExpiry.Notice(host: host, generation: generation, status: status)
-            })
-            return (ObjectIdentifier(connections), media)
+            }
         })
+        let instant = ContinuousClock.now
+        armMediaTimer(mediaExpiry.nextDeadline(for: notices, wallNow: now, instant: instant,
+                                             timerFired: mediaTimerFired))
         let readings = sources.stations.values.map { station -> (mode: PowerMode, privacyExpiration: Date?) in
             guard let connections = station.connections else { return (.privacy, nil) }
-            return station.read(at: now, in: connections, media: mediaByStore[ObjectIdentifier(connections)] ?? [:])
+            return station.read(at: now, in: connections, mediaExpiry: mediaExpiry, instant: instant)
         }
-        let deadline = mediaExpiry.nextDeadline(for: notices, wallNow: now, instant: .now, timerFired: mediaTimerFired)
-        armMediaTimer(deadline)
         return (PowerSamplingEvents.processMode(stationModes: readings.map(\.mode)),
                 readings.compactMap(\.privacyExpiration).min())
     }

@@ -34,7 +34,7 @@ public final class PowerSamplingEvents {
     }
 }
 
-/// Schedules reads of the store without using the advertised wall time to decide the mode.
+/// Anchor an advertised expiry to the monotonic clock at first observation.
 public struct PowerMediaExpiry {
     public struct Notice: Hashable, Sendable {
         let host: HostEndpoint.Identifier
@@ -51,16 +51,19 @@ public struct PowerMediaExpiry {
         }
     }
 
-    private enum Check {
-        case initial(ContinuousClock.Instant)
-        case retry(ContinuousClock.Instant)
-        case finished
+    private struct Check {
+        let expiresAt: ContinuousClock.Instant
+        var next: ContinuousClock.Instant?
 
-        var deadline: ContinuousClock.Instant? {
-            switch self {
-            case .initial(let deadline), .retry(let deadline): deadline
-            case .finished: nil
-            }
+        init(expiresAt: ContinuousClock.Instant) {
+            self.expiresAt = expiresAt
+            next = expiresAt
+        }
+
+        mutating func timerFired(at instant: ContinuousClock.Instant) {
+            guard let next, next <= instant else { return }
+            // Keep one bounded recheck for the store's independently timed snapshot expiry.
+            self.next = next == expiresAt ? instant + .seconds(1) : nil
         }
     }
 
@@ -73,18 +76,22 @@ public struct PowerMediaExpiry {
     ) -> ContinuousClock.Instant? {
         checks = checks.filter { notices.contains($0.key) }
         for notice in notices {
-            switch checks[notice] {
-            case nil:
+            if checks[notice] == nil {
                 let remaining = max(0, notice.expires.timeIntervalSince(wallNow))
-                checks[notice] = .initial(instant + .seconds(remaining))
-            case .initial(let deadline) where timerFired && deadline <= instant:
-                // The store can still report Media if our estimate led its deadline. Give it one more read.
-                checks[notice] = .retry(instant + .seconds(1))
-            case .retry(let deadline) where timerFired && deadline <= instant:
-                checks[notice] = .finished
-            default: break
+                checks[notice] = Check(expiresAt: instant + .seconds(remaining))
+            } else if timerFired {
+                checks[notice]?.timerFired(at: instant)
             }
         }
-        return checks.values.compactMap(\.deadline).min()
+        return checks.values.compactMap(\.next).min()
+    }
+
+    /// The store expires snapshots itself. A live notice can remain On after its deadline without an Off frame.
+    public func activeStatus(
+        _ status: MediaModeStatus, host: HostEndpoint.Identifier, generation: UUID, at instant: ContinuousClock.Instant
+    ) -> MediaModeStatus? {
+        guard let notice = Notice(host: host, generation: generation, status: status),
+              let check = checks[notice], check.expiresAt <= instant else { return status }
+        return nil
     }
 }

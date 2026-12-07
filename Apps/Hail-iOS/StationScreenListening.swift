@@ -4,8 +4,10 @@ import SwiftUI
 #if os(iOS)
 extension StationPowerMode {
     /// Read the active stream's notices, or the selected host's Privacy state when listening has stopped.
-    func read(at now: Date, in connections: HostConnectionStore, media: [HostEndpoint.Identifier: MediaModeStatus])
-        -> (mode: PowerMode, privacyExpiration: Date?) {
+    func read(
+        at now: Date, in connections: HostConnectionStore,
+        mediaExpiry: PowerMediaExpiry, instant: ContinuousClock.Instant
+    ) -> (mode: PowerMode, privacyExpiration: Date?) {
         let controller = connections.ambientController
         let ambientOn = controller?.isOn == true
         let binding = controller?.binding
@@ -15,10 +17,14 @@ extension StationPowerMode {
         let ready = ambientOn ? Self.canUseAmbientNotices(for: binding, snapshot: snapshot,
                                                           recoveryPending: controller?.reconnect.isPending != false)
             : snapshot?.state == .ready
+        var media: MediaModeStatus?
+        if ambientOn, let snapshot, let status = connections.mediaMode[host] {
+            media = mediaExpiry.activeStatus(status, host: host, generation: snapshot.connectionGeneration, at: instant)
+        }
         let reading = Self.read(
             at: now, ambientOn: ambientOn, ready: ready,
             privacy: (connections.duckMode[host], connections.privacyLocal[host]?.request),
-            media: ambientOn ? media[host] : nil
+            media: media
         )
         return (reading.mode, reading.privacyExpiration)
     }
