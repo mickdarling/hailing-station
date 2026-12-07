@@ -10,6 +10,7 @@ extension PowerStationModeSnapshotTests {
         let binding: AmbientAudioBinding
         let socket: ScriptedSocket
         let clock: TestInstantClock
+        let connector: ScriptedConnector
 
         var host: HostEndpoint.Identifier { binding.hostID }
         var duck: DuckModeStatus? { store.duckMode[host] }
@@ -26,11 +27,23 @@ extension PowerStationModeSnapshotTests {
             StationPowerMode.read(at: now, instant: clock.now(), in: store, host: host,
                                   listening: .init(ambientOn: ambientOn, binding: binding, recoveryPending: false))
         }
+
+        func startListening(for binding: AmbientAudioBinding) async {
+            let controller = AmbientListeningController(
+                notificationCenter: NotificationCenter(), requestPermission: { true },
+                makeStreamer: { AmbientAudioStreamer(capture: FakeAudioCapture(), send: $0) },
+                releaseSession: {}, send: { _, _ in }
+            )
+            await store.ambientController?.turnOff()
+            store.ambientController = controller
+            await controller.turnOn(for: binding)
+        }
     }
 
     func withConnection(
         socket: ScriptedSocket = ScriptedSocket(), transport: (any WebSocketTransport)? = nil,
         wallNow: HostConnection.WallNow? = nil,
+        sleep: HostConnection.Sleep? = nil,
         _ check: (Connection) async throws -> Void
     ) async throws {
         let endpoint = try endpoint()
@@ -39,7 +52,8 @@ extension PowerStationModeSnapshotTests {
         let wallMilliseconds = Self.wallMilliseconds
         await connector.enqueue(.socket(transport ?? socket), for: endpoint.url)
         let store = HostConnectionStore(connector: connector, negotiationScheduler: { _, _ in },
-                                        monotonicNow: clock.now, wallNow: wallNow ?? { wallMilliseconds })
+                                        monotonicNow: clock.now, wallNow: wallNow ?? { wallMilliseconds },
+                                        sleep: sleep ?? { try await Task.sleep(for: $0) })
         await store.upsert(endpoint)
         await store.connect(endpoint.id)
         do {
@@ -55,14 +69,20 @@ extension PowerStationModeSnapshotTests {
             let binding = AmbientAudioBinding(hostID: endpoint.id, targetID: "synthetic",
                                               connectionGeneration: generation, selection: 0)
             try await socket.push(stationSnapshotHello)
-            try await check(Connection(store: store, binding: binding, socket: socket, clock: clock))
+            try await check(Connection(store: store, binding: binding, socket: socket, clock: clock,
+                                       connector: connector))
         } catch {
-            await store.disconnect(endpoint.id)
+            await close(store)
             throw error
         }
-        await store.disconnect(endpoint.id)
+        await close(store)
         let frames = try await socket.sentFrames()
         #expect(!frames.contains { if case .control(.setPrivacy) = $0.payload { true } else { false } })
+    }
+
+    private func close(_ store: HostConnectionStore) async {
+        await store.ambientController?.turnOff()
+        for host in store.order { await store.disconnect(host) }
     }
 }
 
@@ -72,6 +92,7 @@ final class PowerMediaTimerSleeper {
     let clock: TestInstantClock
     private var pending: [(deadline: ContinuousClock.Instant, resume: CheckedContinuation<Void, Never>)] = []
     private var finished = false
+    var beforeWake: (() -> Void)?
 
     var deadlines: [ContinuousClock.Instant] { pending.map(\.deadline) }
 
@@ -80,6 +101,7 @@ final class PowerMediaTimerSleeper {
     func sleep(until deadline: ContinuousClock.Instant) async {
         guard !finished, clock.now() < deadline else { return }
         await withCheckedContinuation { pending.append((deadline, $0)) }
+        beforeWake?()
     }
 
     func advance(by duration: Duration) {

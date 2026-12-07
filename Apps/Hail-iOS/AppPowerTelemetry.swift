@@ -1,18 +1,11 @@
 #if os(iOS)
 import HailCore
 import MetricKit
-import Observation
 import UIKit
 
 /// Owned for the lifetime of the iPhone/iPad app process; station windows only supply mode inputs.
 @MainActor
 final class AppPowerTelemetry: NSObject {
-    private struct ModeReading {
-        let mode: PowerMode
-        let privacyExpiration: Date?
-        let mediaExpiries: [PowerMediaExpiry.Deadline]
-    }
-
     static let shared: AppPowerTelemetry? = {
         guard !ProcessInfo.processInfo.isiOSAppOnMac else { return nil }
         let directory = URL.applicationSupportDirectory.appendingPathComponent("PowerTelemetry", isDirectory: true)
@@ -23,10 +16,11 @@ final class AppPowerTelemetry: NSObject {
     private let sampler: PowerSampler
     private let events: PowerSamplingEvents
     private let metrics: PowerMetricsSubscriber
-    private let sources = StationPowerSources()
     private var periodicTask: Task<Void, Never>?
     private var privacyTimer: (deadline: Date, task: Task<Void, Never>)?
-    private let mediaTimer = PowerMediaExpiry()
+    private lazy var modeObserver = PowerModeObserver { [weak self] reading in
+        self?.recordMode(reading)
+    }
 
     private init(directory: URL) {
         let store = PowerTelemetryStore(directory: directory)
@@ -38,7 +32,7 @@ final class AppPowerTelemetry: NSObject {
         super.init()
 
         // No station connection exists at process launch. Its live mode is observed as soon as it attaches.
-        observeModes()
+        modeObserver.observeModes()
         store.pruneDailyMetrics()
         MXMetricManager.shared.add(metrics)
 
@@ -51,31 +45,29 @@ final class AppPowerTelemetry: NSObject {
                            name: UIApplication.significantTimeChangeNotification, object: nil)
         periodicTask = Task { [weak self, sampler] in
             try? await sampler.runPeriodicSampling(continueAfterWriteFailure: true) {
-                self?.currentModes(at: .now).mode ?? .privacy
+                self?.modeObserver.currentMode().mode ?? .privacy
             }
         }
     }
 
     func attach(_ connections: HostConnectionStore, selectedHost: @escaping @MainActor () -> HostEndpoint.Identifier?) {
-        sources.stations[ObjectIdentifier(connections)] = StationPowerMode(
-            connections: connections, selectedHost: selectedHost
-        )
+        modeObserver.attach(connections, selectedHost: selectedHost)
     }
 
     func detach(_ connections: HostConnectionStore) {
-        sources.stations.removeValue(forKey: ObjectIdentifier(connections))
+        modeObserver.detach(connections)
     }
 
     func selectionChanged() {
-        sources.selectionRevision &+= 1
+        modeObserver.selectionChanged()
     }
 
     @objc private func enterBackground() {
-        sampler.sample(.background, mode: currentModes(at: .now).mode)
+        sampler.sample(.background, mode: modeObserver.currentMode().mode)
     }
 
     @objc private func enterForeground() {
-        let reading = currentModes(at: .now)
+        let reading = modeObserver.currentMode()
         sampler.sample(.foreground, mode: reading.mode)
         recordMode(reading)
     }
@@ -83,35 +75,10 @@ final class AppPowerTelemetry: NSObject {
     @objc private func clockChanged() {
         privacyTimer?.task.cancel()
         privacyTimer = nil
-        recordMode(currentModes(at: .now))
+        modeObserver.recordCurrentMode()
     }
 
-    private func currentModes(at now: Date) -> ModeReading {
-        let instant = ContinuousClock.now
-        let readings = sources.stations.values.map { $0.read(at: now, instant: instant) }
-        let expiries = readings.compactMap(\.mediaExpiry)
-        mediaTimer.update(expiries, at: instant) { [weak self] expired in
-            guard let self else { return }
-            let reading = self.currentModes(at: .now)
-            // The connection can change before its observation task runs.
-            if reading.mediaExpiries.contains(expired) { self.recordMode(reading) }
-        }
-        return ModeReading(mode: PowerSamplingEvents.processMode(stationModes: readings.map(\.mode)),
-                           privacyExpiration: readings.compactMap(\.privacyExpiration).min(), mediaExpiries: expiries)
-    }
-
-    private func observeModes() {
-        let reading = withObservationTracking {
-            _ = sources.selectionRevision
-            return currentModes(at: .now)
-        } onChange: { [weak self] in
-            // Observation fires before mutation. Re-read settled state on the main actor without a view update.
-            Task { @MainActor in self?.observeModes() }
-        }
-        recordMode(reading)
-    }
-
-    private func recordMode(_ reading: ModeReading) {
+    private func recordMode(_ reading: PowerModeObserver.Reading) {
         let update = events.observeMode(reading.mode, expiration: reading.privacyExpiration,
                                         scheduledExpiration: privacyTimer?.deadline)
         guard case .replace(let deadline) = update.expiration else { return }
@@ -123,20 +90,12 @@ final class AppPowerTelemetry: NSObject {
                     try Task.checkCancellation()
                     guard let self else { return }
                     self.privacyTimer = nil
-                    self.recordMode(self.currentModes(at: .now))
+                    self.modeObserver.recordCurrentMode()
                 } catch {}
             }
             return (expiration, task)
         }
     }
-}
-
-@MainActor
-@Observable
-private final class StationPowerSources {
-    var stations: [ObjectIdentifier: StationPowerMode] = [:]
-    // The station owns the selection. Its SwiftUI change hook invalidates this read without mirroring the value.
-    var selectionRevision = 0
 }
 
 @MainActor
