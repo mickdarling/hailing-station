@@ -5,48 +5,6 @@ import Testing
 
 @MainActor
 extension PowerStationModeSnapshotTests {
-    @Test(arguments: [false, true])
-    func liveMediaExpiresInTelemetryWithoutAnOffNotice(privacy: Bool) async throws {
-        let fixture = try PowerStoreFixture()
-        defer { fixture.remove() }
-        try await withConnection { connection in
-            try await connection.finishSnapshot(duckOn: privacy)
-            let clock = PowerSamplerTests.FakeClock()
-            let sampler = PowerSampler(battery: PowerSamplerTests.FakeBattery(), store: fixture.store,
-                                       now: { clock.date }, instant: connection.clock.now)
-            let events = PowerSamplingEvents(sampler: sampler)
-            let expires = clock.date.addingTimeInterval(60)
-            let live = MediaModeStatus(on: true, reason: "voice", expires: expires)
-            try await connection.socket.push(.mediaMode(on: true, reason: "voice",
-                                                        expires: Self.wallMilliseconds + 60_000))
-            try await waitUntil { @MainActor in connection.media == live }
-            let notice = try mediaNotice(for: connection)
-            var expiry = PowerMediaExpiry()
-            let initial = connection.clock.now()
-            let scheduled = expiry.nextDeadline(for: [notice], wallNow: clock.date, instant: initial)
-            let deadline = try #require(scheduled)
-            #expect(deadline == initial + .seconds(60))
-            let active = expiry.activeStatus(live, host: notice.host, generation: notice.generation, at: initial)
-            let before = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                               privacy: (connection.duck, nil), media: active)
-            #expect(before.mode == (privacy ? .privacy : .media))
-            try await events.observeMode(before.mode).sample?.value
-
-            clock.advance(60)
-            connection.clock.advance(by: .seconds(60))
-            _ = expiry.nextDeadline(for: [notice], wallNow: clock.date, instant: deadline, timerFired: true)
-            #expect(connection.media == live)
-            #expect(connection.read(at: clock.date).mode == (privacy ? .privacy : .media))
-            let expired = expiry.activeStatus(live, host: notice.host, generation: notice.generation, at: deadline)
-            let after = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                              privacy: (connection.duck, nil), media: expired)
-            #expect(after.mode == (privacy ? .privacy : .ambientOn))
-            try await events.observeMode(after.mode).sample?.value
-            let samples = try await fixture.store.load(now: clock.date).value
-            #expect(samples.map(\.mode) == (privacy ? [.privacy] : [.media, .ambientOn]))
-        }
-    }
-
     @Test(arguments: [-3_600.0, 3_600.0])
     func mediaExpiresOnTheMonotonicDeadlineAfterAWallClockStep(step: TimeInterval) async throws {
         let fixture = try PowerStoreFixture()

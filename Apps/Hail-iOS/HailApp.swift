@@ -15,7 +15,9 @@ struct HailApp: App {
 
     init() {
         _appearance = State(initialValue: Self.makeAppearancePreferences())
-        #if os(iOS)
+        #if os(iOS) && STATION_UI_FIXTURES && targetEnvironment(simulator)
+        if PowerSettingsFixture.requested == nil { _ = AppPowerTelemetry.shared }
+        #elseif os(iOS)
         _ = AppPowerTelemetry.shared
         #endif
     }
@@ -50,9 +52,7 @@ struct HailApp: App {
         #else
         WindowGroup {
             #if STATION_UI_FIXTURES && targetEnvironment(simulator)
-            if let fixture = PowerSettingsFixture.requested {
-                fixture
-            } else {
+            if let fixture = PowerSettingsFixture.requested { fixture } else {
                 stationWindow.environment(appearance).modifier(StationFixtureAppearance(
                     isFixture: Self.displaySeedName != nil || StationScreenSeed.requested != nil))
             }

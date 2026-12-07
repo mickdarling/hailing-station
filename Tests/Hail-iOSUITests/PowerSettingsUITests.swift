@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 final class PowerSettingsUITests: XCTestCase {
@@ -10,19 +11,19 @@ final class PowerSettingsUITests: XCTestCase {
 
     @MainActor
     func testPowerAtDefaultTextSize() {
-        checkPower(textSize: "UICTContentSizeCategoryL")
+        checkPower(textSize: .large)
     }
 
     @MainActor
     func testPowerAtLargestAccessibilityTextSize() {
-        checkPower(textSize: "UICTContentSizeCategoryAccessibilityXXXL")
+        checkPower(textSize: .accessibilityExtraExtraExtraLarge)
     }
 
     @MainActor
-    private func checkPower(textSize: String) {
+    private func checkPower(textSize: UIContentSizeCategory) {
         let app = XCUIApplication()
         app.launchArguments = [
-            "-seed-power-settings", "-UIPreferredContentSizeCategoryName", textSize,
+            "-seed-power-settings", "-UIPreferredContentSizeCategoryName", textSize.rawValue,
             "-AppleLanguages", "(en)", "-AppleLocale", "en_US"
         ]
         app.launch()
@@ -34,7 +35,7 @@ final class PowerSettingsUITests: XCTestCase {
         reveal(power, in: app)
         power.tap()
         XCTAssertTrue(app.navigationBars["Power"].waitForExistence(timeout: 5))
-        checkReadings(in: app)
+        checkReadings(in: app, textSize: textSize)
 
         assertClipboard(nil, in: app)
         let copy = app.buttons["settings.power.copy"]
@@ -53,15 +54,33 @@ final class PowerSettingsUITests: XCTestCase {
     }
 
     @MainActor
-    private func checkReadings(in app: XCUIApplication) {
-        checkValue("ambientOn", label: "Ambient On", value: "6.0 percent per hour", in: app)
+    private func checkReadings(in app: XCUIApplication, textSize: UIContentSizeCategory) {
+        let traits = UITraitCollection(preferredContentSizeCategory: textSize)
+        let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
+        let top = app.navigationBars["Power"].frame.maxY
+        let bottom = app.buttons["fixture.power.read-clipboard"].frame.minY
+        let viewport = CGRect(x: app.frame.minX, y: top, width: app.frame.width, height: bottom - top)
+
+        func checkReading(_ id: String, _ label: String, _ spoken: String, _ displayed: String) {
+            let (row, measurement) = checkValue(id, label: label, value: spoken, in: app)
+            let frame = measurement.frame
+            XCTAssertFalse(frame.isEmpty, id)
+            XCTAssertTrue(row.frame.contains(frame), "\(id): \(frame) outside row \(row.frame)")
+            XCTAssertTrue(viewport.contains(frame), "\(id): \(frame) outside viewport \(viewport)")
+            // The full string must fit in the Text itself at this Dynamic Type size.
+            let fullSize = (displayed as NSString).size(withAttributes: [.font: font])
+            XCTAssertGreaterThanOrEqual(frame.width + 1, fullSize.width, displayed)
+            XCTAssertGreaterThanOrEqual(frame.height + 1, fullSize.height, displayed)
+        }
+
+        checkReading("ambientOn", "Ambient On", "6.0 percent per hour", "6.0%/h")
         capture(app, named: "power-battery-rate")
-        checkValue("ambientOff", label: "Ambient Off", value: "1.0 percent per hour", in: app)
-        checkValue("privacy", label: "Privacy", value: "2.0 percent per hour", in: app)
+        checkReading("ambientOff", "Ambient Off", "1.0 percent per hour", "1.0%/h")
+        checkReading("privacy", "Privacy", "2.0 percent per hour", "2.0%/h")
         checkValue("media", label: "Media", value: "Not enough unplugged time yet", in: app)
-        checkValue("background-audio", label: "Background audio", value: "1.5 hours", in: app)
-        checkValue("cpu", label: "CPU", value: "2.5 minutes", in: app)
-        checkValue("network", label: "Network", value: "4.5 megabytes", in: app)
+        checkReading("background-audio", "Background audio", "1.5 hours", "1.5 h")
+        checkReading("cpu", "CPU", "2.5 minutes", "2.5 min")
+        checkReading("network", "Network", "4.5 megabytes", "4.5 MB")
         capture(app, named: "power-daily-summary")
     }
 
@@ -79,9 +98,9 @@ final class PowerSettingsUITests: XCTestCase {
         confirmation.buttons["Clear"].tap()
 
         let empty = "Not enough unplugged time yet"
-        let first = app.otherElements["settings.power.ambientOn"].firstMatch
+        let first = app.staticTexts["settings.power.ambientOn.measurement"].firstMatch
         reveal(first, in: app, towardTop: true)
-        let cleared = app.otherElements.matching(identifier: "settings.power.ambientOn")
+        let cleared = app.staticTexts.matching(identifier: "settings.power.ambientOn.measurement")
             .matching(NSPredicate(format: "value == %@", empty)).firstMatch
         XCTAssertTrue(cleared.waitForExistence(timeout: 5))
         for (id, label) in [("ambientOff", "Ambient Off"), ("privacy", "Privacy"), ("media", "Media")] {
@@ -93,18 +112,21 @@ final class PowerSettingsUITests: XCTestCase {
     }
 
     @MainActor
+    @discardableResult
     private func checkValue(
         _ id: String, label: String, value: String, in app: XCUIApplication, towardTop: Bool = false
-    ) {
+    ) -> (row: XCUIElement, measurement: XCUIElement) {
         let row = app.otherElements["settings.power.\(id)"].firstMatch
-        reveal(row, in: app, towardTop: towardTop)
-        XCTAssertEqual(row.label, label)
-        XCTAssertEqual(row.value as? String, value)
+        let measurement = row.staticTexts["settings.power.\(id).measurement"].firstMatch
+        reveal(measurement, in: app, towardTop: towardTop)
+        XCTAssertEqual(measurement.label, label)
+        XCTAssertEqual(measurement.value as? String, value)
         let frame = row.frame
         let viewport = app.frame
         XCTAssertGreaterThan(frame.width, 0)
         XCTAssertGreaterThanOrEqual(frame.minX, viewport.minX)
         XCTAssertLessThanOrEqual(frame.maxX, viewport.maxX)
+        return (row, measurement)
     }
 
     @MainActor
