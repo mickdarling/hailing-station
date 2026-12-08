@@ -36,6 +36,8 @@ extension AmbientLegacyStopPathTests {
             "socketBindingLost": 3, "systemCaptureEnded": 1, "targetLoss": 1, "veto": 2
         ],
         "Sources/HailCore/AmbientRestorePresentation.swift": [:],
+        // The power mode reader reads the ambient binding without calling any stop entry points.
+        "Sources/HailCore/PowerSamplingEvents.swift": [:],
         "Sources/HailCore/RailHost+Station.swift": [:],
         stateFile: [
             "bindingLoss": 1, "captureStartFailed": 1,

@@ -41,8 +41,14 @@ struct PowerStationModeRecoveryTests {
     @Test func staleGenerationIsPrivateEvenWithoutPendingRecovery() async throws {
         let socket = ScriptedSocket()
         try await withReplacement(socket: socket, transport: socket, wasPrivate: false) { rig, old in
-            _ = try await finishPublicRecovery(rig, old: old)
-            #expect(mode(for: old, in: rig.store) == .privacy)
+            let renewed = try await finishPublicRecovery(rig, old: old)
+            let expiry = Int64(Date.now.addingTimeInterval(60).timeIntervalSince1970 * 1_000)
+            try await socket.push(.mediaMode(on: true, reason: "voice", expires: expiry))
+            try await waitUntil { @MainActor in rig.store.mediaDeadline(for: old.hostID) != nil }
+            #expect(reading(for: renewed, in: rig.store).mode == .media)
+            #expect(reading(for: renewed, in: rig.store).mediaExpiry != nil)
+            #expect(reading(for: old, in: rig.store).mode == .privacy)
+            #expect(reading(for: old, in: rig.store).mediaExpiry == nil)
         }
     }
 
@@ -100,14 +106,15 @@ struct PowerStationModeRecoveryTests {
     }
 
     private func mode(for binding: AmbientAudioBinding, in store: HostConnectionStore) -> PowerMode {
-        let host = binding.hostID
-        let recoveryPending = store.ambientController?.reconnect.isPending != false
-        let ready = StationPowerMode.canUseAmbientNotices(for: binding, snapshot: store.snapshots[host],
-                                                          recoveryPending: recoveryPending)
-        return StationPowerMode.read(
-            at: PowerStoreFixture.date, ambientOn: true, ready: ready,
-            privacy: (store.duckMode[host], store.privacyLocal[host]?.request), media: store.mediaMode[host]
-        ).mode
+        reading(for: binding, in: store).mode
+    }
+
+    private func reading(for binding: AmbientAudioBinding, in store: HostConnectionStore) -> StationPowerMode.Reading {
+        StationPowerMode.read(
+            at: PowerStoreFixture.date, instant: .now, in: store, host: binding.hostID,
+            listening: .init(ambientOn: true, binding: binding,
+                             recoveryPending: store.ambientController?.reconnect.isPending != false)
+        )
     }
 
     private func expectPrivateSample(_ mode: PowerMode) async throws {

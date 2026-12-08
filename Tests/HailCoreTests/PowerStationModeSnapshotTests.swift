@@ -27,12 +27,16 @@ struct PowerStationModeSnapshotTests {
             #expect(connection.local == nil)
             let reading = connection.read()
             #expect(reading.mode == .media)
-            #expect(reading.expiration == expiry)
+            #expect(reading.mediaExpiry?.instant == connection.clock.now() + .seconds(60))
 
             connection.clock.advance(by: .seconds(60))
             #expect(connection.media == MediaModeStatus(on: false))
             #expect(connection.read(at: expiry).mode == .ambientOn)
-            #expect(connection.read(at: expiry).expiration == nil)
+            let timer = PowerMediaExpiry()
+            timer.update(connection.read(at: expiry).mediaExpiry.map { [$0] } ?? [], at: connection.clock.now()) { _ in
+                Issue.record("An already expired snapshot rearmed the timer")
+            }
+            #expect(timer.armed == nil)
         }
     }
 
@@ -118,7 +122,7 @@ struct PowerStationModeSnapshotTests {
         try await withConnection { connection in
             try await connection.finishSnapshot()
             let initial = connection.read(at: clock.date)
-            let launch = try #require(events.observeMode(initial.mode, expiration: initial.expiration).sample)
+            let launch = try #require(events.observeMode(initial.mode, expiration: initial.privacyExpiration).sample)
             try await launch.value
 
             clock.advance(1)
@@ -131,7 +135,7 @@ struct PowerStationModeSnapshotTests {
             let reading = connection.read(at: clock.date)
             #expect(reading.mode == .privacy)
             #expect(connection.read(at: expiry).mode == .privacy)
-            let change = try #require(events.observeMode(reading.mode, expiration: reading.expiration).sample)
+            let change = try #require(events.observeMode(reading.mode, expiration: reading.privacyExpiration).sample)
             try await change.value
 
             #expect(try await archive.store.load(now: clock.date).value.map(\.mode) == [.ambientOn, .privacy])

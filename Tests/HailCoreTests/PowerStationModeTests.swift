@@ -13,24 +13,23 @@ struct PowerStationModeTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
         let events = PowerSamplingEvents(sampler: sampler)
-        let media = MediaModeStatus(on: true)
         let privateNotice = DuckModeStatus(on: true)
         let initial = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                            privacy: (privateNotice, nil), media: media)
-        try await events.observeMode(initial.mode, expiration: initial.expiration).sample?.value
+                                            privacy: (privateNotice, nil), mediaOn: true)
+        try await events.observeMode(initial.mode, expiration: initial.privacyExpiration).sample?.value
 
         clock.advance(1)
         let request = PrivacyRequest(on: false, at: clock.date)
         let pending = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                            privacy: (privateNotice, request), media: media)
-        #expect(events.observeMode(pending.mode, expiration: pending.expiration).sample == nil)
+                                            privacy: (privateNotice, request), mediaOn: true)
+        #expect(events.observeMode(pending.mode, expiration: pending.privacyExpiration).sample == nil)
         try await sampler.sample(.foreground, mode: pending.mode)?.value
         try expectPrivateSample(in: fixture)
 
         clock.advance(1)
         let settled = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                            privacy: (DuckModeStatus(on: !confirmed), nil), media: media)
-        try await events.observeMode(settled.mode, expiration: settled.expiration).sample?.value
+                                            privacy: (DuckModeStatus(on: !confirmed), nil), mediaOn: true)
+        try await events.observeMode(settled.mode, expiration: settled.privacyExpiration).sample?.value
         let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.mode) == (confirmed ? [.privacy, .privacy, .media] : [.privacy, .privacy]))
         #expect(samples.compactMap(\.trigger) == (confirmed ? [.modeChange] : []))
@@ -48,7 +47,7 @@ struct PowerStationModeTests {
         ]
         for (ready, privacy) in unconfirmed {
             let reading = StationPowerMode.read(at: now, ambientOn: true, ready: ready,
-                                                privacy: privacy, media: MediaModeStatus(on: true))
+                                                privacy: privacy, mediaOn: true)
             #expect(reading.mode == .privacy)
         }
     }
@@ -62,33 +61,33 @@ struct PowerStationModeTests {
         let events = PowerSamplingEvents(sampler: sampler)
         let off = DuckModeStatus(on: false)
         let initial = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                            privacy: (off, nil), media: nil)
+                                            privacy: (off, nil), mediaOn: false)
         try await events.observeMode(initial.mode).sample?.value
         clock.advance(1)
         let request = PrivacyRequest(on: true, at: clock.date)
         let pending = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                            privacy: (off, request), media: nil)
+                                            privacy: (off, request), mediaOn: false)
         #expect(pending.mode == .privacy)
-        #expect(pending.expiration == nil)
+        #expect(pending.privacyExpiration == nil)
         try await events.observeMode(pending.mode).sample?.value
 
         clock.advance(PrivacySwitchStatus.pendingTimeout + 1)
         let display = PrivacySwitchStatus(ready: true, duck: off, requested: request, now: clock.date)
         #expect(display.shown == .confirmedNotPrivate)
         let timedOut = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                             privacy: (off, request), media: nil)
+                                             privacy: (off, request), mediaOn: false)
         try await sampler.sample(.foreground, mode: timedOut.mode)?.value
         try expectPrivateSample(in: fixture)
 
         clock.advance(1)
         let confirmed = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                              privacy: (DuckModeStatus(on: true), nil), media: nil)
+                                              privacy: (DuckModeStatus(on: true), nil), mediaOn: false)
         try await sampler.sample(.background, mode: confirmed.mode)?.value
         try expectPrivateSample(in: fixture)
 
         clock.advance(1)
         let exited = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                           privacy: (off, nil), media: MediaModeStatus(on: true))
+                                           privacy: (off, nil), mediaOn: true)
         try await events.observeMode(exited.mode).sample?.value
         let samples = try await fixture.store.load(now: clock.date).value
         #expect(samples.map(\.mode) == [.ambientOn, .privacy, .privacy, .privacy, .media])
@@ -103,27 +102,32 @@ struct PowerStationModeTests {
         let sampler = PowerSampler(battery: battery, store: fixture.store,
                                    now: { clock.date }, instant: { clock.instant })
         let events = PowerSamplingEvents(sampler: sampler)
-        let expiration = clock.date.addingTimeInterval(60)
-        let media = MediaModeStatus(on: true, expires: expiration)
         let off = DuckModeStatus(on: false)
         let host = "selected"
+        let binding = AmbientAudioBinding(hostID: host, targetID: "synthetic", connectionGeneration: UUID(),
+                                          selection: 0)
+        let expiry = PowerMediaExpiry.Deadline(binding: binding, instant: clock.instant + .seconds(60))
         var privacyLocal = [host: PrivacySwitchLocal(listeningStopped: true)]
         let initial = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                            privacy: (off, privacyLocal[host]?.request), media: media)
-        let update = events.observeMode(initial.mode, expiration: initial.expiration)
-        #expect(update.expiration == .replace(expiration))
+                                            privacy: (off, privacyLocal[host]?.request),
+                                            mediaOn: true, mediaExpiry: expiry)
+        let update = events.observeMode(initial.mode, expiration: initial.privacyExpiration)
+        #expect(initial.mediaExpiry == expiry)
+        #expect(update.expiration == .unchanged)
         try await update.sample?.value
 
         for _ in 0..<5 {
             privacyLocal[host]?.listeningStopped = false
             clock.advance(1)
             let reading = StationPowerMode.read(at: clock.date, ambientOn: true, ready: true,
-                                                privacy: (off, privacyLocal[host]?.request), media: media)
-            let unchanged = events.observeMode(reading.mode, expiration: reading.expiration,
-                                               scheduledExpiration: expiration)
+                                                privacy: (off, privacyLocal[host]?.request),
+                                                mediaOn: true, mediaExpiry: expiry)
+            let unchanged = events.observeMode(reading.mode, expiration: reading.privacyExpiration)
+            #expect(reading.mediaExpiry == expiry)
             #expect(unchanged.sample == nil)
             #expect(unchanged.expiration == .unchanged)
         }
+        let expiration = clock.date.addingTimeInterval(60)
         let later = expiration.addingTimeInterval(60)
         let rescheduled = events.observeMode(.media, expiration: later, scheduledExpiration: expiration)
         #expect(rescheduled.expiration == .replace(later))

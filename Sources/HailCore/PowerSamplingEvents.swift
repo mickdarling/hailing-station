@@ -34,57 +34,87 @@ public final class PowerSamplingEvents {
     }
 }
 
-/// Schedules reads of the store without using the advertised wall time to decide the mode.
-public struct PowerMediaExpiry {
-    public struct Notice: Hashable, Sendable {
-        let host: HostEndpoint.Identifier
-        let generation: UUID
-        let reason: String?
-        let expires: Date
-
-        public init?(host: HostEndpoint.Identifier, generation: UUID, status: MediaModeStatus) {
-            guard status.on, let expires = status.expires else { return nil }
-            self.host = host
-            self.generation = generation
-            reason = status.reason
-            self.expires = expires
-        }
+/// Map the active stream or selected host's notices to a telemetry reading.
+@MainActor
+struct StationPowerMode {
+    struct Reading {
+        let mode: PowerMode
+        let privacyExpiration: Date?
+        let mediaExpiry: PowerMediaExpiry.Deadline?
     }
 
-    private enum Check {
-        case initial(ContinuousClock.Instant)
-        case retry(ContinuousClock.Instant)
-        case finished
-
-        var deadline: ContinuousClock.Instant? {
-            switch self {
-            case .initial(let deadline), .retry(let deadline): deadline
-            case .finished: nil
-            }
-        }
+    struct Listening {
+        let ambientOn: Bool
+        let binding: AmbientAudioBinding?
+        let recoveryPending: Bool
     }
 
-    private var checks: [Notice: Check] = [:]
+    weak var connections: HostConnectionStore?
+    let selectedHost: @MainActor () -> HostEndpoint.Identifier?
 
-    public init() {}
+    /// Read the active stream's notices, or the selected host's Privacy state when listening has stopped.
+    func read(at now: Date, instant: ContinuousClock.Instant) -> Reading {
+        guard let connections else { return Reading(mode: .privacy, privacyExpiration: nil, mediaExpiry: nil) }
+        let controller = connections.ambientController
+        let ambientOn = controller?.isOn == true
+        let binding = controller?.binding
+        let host = ambientOn ? binding?.hostID : selectedHost()
+        guard let host else { return Reading(mode: .privacy, privacyExpiration: nil, mediaExpiry: nil) }
+        return Self.read(
+            at: now, instant: instant, in: connections, host: host,
+            listening: Listening(ambientOn: ambientOn, binding: binding,
+                                 recoveryPending: controller?.reconnect.isPending != false)
+        )
+    }
 
-    public mutating func nextDeadline(
-        for notices: Set<Notice>, wallNow: Date, instant: ContinuousClock.Instant, timerFired: Bool = false
-    ) -> ContinuousClock.Instant? {
-        checks = checks.filter { notices.contains($0.key) }
-        for notice in notices {
-            switch checks[notice] {
-            case nil:
-                let remaining = max(0, notice.expires.timeIntervalSince(wallNow))
-                checks[notice] = .initial(instant + .seconds(remaining))
-            case .initial(let deadline) where timerFired && deadline <= instant:
-                // The store can still report Media if our estimate led its deadline. Give it one more read.
-                checks[notice] = .retry(instant + .seconds(1))
-            case .retry(let deadline) where timerFired && deadline <= instant:
-                checks[notice] = .finished
-            default: break
+    private static func canUseAmbientNotices(
+        for binding: AmbientAudioBinding?, snapshot: HostConnectionSnapshot?, recoveryPending: Bool
+    ) -> Bool {
+        guard let binding, let snapshot else { return false }
+        // Recovery owns Privacy reassertion without creating a local switch request.
+        return snapshot.state == .ready && snapshot.id == binding.hostID
+            && snapshot.connectionGeneration == binding.connectionGeneration
+            && !recoveryPending
+    }
+
+    /// Both classification and timer scheduling use the same receipt-time deadline.
+    static func read(
+        at now: Date, instant: ContinuousClock.Instant, in connections: HostConnectionStore,
+        host: HostEndpoint.Identifier, listening: Listening
+    ) -> Reading {
+        let snapshot = connections.snapshots[host]
+        let ready = listening.ambientOn ? canUseAmbientNotices(
+            for: listening.binding, snapshot: snapshot, recoveryPending: listening.recoveryPending
+        ) : snapshot?.state == .ready
+        let mediaBinding = listening.ambientOn && ready ? listening.binding : nil
+        // Reading the status also tracks every notice, including an identical refresh.
+        let status = mediaBinding.flatMap { connections.mediaMode[$0.hostID] }
+        let expiry = mediaBinding.flatMap { binding in
+            connections.mediaDeadline(for: binding.hostID).map {
+                PowerMediaExpiry.Deadline(binding: binding, instant: $0)
             }
         }
-        return checks.values.compactMap(\.deadline).min()
+        let mediaOn = expiry.map { instant < $0.instant } ?? (status?.on == true)
+        return read(
+            at: now, ambientOn: listening.ambientOn, ready: ready,
+            privacy: (connections.duckMode[host], connections.privacyLocal[host]?.request),
+            mediaOn: mediaOn, mediaExpiry: expiry
+        )
+    }
+
+    static func read(
+        at now: Date, ambientOn: Bool, ready: Bool, privacy: (notice: DuckModeStatus?, request: PrivacyRequest?),
+        mediaOn: Bool, mediaExpiry: PowerMediaExpiry.Deadline? = nil
+    ) -> Reading {
+        // The station switch can stop showing a request while the store still awaits the host's notice.
+        let confirmedOff = ready && privacy.request == nil && privacy.notice?.on == false
+        let mode: PowerMode = switch (confirmedOff, ambientOn, mediaOn) {
+        case (false, _, _): .privacy
+        case (true, false, _): .ambientOff
+        case (true, true, true): .media
+        case (true, true, false): .ambientOn
+        }
+        return Reading(mode: mode, privacyExpiration: privacy.notice?.expires.flatMap { $0 > now ? $0 : nil },
+                       mediaExpiry: mediaExpiry)
     }
 }
