@@ -149,11 +149,7 @@ public final class AmbientReplyEchoGuard: Sendable {
     /// Call after `ManagedAudioSession` has activated a play-and-record session.
     @MainActor
     public func echoCancelledCapture() throws -> any AudioCapturing {
-        let engine = AVAudioEngine()
-        _ = engine.mainMixerNode // Wire the output path before the engine first starts.
-        let capture = try Self.voiceProcessingCapture(engine: engine)
-        let routing = CaptureReplyRouting(engine: engine, route: route, echoGuard: self, cancelsEcho: true)
-        return EchoMaskedCapture(capture: Self.watchingForStalls(capture, routing), echoGuard: self, routing: routing)
+        try echoCancelledCapture(using: Self.voiceProcessingCapture)
     }
 
     /// Ambient engines restart themselves when they stall (#443). A restart also drops a reply the stall froze on
@@ -248,13 +244,26 @@ extension AmbientReplyEchoGuard {
     #endif
 
     @MainActor
+    private func echoCancelledCapture(using make: (AVAudioEngine) throws -> any AudioCapturing)
+        throws -> any AudioCapturing {
+        let engine = AVAudioEngine()
+        _ = engine.mainMixerNode // Wire the output path before the engine first starts.
+        let capture = try make(engine)
+        let routing = CaptureReplyRouting(engine: engine, route: route, echoGuard: self, cancelsEcho: true)
+        return EchoMaskedCapture(capture: Self.watchingForStalls(capture, routing), echoGuard: self, routing: routing)
+    }
+
+    @MainActor
     func ambientCapture(
         mode: AmbientCaptureMode, referenceSink: AmbientEchoReferenceCapture.Sink?,
         referenceOperations: AmbientEchoReferenceCapture.Operations? = nil,
-        plainCapture: @MainActor (AVAudioEngine) -> any AudioCapturing = { AVAudioEngineCapture(engine: $0) }
+        plainCapture: @MainActor (AVAudioEngine) -> any AudioCapturing = { AVAudioEngineCapture(engine: $0) },
+        voiceCapture: @MainActor (AVAudioEngine) throws -> any AudioCapturing = {
+            try AmbientReplyEchoGuard.voiceProcessingCapture(engine: $0)
+        }
     ) throws -> any AudioCapturing {
         switch mode {
-        case .voiceProcessing: return try echoCancelledCapture()
+        case .voiceProcessing: return try echoCancelledCapture(using: voiceCapture)
         case .plain:
             let engine = AVAudioEngine()
             _ = engine.mainMixerNode // Wire the output path before the engine first starts.
@@ -784,34 +793,101 @@ final class EchoMaskedCapture: AudioCapturing {
     ) -> Task<Void, Never> {
         #if os(macOS)
         let liveEcho = (capture as? AVAudioEngineCapture)?.liveEcho
+        let staging = liveEcho.map(Self.echoStaging)
         #endif
         let routing = routing
         let echoGuard = echoGuard
         return Task.detached {
+            #if os(macOS)
+            var ingress = staging
+            #endif
             for await buffer in source {
                 echoGuard.proactiveActivity.observe(buffer.pcmBuffer, capturedAt: buffer.capturedAt,
                                                     capture: captureToken)
                 echoGuard.observeSegmentOnset(buffer.pcmBuffer)
                 #if os(macOS)
-                if let liveEcho, liveEcho.preference.isEnabled {
-                    let decision = echoGuard.evaluateMask(capture: captureToken)
-                    let selection = await liveEcho.stage(buffer, decision: decision)
-                    if decision.reason != nil || !decision.current {
-                        AmbientReplyEchoGuard.silence(buffer.pcmBuffer)
-                    }
-                    continuation.yield(buffer.selecting(selection))
+                if let forwarded = ingress?.maskAndStage(buffer, guard: echoGuard, capture: captureToken) {
+                    continuation.yield(forwarded)
                     continue
                 }
                 #endif
                 echoGuard.silenceIfMasking(buffer.pcmBuffer, capture: captureToken)
                 continuation.yield(buffer)
             }
+            #if os(macOS)
+            if let ingress {
+                ingress.finish()
+                continuation.finish()
+            }
+            #endif
             echoGuard.proactiveActivity.endCapture(captureToken)
             await echoGuard.endMaskingReport(captureToken)
             await routing?.detach()
             continuation.finish()
         }
     }
+
+    #if os(macOS)
+    @MainActor
+    private static func echoStaging(_ owner: AmbientLiveEchoCapture) -> EchoStaging {
+        let (stream, staging) = AsyncStream<AmbientLiveEchoCapture.Staged>.makeStream(
+            bufferingPolicy: .bufferingNewest(AmbientLiveEchoCapture.stagingCapacity))
+        Task { @MainActor [weak owner] in
+            for await input in stream { owner?.stage(input) }
+        }
+        return EchoStaging(staging: staging, preference: owner.preference)
+    }
+
+    private struct EchoStaging: Sendable {
+        let staging: AsyncStream<AmbientLiveEchoCapture.Staged>.Continuation
+        let preference: MacAmbientEchoPreference
+        private var reply: UInt64?
+        private var permit = AmbientLiveEchoCapture.Revocation()
+
+        init(staging: AsyncStream<AmbientLiveEchoCapture.Staged>.Continuation, preference: MacAmbientEchoPreference) {
+            self.staging = staging
+            self.preference = preference
+        }
+
+        func finish() {
+            permit.revoke()
+            staging.finish()
+        }
+
+        mutating func maskAndStage(_ buffer: AudioCaptureBuffer, guard echoGuard: AmbientReplyEchoGuard, capture: UUID)
+            -> AudioCaptureBuffer? {
+            guard let revision = preference.enabledRevision else { return nil }
+            let decision = echoGuard.evaluateMask(capture: capture)
+            if reply != decision.policy.reply {
+                reply = decision.policy.reply
+                permit = AmbientLiveEchoCapture.Revocation()
+            }
+            let selection = offer(buffer, decision: decision, revision: revision)
+            if decision.reason != nil || !decision.current { AmbientReplyEchoGuard.silence(buffer.pcmBuffer) }
+            return buffer.selecting(selection)
+        }
+
+        private func offer(_ buffer: AudioCaptureBuffer, decision: AmbientReplyEchoGuard.MaskDecision, revision: UInt64)
+            -> AmbientLiveEchoCapture.Selection? {
+            let eligible = decision.current && decision.reason == .plainCapture
+                && decision.policy.enablement == revision
+            let raw = eligible && permit.isCurrent && buffer.echoSource != nil ? buffer.echoStagingCopy() : nil
+            if eligible && raw == nil { permit.revoke() }
+            let selection = raw.map { buffer in
+                AmbientLiveEchoCapture.Selection(capturedAt: buffer.capturedAt, permit: permit) { [preference] in
+                    preference.enabledRevision == revision
+                }
+            }
+            let item = AmbientLiveEchoCapture.Staged(source: buffer.echoSource, decision: decision, raw: raw,
+                                                     selection: selection)
+            if case .dropped(let dropped) = staging.yield(item) {
+                dropped.selection?.invalidate()
+                selection?.invalidate()
+            }
+            return selection
+        }
+    }
+    #endif
 
     @MainActor
     func stop() {

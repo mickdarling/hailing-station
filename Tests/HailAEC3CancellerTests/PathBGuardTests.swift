@@ -4,9 +4,7 @@ import HailProtocol
 import Testing
 @testable import HailCore
 
-@Suite(.serialized)
-@MainActor
-struct PathBGuardTests {
+extension PathBTests.Guard {
     enum Loss: CaseIterable { case render, worker, device, route }
 
     @Test(arguments: Loss.allCases)
@@ -94,7 +92,7 @@ struct PathBGuardTests {
     }
 }
 
-extension PathBGuardTests {
+extension PathBTests.Guard {
     @Test func testMacAEC3OffMatchesMainAndOnWaitsForNextReply() async throws {
         let probe = PathBProbe()
         let primary = PathBFixture { probe }
@@ -185,13 +183,13 @@ extension PathBGuardTests {
         return await fixture.wire.payloads.map(\.bytes)
     }
 
-    private func input(_ fixture: PathBFixture, turn: Int, render: Bool = true) async throws {
+    func input(_ fixture: PathBFixture, turn: Int, render: Bool = true) async throws {
         if render { try fixture.render(through: fixture.sentMic + 5_760) }
         try fixture.mic()
         try await fixture.waitForEncode(turn)
     }
 
-    private func nearZero(_ samples: [Int16], packet: Int) -> Bool {
+    func nearZero(_ samples: [Int16], packet: Int) -> Bool {
         let start = packet * 1_600 + 200
         let end = start + 1_100
         return end <= samples.count && samples[start..<end].allSatisfy { abs(Int($0)) <= 1 }

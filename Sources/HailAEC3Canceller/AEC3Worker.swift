@@ -32,9 +32,8 @@ final class AEC3Worker: Sendable {
         var frames: [EchoPCMFrame] = []
         var retiredThrough = Int64.min
 
-        mutating func take(_ interval: Range<Int64>) -> [EchoPCMFrame] {
+        mutating func read(_ interval: Range<Int64>, retiring: Bool) -> [EchoPCMFrame] {
             let start = max(interval.lowerBound, retiredThrough)
-            retiredThrough = max(retiredThrough, interval.upperBound)
             let ready = frames.compactMap { frame -> EchoPCMFrame? in
                 guard let end = frame.endSample else { return nil }
                 let lower = max(start, frame.startSample)
@@ -46,8 +45,11 @@ final class AEC3Worker: Sendable {
                 return EchoPCMFrame(format: frame.format, startSample: lower,
                                     samples: Array(frame.samples[first..<(first + count)]))
             }
-            let deadline = retiredThrough
-            frames.removeAll { ($0.endSample ?? Int64.min) <= deadline }
+            if retiring {
+                let deadline = max(retiredThrough, interval.upperBound)
+                retiredThrough = deadline
+                frames.removeAll { ($0.endSample ?? Int64.min) <= deadline }
+            }
             return ready
         }
     }
@@ -142,11 +144,18 @@ final class AEC3Worker: Sendable {
         }
     }
 
-    func takeReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+    func readReady(_ interval: Range<Int64>) -> [EchoPCMFrame] {
+        mailbox.withLockIfAvailable { state in
+            if case .failed = state.diagnostics.state { return [] }
+            return state.live?.read(interval, retiring: false) ?? []
+        } ?? []
+    }
+
+    func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
         try mailbox.withLock { state throws(EchoCancellerError) in
             if case .failed(let error) = state.diagnostics.state { throw error }
             guard state.live != nil else { throw .unconfigured }
-            return state.live?.take(interval) ?? []
+            return state.live?.read(interval, retiring: true) ?? []
         }
     }
 }

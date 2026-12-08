@@ -4,9 +4,7 @@ import HailAEC3Canceller
 import Testing
 @testable import HailCore
 
-@Suite(.serialized)
-@MainActor
-struct PathBSignalTests {
+extension PathBTests.Signal {
     @Test func testMacAEC3SuppressesEchoAndPreservesNearEnd() async throws {
         let signal = AEC3TestSignal(rate: 16_000, seconds: 14, doubleTalk: true)
         let mic = signal.capture

@@ -35,22 +35,38 @@ import IOKit.audio
         })
     }
 
-    static func timingProvider(_ engine: AVAudioEngine) -> AmbientLiveEchoCapture.TimingProvider? {
-        guard let output = Self(engine), let device = output.currentDevice() else { return nil }
-        let node = engine.outputNode
-        let hardwareLatency = node.presentationLatency
+    struct TimingSource {
+        let engine: ObjectIdentifier
+        let device: @MainActor () -> AudioObjectID?
+        let latency: @MainActor () -> TimeInterval
+        let outputTime: @MainActor () -> AVAudioTime?
+        let mixerTime: @MainActor () -> AVAudioTime?
+        let clock: AmbientFrameEchoCapture.Clock
+
+        @MainActor static func live(_ engine: AVAudioEngine) -> Self? {
+            guard let output = MacAmbientEchoOutputUnit(engine) else { return nil }
+            let node = engine.outputNode
+            return Self(engine: ObjectIdentifier(engine), device: output.currentDevice,
+                        latency: { node.presentationLatency }, outputTime: { node.lastRenderTime },
+                        mixerTime: { engine.mainMixerNode.lastRenderTime }, clock: .host())
+        }
+    }
+
+    static func timingProvider(
+        _ engine: AVAudioEngine, read: @MainActor (AVAudioEngine) -> TimingSource? = TimingSource.live
+    ) -> AmbientLiveEchoCapture.TimingProvider? {
+        guard let source = read(engine), let device = source.device() else { return nil }
+        let hardwareLatency = source.latency()
         let isCurrent: @MainActor () -> Bool = {
-            output.currentDevice() == device && node.presentationLatency == hardwareLatency
+            source.device() == device && source.latency() == hardwareLatency
         }
         return .init(isCurrent: isCurrent, measure: { route in
-            let mixer = engine.mainMixerNode
-            guard isCurrent(), let before = node.lastRenderTime, let mixed = mixer.lastRenderTime,
-                  let after = node.lastRenderTime else { return nil }
-            let clock = AmbientFrameEchoCapture.Clock.host()
-            guard let measurement = Self.measure(mixer: .init(mixed), output: .init(before),
-                confirmedOutput: .init(after), hardwareLatency: hardwareLatency, clock: clock),
+            guard isCurrent(), let before = source.outputTime(), let mixed = source.mixerTime(),
+                  let after = source.outputTime(),
+                  let measurement = Self.measure(mixer: .init(mixed), output: .init(before),
+                    confirmedOutput: .init(after), hardwareLatency: hardwareLatency, clock: source.clock),
                   isCurrent(), route.isValid else { return nil }
-            return .init(route: route, replyEngine: ObjectIdentifier(engine),
+            return .init(route: route, replyEngine: source.engine,
                          mixerToPlayoutNanoseconds: measurement.delay, uncertaintyNanoseconds: measurement.error,
                          renderAnchor: .init(mixed))
         })

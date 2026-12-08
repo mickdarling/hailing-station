@@ -81,15 +81,19 @@ private final class PrivatePathBCapture {
         let preference = MacAmbientEchoPreference(enabled: true)
         let options = AmbientLiveEchoCapture.Options(
             preference: preference, capture: taps.referenceOperations.capture,
-            install: { [weak self] _, tap in
+            nativeTap: .init(inspect: { _ in
+                .init(running: true, manual: false, ownsMixer: true, outputBuses: 1, directOutput: true,
+                      format: AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+            }, attach: { [weak self] _, _, _, tap in
                 self?.renderTap = tap
                 return { [weak self] in self?.renderTap = nil }
-            }, qualify: { _ in MacAmbientEchoRoute(observers: [], qualify: { .roomSpeaker }) },
-            timing: { engine in
-                .init(isCurrent: { true }, measure: { route in
-                    .init(route: route, replyEngine: ObjectIdentifier(engine), mixerToPlayoutNanoseconds: 0,
-                          uncertaintyNanoseconds: 0)
-                })
+            }), qualify: { _ in MacAmbientEchoRoute(observers: [], qualify: { .roomSpeaker }) },
+            readTiming: { engine in
+                let mixer = AVAudioTime(hostTime: Self.origin, sampleTime: 0, atRate: 48_000)
+                let output = AVAudioTime(hostTime: Self.origin - 1_000_000, sampleTime: 0, atRate: 48_000)
+                return .init(engine: ObjectIdentifier(engine), device: { 1 }, latency: { 0.001 },
+                             outputTime: { output }, mixerTime: { mixer },
+                             clock: .init(ticks: { Self.origin }, nanoseconds: { $0 }))
             }, clock: .init(ticks: { Self.origin }, nanoseconds: { $0 }), makeCanceller: { LivePCM() }
         )
         return echoGuard.macAmbientCapture(engine: AVAudioEngine(), options: options)
@@ -115,20 +119,33 @@ private final class PrivatePathBCapture {
     private final class LivePCM: LiveFrameEchoCanceller {
         var diagnostics: EchoDiagnostics { .init(state: .ready) }
         var outputLatencySamples: Int64 { 0 }
-        private var samples: [EchoPCMFrame] = []
+        private let output = Output()
 
         func configure(format: EchoPCMFormat) throws(EchoCancellerError) {}
         func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError) {}
         func render(reference: EchoPCMFrame) throws(EchoCancellerError) {}
-        func submit(capture: EchoPCMFrame) throws(EchoCancellerError) { samples.append(capture) }
+        func submit(capture: EchoPCMFrame) throws(EchoCancellerError) { output.samples.withLock { $0.append(capture) } }
         func process(capture: EchoPCMFrame) throws(EchoCancellerError)
             -> (frame: EchoPCMFrame, diagnostics: EchoDiagnostics) { throw .processingFailed }
-        func takeReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
-            let ready = samples.filter { interval.contains($0.startSample) }
-            samples.removeAll { $0.startSample < interval.upperBound }
-            return ready
+        func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] { output.read }
+
+        func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+            output.samples.withLock { samples in
+                let ready = samples.filter { interval.contains($0.startSample) }
+                samples.removeAll { $0.startSample < interval.upperBound }
+                return ready
+            }
         }
-        func reset() { samples.removeAll() }
+
+        func reset() { output.samples.withLock { $0.removeAll() } }
+    }
+
+    private final class Output: Sendable {
+        let samples = Mutex<[EchoPCMFrame]>([])
+
+        func read(_ interval: Range<Int64>) -> [EchoPCMFrame] {
+            samples.withLockIfAvailable { $0.filter { interval.contains($0.startSample) } } ?? []
+        }
     }
 }
 

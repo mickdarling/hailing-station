@@ -40,6 +40,16 @@ public struct AudioCaptureBuffer: @unchecked Sendable {
         return owned
     }
 
+    func echoStagingCopy() -> Self? {
+        guard (1...AmbientEchoTapRing.maximumFrames).contains(Int(pcmBuffer.frameLength)),
+              pcmBuffer.format.channelCount <= 8,
+              let copy = Self(copying: pcmBuffer, admissionEpoch: admissionEpoch, capturedAt: capturedAt)
+        else { return nil }
+        var staged = copy
+        staged.echoSource = echoSource
+        return staged
+    }
+
     func selecting(_ selection: AmbientLiveEchoCapture.Selection?) -> Self {
         var owned = self
         owned.echoSelection = selection

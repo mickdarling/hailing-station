@@ -7,6 +7,15 @@ import Synchronization
 import Testing
 @testable import HailCore
 
+// The deadline fixture blocks optional work on the main actor while other capture fixtures need that actor.
+@Suite(.serialized)
+enum PathBTests {
+    @MainActor @Suite struct Deadline {}
+    @MainActor @Suite struct Framing {}
+    @MainActor @Suite struct Guard {}
+    @MainActor @Suite struct Signal {}
+}
+
 @MainActor
 final class PathBFixture {
     nonisolated static let hostOrigin: UInt64 = 10_000_000_000
@@ -20,6 +29,10 @@ final class PathBFixture {
     var route: EchoRouteClass = .roomSpeaker
     var proof: Proof = .matching
     var setup: Setup = .install
+    var preflight: Preflight = .qualified
+    var mobileMode: AmbientCaptureMode?
+    var voiceInstalls = 0
+    var plainInstalls = 0
     var storage: AmbientEchoTapRing.Storage = .live
     var renderTap: AudioEngineOperations.Tap?
     var micTap: AudioEngineOperations.Tap?
@@ -38,6 +51,7 @@ final class PathBFixture {
     let baseline: Bool
     lazy var streamer = makeStreamer()
 
+    enum Preflight: CaseIterable { case qualified, stopped, manual, foreignMixer, noBus, disconnected, invalidPCM }
     enum Setup: CaseIterable { case install, unavailable, throwsError }
     enum Proof: CaseIterable { case matching, absent, wrongEngine }
 
@@ -72,13 +86,22 @@ final class PathBFixture {
     }
 
     private func makeCapture() -> (any AudioCapturing)? {
+        if let mobileMode {
+            return try? echoGuard.ambientCapture(mode: mobileMode, referenceSink: nil, plainCapture: { engine in
+                plainInstalls += 1
+                return makeInput(engine)
+            }, voiceCapture: { engine in
+                voiceInstalls += 1
+                return makeInput(engine)
+            })
+        }
         if baseline {
             return try? echoGuard.ambientCapture(mode: .plain, plainCapture: { engine in
-                AVAudioEngineCapture(engine: engine, notificationCenter: .default, operations: capture)
+                makeInput(engine)
             })
         }
         let options = AmbientLiveEchoCapture.Options(
-            preference: preference, capture: capture, install: install, qualify: qualify, timing: timing,
+            preference: preference, capture: capture, nativeTap: nativeTap, qualify: qualify, readTiming: readTiming,
             storage: storage, clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 }),
             makeCanceller: { [unowned self] in
                 factoryCalls += 1
@@ -88,26 +111,37 @@ final class PathBFixture {
         return echoGuard.macAmbientCapture(engine: engine, options: options)
     }
 
+    private func makeInput(_ engine: AVAudioEngine) -> AVAudioEngineCapture {
+        AVAudioEngineCapture(engine: engine, notificationCenter: .default, operations: capture)
+    }
+
     private func makeStreamer() -> AmbientAudioStreamer? {
         makeCapture().map {
             AmbientAudioStreamer(capture: $0, maxBacklogChunks: 20, makeStreamID: { UUID() },
                                  beforeEncode: { [wire] in await wire.enter() },
                                  afterEncode: { [wire] in await wire.encoded() },
-                                 send: { [wire] in await wire.send($0) })
+                                 send: { [wire] in try await wire.send($0) })
         }
     }
 
-    private func install(_ engine: AVAudioEngine, tap: @escaping AudioEngineOperations.Tap) throws
-        -> (@MainActor () -> Void)? {
-        #expect(running && player.engine === engine)
-        installs += 1
-        if setup == .unavailable { return nil }
-        if setup == .throwsError { throw EchoCancellerError.graphUnavailable }
-        renderTap = tap
-        return { [weak self] in
-            self?.renderTap = nil
-            self?.removals += 1
-        }
+    var nativeTap: AmbientEchoReferenceCapture.LiveRender.NativeTap {
+        .init(inspect: { [unowned self] engine in
+            if running { #expect(player.engine === engine) }
+            let format = AVAudioFormat(standardFormatWithSampleRate: preflight == .invalidPCM ? 192_000 : 48_000,
+                                       channels: 1)
+            return .init(running: preflight != .stopped && setup != .unavailable, manual: preflight == .manual,
+                         ownsMixer: preflight != .foreignMixer, outputBuses: preflight == .noBus ? 0 : 1,
+                         directOutput: preflight != .disconnected, format: format)
+        }, attach: { [unowned self] _, frames, format, tap in
+            installs += 1
+            if setup == .throwsError { throw EchoCancellerError.graphUnavailable }
+            #expect(frames == 4_800 && format == nil)
+            renderTap = tap
+            return { [weak self] in
+                self?.renderTap = nil
+                self?.removals += 1
+            }
+        })
     }
 
     private func qualify(_ engine: AVAudioEngine) -> MacAmbientEchoRoute {
@@ -119,31 +153,22 @@ final class PathBFixture {
         }], qualify: { route })
     }
 
-    private func timing(_ engine: AVAudioEngine) -> AmbientLiveEchoCapture.TimingProvider? {
+    private func readTiming(_ engine: AVAudioEngine) -> MacAmbientEchoOutputUnit.TimingSource? {
         #expect(running && player.engine === engine)
         timingCalls += 1
-        return .init(isCurrent: { [unowned self] in bindingCurrent }, measure: { [unowned self] route in
-            if proof == .absent { return nil }
-            let actual = try? controlledProof()
-            return actual.flatMap { measurement in
-                .init(route: route, replyEngine: ObjectIdentifier(proof == .matching ? engine : player.otherEngine),
-                      mixerToPlayoutNanoseconds: measurement.delay, uncertaintyNanoseconds: measurement.error)
-            }
-        })
+        let proofEngine = proof == .wrongEngine ? player.otherEngine : engine
+        return .init(engine: ObjectIdentifier(proofEngine), device: { [unowned self] in bindingCurrent ? 1 : 2 },
+                     latency: { 0.001 }, outputTime: { [unowned self] in
+            guard proof != .absent else { return nil }
+            let mixer = Self.stamp(rendered)
+            return AVAudioTime(hostTime: mixer.hostTime - 1_000_000, sampleTime: mixer.sampleTime,
+                               atRate: mixer.sampleRate)
+        }, mixerTime: { [unowned self] in Self.stamp(rendered) },
+                     clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 }))
     }
 }
 
 extension PathBFixture {
-    // The offset is zero in this fixture because the mixer anchor is already later by the presentation latency.
-    private func controlledProof() throws -> (delay: Int64, error: UInt64) {
-        let mixer = Self.stamp(0)
-        let output = AVAudioTime(hostTime: Self.hostOrigin - 1_000_000, sampleTime: 0, atRate: 48_000)
-        return try #require(MacAmbientEchoOutputUnit.measure(
-            mixer: .init(mixer), output: .init(output), confirmedOutput: .init(output), hardwareLatency: 0.001,
-            clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 })
-        ))
-    }
-
     func mic(_ frames: Int = 4_800, sample: (Int) -> Int16 = { _ in 2_000 }) throws {
         let tap = try #require(micTap)
         let position = sentMic
@@ -167,8 +192,10 @@ extension PathBFixture {
         try await Self.wait { [wire] in await wire.encodeCount >= count }
     }
 
-    static func wait(_ predicate: @escaping @Sendable () async -> Bool) async throws {
-        let end = ContinuousClock.now.advanced(by: .seconds(6))
+    nonisolated static func wait(
+        until end: ContinuousClock.Instant = .now.advanced(by: .seconds(6)),
+        _ predicate: @escaping @Sendable () async -> Bool
+    ) async throws {
         while !(await predicate()) {
             try #require(ContinuousClock.now < end)
             try await Task.sleep(for: .milliseconds(2))
@@ -214,9 +241,13 @@ final class PathBPlayer: ReplyAudioPlaying, CaptureRoutedReplies {
 
 actor PathBWire {
     private(set) var payloads: [AudioPayload] = []
+    private(set) var sendTimes: [ContinuousClock.Instant] = []
     private(set) var entered = 0
-    private(set) var encodeCount = 0
+    private(set) var encodeTimes: [ContinuousClock.Instant] = []
+    var encodeCount: Int { encodeTimes.count }
     private var pauseAt: Int?
+    private var failSequence: Int?
+    private(set) var failed = false
     private var paused: CheckedContinuation<Void, Never>?
 
     func pause(on turn: Int) { pauseAt = turn }
@@ -231,16 +262,28 @@ actor PathBWire {
         paused = nil
     }
 
-    func encoded() { encodeCount += 1 }
-    func send(_ payload: AudioPayload) { payloads.append(payload) }
+    func encoded() { encodeTimes.append(.now) }
+    func fail(on sequence: Int) { failSequence = sequence }
+    func send(_ payload: AudioPayload) throws {
+        if payload.sequence == failSequence {
+            failed = true
+            failSequence = nil
+            throw EchoCancellerError.processingFailed
+        }
+        payloads.append(payload)
+        sendTimes.append(.now)
+    }
 }
 
 final class PathBProbe: LiveFrameEchoCanceller {
     var outputLatencySamples: Int64 { 0 }
     var diagnostics = EchoDiagnostics(state: .ready)
-    var frames: [EchoPCMFrame] = []
+    private let output = Output()
     var fail = false
-    var stalled = false
+    var stalled: Bool {
+        get { output.state.withLock { $0.stalled } }
+        set { output.state.withLock { $0.stalled = newValue } }
+    }
     var submissions = 0
     var resets = 0
     var value: (Int64) -> Int16 = { _ in 9_000 }
@@ -252,8 +295,9 @@ final class PathBProbe: LiveFrameEchoCanceller {
         guard !fail else { throw .processingFailed }
         submissions += 1
         let end = capture.endSample ?? capture.startSample
-        frames.append(EchoPCMFrame(format: capture.format, startSample: capture.startSample,
-                                   samples: (capture.startSample..<end).map(value)))
+        let frame = EchoPCMFrame(format: capture.format, startSample: capture.startSample,
+                                 samples: (capture.startSample..<end).map(value))
+        output.state.withLock { $0.frames.append(frame) }
     }
 
     func process(capture: EchoPCMFrame) throws(EchoCancellerError)
@@ -261,13 +305,31 @@ final class PathBProbe: LiveFrameEchoCanceller {
         throw .processingFailed
     }
 
-    func takeReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
-        let current = frames.filter { interval.overlaps($0.startSample..<($0.endSample ?? $0.startSample)) }
-        frames.removeAll { ($0.endSample ?? $0.startSample) <= interval.upperBound }
-        return stalled ? [] : current
+    func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] { output.read }
+
+    func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+        output.state.withLock { state in
+            let current = state.frames.filter { interval.overlaps($0.startSample..<($0.endSample ?? $0.startSample)) }
+            state.frames.removeAll { ($0.endSample ?? $0.startSample) <= interval.upperBound }
+            return state.stalled ? [] : current
+        }
     }
 
-    func reset() { resets += 1; frames.removeAll() }
+    func reset() {
+        resets += 1
+        output.state.withLock { $0.frames.removeAll() }
+    }
+
+    private final class Output: Sendable {
+        let state = Mutex((frames: [EchoPCMFrame](), stalled: false))
+
+        func read(_ interval: Range<Int64>) -> [EchoPCMFrame] {
+            state.withLockIfAvailable { state in
+                guard !state.stalled else { return [] }
+                return state.frames.filter { interval.overlaps($0.startSample..<($0.endSample ?? $0.startSample)) }
+            } ?? []
+        }
+    }
 }
 #endif
 

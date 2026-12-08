@@ -867,6 +867,7 @@ public final class MacAmbientEchoPreference: Sendable {
 
     private let state: Mutex<State>
     private let persist: @Sendable (Bool) -> Void
+    @MainActor var onDisable: [UUID: @MainActor () -> Void] = [:]
 
     init(enabled: Bool, persist: @escaping @Sendable (Bool) -> Void = { _ in }) {
         state = Mutex(State(enabled: enabled))
@@ -881,6 +882,7 @@ public final class MacAmbientEchoPreference: Sendable {
             if $0.enabled != enabled { $0.revision &+= 1 }
             $0.enabled = enabled
         }
+        if !enabled { onDisable.values.forEach { $0() } }
         persist(enabled)
     }
 }
@@ -895,9 +897,10 @@ final class AmbientLiveEchoCapture {
     @MainActor struct Options {
         let preference: MacAmbientEchoPreference
         var capture: AudioEngineOperations = .live
-        var install: AmbientEchoReferenceCapture.LiveRender.Install = AmbientEchoReferenceCapture.LiveRender.install
+        var nativeTap: AmbientEchoReferenceCapture.LiveRender.NativeTap = .live
         var qualify: @MainActor (AVAudioEngine) -> MacAmbientEchoRoute = MacAmbientEchoRoute.live
-        var timing: @MainActor (AVAudioEngine) -> TimingProvider? = MacAmbientEchoOutputUnit.timingProvider
+        var readTiming: @MainActor (AVAudioEngine) -> MacAmbientEchoOutputUnit.TimingSource? =
+            MacAmbientEchoOutputUnit.TimingSource.live
         var storage: AmbientEchoTapRing.Storage = .live
         var clock: AmbientFrameEchoCapture.Clock = .host()
         let makeCanceller: @MainActor () -> (any LiveFrameEchoCanceller)?
@@ -917,15 +920,55 @@ final class AmbientLiveEchoCapture {
         func revoke() { revoked.store(true, ordering: .sequentiallyConsistent) }
     }
 
-    struct Selection: Sendable {
-        let owner: AmbientLiveEchoCapture
-        let id = UUID()
-        let deadline: ContinuousClock.Instant
-        let span: AmbientFrameEchoCapture.LiveSpan
-        let permit: Revocation
-        let accepts: @Sendable () -> Bool
+    final class Selection: Sendable {
+        struct Ready: Sendable {
+            let read: @Sendable () -> [Int16]?
+            let accepts: @Sendable () -> Bool
+        }
 
+        let deadline: ContinuousClock.Instant
+        let permit: Revocation
+        private let output = Mutex<Ready?>(nil)
+        private let bypassed = Atomic(false)
+        private let consumed = Atomic(false)
+        private let enabled: @Sendable () -> Bool
+
+        init(capturedAt: ContinuousClock.Instant, permit: Revocation, enabled: @escaping @Sendable () -> Bool) {
+            self.enabled = enabled
+            deadline = capturedAt.advanced(by: .milliseconds(100))
+            self.permit = permit
+        }
+
+        var holds: Bool { permit.isCurrent && !bypassed.load(ordering: .acquiring) && enabled() }
+        var isConsumed: Bool { consumed.load(ordering: .acquiring) }
+        func useFallback() { bypassed.store(true, ordering: .releasing) }
         func invalidate() { permit.revoke() }
+
+        func publish(_ ready: Ready) {
+            guard holds, !isConsumed else { return }
+            output.withLock {
+                if !isConsumed { $0 = ready }
+            }
+        }
+
+        func take() -> [Int16]? {
+            defer { consumed.store(true, ordering: .releasing) }
+            guard holds, let acquired = output.withLockIfAvailable({ value in
+                let ready = value
+                value = nil
+                return ready
+            }), let ready = acquired, ready.accepts(), let samples = ready.read(), ready.accepts() else {
+                return nil
+            }
+            return samples
+        }
+    }
+
+    struct Staged: Sendable {
+        let source: AudioCaptureBuffer.Source?
+        let decision: AmbientReplyEchoGuard.MaskDecision
+        let raw: AudioCaptureBuffer?
+        let selection: Selection?
     }
 
     private struct Binding: Sendable {
@@ -945,6 +988,7 @@ final class AmbientLiveEchoCapture {
     private var attemptedTap = false
     private var rejectedReply: UInt64?
     private var episode: Episode?
+    private var refresh: Task<Void, Never>?
 
     init(engine: AVAudioEngine, routing: CaptureReplyRouting, guard echoGuard: AmbientReplyEchoGuard,
          options: Options) {
@@ -959,69 +1003,47 @@ final class AmbientLiveEchoCapture {
 
     func bind(run: UUID, installation: UUID, admission: AudioCaptureAdmission, ending: AudioCaptureAdmission) {
         binding = Binding(run: run, installation: installation, admission: admission, ending: ending)
-        if options.preference.isEnabled { installRender() }
+        preference.onDisable[installation] = { [weak self] in self?.disable() }
+        if preference.isEnabled { installRender() }
     }
 
     func unbind() {
+        if let binding { preference.onDisable.removeValue(forKey: binding.installation) }
+        disable()
+        binding = nil
+    }
+
+    private func disable() {
         if binding != nil { rejectedReply = echoGuard.echoPolicy.reply }
         retireEpisode()
         render?.close()
         render = nil
         attemptedTap = false
-        binding = nil
     }
 
-    func stage(_ buffer: AudioCaptureBuffer, decision: AmbientReplyEchoGuard.MaskDecision) -> Selection? {
+    func stage(_ input: Staged) {
+        guard let binding, let source = input.source, binding.run == source.run,
+              binding.installation == source.installation else {
+            input.selection?.useFallback()
+            return
+        }
+        let decision = input.decision
         if let episode, episode.policy.reply != decision.policy.reply { retireEpisode() }
         guard decision.current, decision.reason == .plainCapture else {
             if !decision.current || decision.reason != nil { failEpisode() }
             if episode == nil { render?.drain { _ in } }
-            return nil
+            return
         }
-        guard let binding, let source = buffer.echoSource, binding.run == source.run,
-              binding.installation == source.installation,
+        guard let selection = input.selection, let buffer = input.raw,
               !binding.ending.isPaused, binding.admission.accepts(buffer.admissionEpoch),
-              let revision = decision.policy.enablement, revision == options.preference.enabledRevision,
-              decision.policy == echoGuard.echoPolicy, rejectedReply != decision.policy.reply else {
-            failEpisode()
-            return nil
+              let revision = decision.policy.enablement, revision == preference.enabledRevision,
+              decision.policy == echoGuard.echoPolicy, rejectedReply != decision.policy.reply,
+              selection.holds else {
+            input.selection?.useFallback()
+            if let episode, episode.policy == decision.policy { failEpisode() }
+            return
         }
-        return stageEligible(buffer, source: source, binding: binding, policy: decision.policy)
-    }
-
-    func holding(_ selection: Selection) -> Bool {
-        guard selection.accepts(), let episode, episode.permit === selection.permit,
-              let timeline = episode.timeline, let render else { return false }
-        do {
-            // Render can arrive during this hold even when capture has no subsequent callback.
-            try timeline.read(render, clock: options.clock)
-            try timeline.submit(dueThrough: nil)
-            return true
-        } catch {
-            failEpisode()
-            return false
-        }
-    }
-
-    func replacement(for selection: Selection) -> [Int16]? {
-        guard let episode, episode.permit === selection.permit else { return nil }
-        guard selection.accepts(), graphIsCurrent(episode), let timeline = episode.timeline, let render else {
-            failEpisode()
-            return nil
-        }
-        do {
-            try timeline.read(render, clock: options.clock)
-            try timeline.submit(dueThrough: selection.span.normalized.upperBound)
-            let samples = try timeline.take(selection.span)
-            guard selection.accepts(), graphIsCurrent(episode), timeline.renderIsContinuous(render) else {
-                failEpisode()
-                return nil
-            }
-            return samples
-        } catch {
-            failEpisode()
-            return nil
-        }
+        stageEligible(buffer, source: source, binding: binding, policy: decision.policy, selection: selection)
     }
 }
 
@@ -1029,53 +1051,98 @@ extension AmbientLiveEchoCapture {
     private func installRender() {
         guard !attemptedTap, routing.hasSameEnginePlayer, options.capture.isRunning(engine) else { return }
         attemptedTap = true
-        render = AmbientEchoReferenceCapture.LiveRender.make(engine: engine, install: options.install,
+        render = AmbientEchoReferenceCapture.LiveRender.make(engine: engine, native: options.nativeTap,
                                                              storage: options.storage)
     }
 
     private func stageEligible(
         _ buffer: AudioCaptureBuffer, source: AudioCaptureBuffer.Source, binding: Binding,
-        policy: AmbientReplyEchoGuard.EchoPolicy
-    ) -> Selection? {
+        policy: AmbientReplyEchoGuard.EchoPolicy, selection: Selection
+    ) {
         installRender()
-        guard let render, let episode = qualify(policy) else { return nil }
-        guard graphIsCurrent(episode), episode.permit.isCurrent else { failEpisode(); return nil }
-        let prepared = prepareTimeline(episode, render: render)
-        guard let timeline = prepared else { render.drain { _ in }; return nil }
+        guard let render, let episode = qualify(policy, permit: selection.permit),
+              let timeline = prepareTimeline(episode, render: render) else {
+            selection.useFallback()
+            render?.drain { _ in }
+            return
+        }
+        guard update(episode), episode.permit === selection.permit else { selection.useFallback(); return }
         do {
-            try timeline.read(render, clock: options.clock)
-            // A tap installation only becomes usable when a qualified callback supplies PCM.
-            guard timeline.hasReference else { return nil }
-            guard let span = try timeline.addCapture(buffer.pcmBuffer, timing: source.timing, clock: options.clock)
-            else { return nil }
-            try timeline.submit(dueThrough: nil)
-            return selection(span, buffer: buffer, binding: binding, episode: episode)
+            // An installation attempt alone is not evidence of valid timestamped render PCM.
+            guard timeline.hasReference,
+                  let span = try timeline.addCapture(buffer.pcmBuffer, timing: source.timing, clock: options.clock)
+            else { selection.useFallback(); return }
+            guard episode.pending.count < Self.stagingCapacity else { throw EchoCancellerError.processingFailed }
+            episode.pending.append(Pending(selection: selection, span: span, epoch: buffer.admissionEpoch))
+            if update(episode) { scheduleRefresh() }
         } catch {
             failEpisode()
-            return nil
         }
     }
 
-    private func selection(_ span: AmbientFrameEchoCapture.LiveSpan, buffer: AudioCaptureBuffer,
-                           binding: Binding, episode: Episode) -> Selection {
-        let epoch = buffer.admissionEpoch
+    private func scheduleRefresh() {
+        guard refresh == nil, episode?.pending.isEmpty == false else { return }
+        refresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(5))
+            guard !Task.isCancelled, let self else { return }
+            refresh = nil
+            if let episode, update(episode) { scheduleRefresh() }
+        }
+    }
+
+    /// Only this optional producer drains and submits. The encoder reads published results without driving AEC.
+    private func update(_ episode: Episode) -> Bool {
+        guard let timeline = episode.timeline, let render, graphIsCurrent(episode), episode.permit.isCurrent,
+              episode.policy == echoGuard.echoPolicy, preference.enabledRevision == episode.policy.enablement,
+              let binding else { failEpisode(); return false }
+        do {
+            while let first = episode.pending.first, first.selection.isConsumed {
+                // Missing complete reference coverage at selection latches masking through the tail.
+                try timeline.submit(dueThrough: first.span.normalized.upperBound)
+                try timeline.retire(first.span)
+                episode.pending.removeFirst()
+            }
+            try timeline.read(render, clock: options.clock)
+            try timeline.submit(dueThrough: nil)
+            for item in episode.pending {
+                guard binding.admission.accepts(item.epoch) else { failEpisode(); return false }
+                publish(item, episode: episode, timeline: timeline, render: render, binding: binding)
+            }
+            return true
+        } catch {
+            failEpisode()
+            return false
+        }
+    }
+
+    private func publish(_ item: Pending, episode: Episode, timeline: AmbientFrameEchoCapture.LiveTimeline,
+                         render: AmbientEchoReferenceCapture.LiveRender, binding: Binding) {
+        guard let read = timeline.reader(for: item.span) else { return }
         let permit = episode.permit
         let policy = episode.policy
         let qualification = episode.qualification
-        let preference = options.preference
-        let accepts: @Sendable () -> Bool = { [echoGuard] in
-            permit.isCurrent && qualification.isValid && echoGuard.echoPolicy == policy
+        let faults = timeline.renderFaults
+        let epoch = item.epoch
+        item.selection.publish(.init(read: read, accepts: { [echoGuard, preference] in
+            permit.isCurrent && qualification.isValid && render.publication.faults == faults
+                && echoGuard.echoPolicy == policy && preference.enabledRevision == policy.enablement
                 && binding.admission.accepts(epoch) && !binding.ending.isPaused
-                && preference.enabledRevision == policy.enablement
-        }
-        return Selection(owner: self, deadline: buffer.capturedAt.advanced(by: .milliseconds(100)),
-                         span: span, permit: permit, accepts: accepts)
+        }))
     }
 
-    private func qualify(_ policy: AmbientReplyEchoGuard.EchoPolicy) -> Episode? {
+    private struct Pending: Sendable {
+        let selection: Selection
+        let span: AmbientFrameEchoCapture.LiveSpan
+        let epoch: UInt64
+    }
+
+    nonisolated static let stagingCapacity = 8
+
+    private func qualify(_ policy: AmbientReplyEchoGuard.EchoPolicy, permit: Revocation) -> Episode? {
         if let episode { return episode }
         guard routing.hasSameEnginePlayer, options.capture.isRunning(engine),
-              let timing = options.timing(engine), timing.isCurrent() else { return nil }
+              let timing = MacAmbientEchoOutputUnit.timingProvider(engine, read: options.readTiming),
+              timing.isCurrent() else { return nil }
         let route = options.qualify(engine)
         guard routing.hasSameEnginePlayer, let qualification = route.takeSpeakerQualification(), timing.isCurrent()
         else {
@@ -1083,7 +1150,8 @@ extension AmbientLiveEchoCapture {
             rejectedReply = policy.reply
             return nil
         }
-        let episode = Episode(policy: policy, route: route, qualification: qualification, timing: timing)
+        let episode = Episode(policy: policy, route: route, qualification: qualification, timing: timing,
+                              permit: permit)
         self.episode = episode
         return episode
     }
@@ -1113,6 +1181,8 @@ extension AmbientLiveEchoCapture {
     }
 
     private func retireEpisode() {
+        refresh?.cancel()
+        refresh = nil
         episode?.permit.revoke()
         episode?.timeline?.reset()
         episode?.route.stopObserving()
@@ -1124,11 +1194,13 @@ extension AmbientLiveEchoCapture {
         let route: MacAmbientEchoRoute
         let qualification: MacAmbientEchoRoute.Qualification
         let timing: TimingProvider
-        let permit = Revocation()
+        let permit: Revocation
+        var pending: [Pending] = []
         var timeline: AmbientFrameEchoCapture.LiveTimeline?
 
         init(policy: AmbientReplyEchoGuard.EchoPolicy, route: MacAmbientEchoRoute,
-             qualification: MacAmbientEchoRoute.Qualification, timing: TimingProvider) {
+             qualification: MacAmbientEchoRoute.Qualification, timing: TimingProvider, permit: Revocation) {
+            self.permit = permit
             self.policy = policy
             self.route = route
             self.qualification = qualification
@@ -1237,6 +1309,7 @@ extension AmbientFrameEchoCapture {
         }
 
         var hasReference: Bool { !played.isEmpty }
+        var renderFaults: UInt64? { checkedFaults }
 
         func read(_ input: AmbientEchoReferenceCapture.LiveRender, clock: Clock) throws {
             var events: [AmbientEchoTapRing.Event] = []
@@ -1255,10 +1328,6 @@ extension AmbientFrameEchoCapture {
                 for frame in try render.pushAvailable(pcm, stamp: stamp) { try record(frame) }
             }
             checkedFaults = faults
-        }
-
-        func renderIsContinuous(_ input: AmbientEchoReferenceCapture.LiveRender) -> Bool {
-            checkedFaults == input.publication.faults
         }
 
         func addCapture(_ buffer: AVAudioPCMBuffer, timing: AmbientEchoTapRing.Timing, clock: Clock) throws
@@ -1299,30 +1368,59 @@ extension AmbientFrameEchoCapture {
             }
         }
 
-        func take(_ span: LiveSpan) throws -> [Int16]? {
-            guard let worker, let submitted else { return nil }
-            var samples: [Int64: Int16] = [:]
-            if let lastSample, span.normalized.contains(lastSample.0) { samples[lastSample.0] = lastSample.1 }
-            for frame in try worker.takeReady(in: span.normalized) {
-                guard frame.format == AmbientFrameEchoCapture.format, frame.endSample != nil
-                else { throw EchoCancellerError.invalidFrame }
-                for (index, sample) in frame.samples.enumerated() {
-                    let position = frame.startSample + Int64(index)
-                    if span.normalized.contains(position), submitted.contains(position),
-                       position - submitted.lowerBound >= worker.outputSpreadSamples,
-                       submitted.upperBound - position > worker.outputLookbehindSamples {
-                        samples[position] = sample
-                    }
-                }
-            }
+        func retire(_ span: LiveSpan) throws {
+            guard let worker, let policy = outputPolicy else { return }
+            // Retain only the shared interpolation edge for the following native span.
             let edge = span.normalized.upperBound - 1
+            let samples = try policy.samples(for: span, frames: worker.retireReady(in: span.normalized))
             lastSample = samples[edge].map { (edge, $0) }
-            return samples.isEmpty ? nil : span.expand(samples)
+        }
+
+        func reader(for span: LiveSpan) -> (@Sendable () -> [Int16]?)? {
+            guard pending.first.map({ $0.frame.startSample >= span.normalized.upperBound }) ?? true,
+                  let worker, let policy = outputPolicy else { return nil }
+            let read = worker.readyReader()
+            return {
+                let frames = read(span.normalized)
+                guard !frames.isEmpty, let samples = try? policy.samples(for: span, frames: frames),
+                      !samples.isEmpty else { return nil }
+                return span.expand(samples)
+            }
+        }
+
+        private var outputPolicy: OutputPolicy? {
+            guard let worker, let submitted else { return nil }
+            return OutputPolicy(submitted: submitted, spread: worker.outputSpreadSamples,
+                                lookbehind: worker.outputLookbehindSamples, lastSample: lastSample)
         }
 
         func reset() { worker?.reset() }
 
         private let captureID = UUID()
+    }
+
+    private struct OutputPolicy: Sendable {
+        let submitted: Range<Int64>
+        let spread: Int64
+        let lookbehind: Int64
+        let lastSample: (Int64, Int16)?
+
+        func samples(for span: LiveSpan, frames: [EchoPCMFrame]) throws -> [Int64: Int16] {
+            var samples: [Int64: Int16] = [:]
+            if let lastSample, span.normalized.contains(lastSample.0) { samples[lastSample.0] = lastSample.1 }
+            for frame in frames {
+                guard frame.format == AmbientFrameEchoCapture.format, frame.endSample != nil
+                else { throw EchoCancellerError.invalidFrame }
+                for (index, sample) in frame.samples.enumerated() {
+                    let position = frame.startSample + Int64(index)
+                    if span.normalized.contains(position), submitted.contains(position),
+                       position - submitted.lowerBound >= spread, submitted.upperBound - position > lookbehind {
+                        samples[position] = sample
+                    }
+                }
+            }
+            return samples
+        }
     }
 }
 

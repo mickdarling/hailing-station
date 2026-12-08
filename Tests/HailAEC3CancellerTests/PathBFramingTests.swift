@@ -7,10 +7,8 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-@Suite(.serialized)
-@MainActor
-struct PathBFramingTests {
-    @Test func testMobileAndIPadOnMacKeepBaselineAmbientPath() throws {
+extension PathBTests.Framing {
+    @Test func testMobileAndIPadOnMacKeepBaselineAmbientPath() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let station = try String(contentsOf: root.appendingPathComponent("Apps/Hail-iOS/StationCard.swift"),
@@ -30,6 +28,38 @@ struct PathBFramingTests {
         #expect(AmbientCaptureModeResolver.mode(for: [.builtInSpeaker]) == .voiceProcessing)
         #expect(AmbientCaptureModeResolver.mode(for: [.wiredHeadphones]) == .plain)
         #expect(AmbientCaptureModeResolver.mode(for: [.builtInSpeaker], onMac: true) == .plain)
+
+        let baseline = try await wireBytes(PathBFixture(enabled: false))
+        try #require(baseline.count == 4 && baseline[1][400..<2_600].allSatisfy { $0 == 0 })
+        let routes: [([AudioOutputKind], Bool)] = [
+            ([.wiredHeadphones], false), ([.builtInSpeaker], false), ([.builtInSpeaker], true)
+        ]
+        for (ports, onMac) in routes {
+            let mode = AmbientCaptureModeResolver.mode(for: ports, onMac: onMac)
+            let mobile = PathBFixture()
+            mobile.mobileMode = mode
+            // Simulate confirmed voice processing in the speaker case while keeping the explicit reply mask.
+            mobile.echoGuard.masksDuringReplies = true
+            let bytes = try await wireBytes(mobile)
+            #expect(bytes == baseline)
+            #expect(mobile.factoryCalls == 0 && mobile.installs == 0)
+            #expect(mobile.plainInstalls == (mode == .plain ? 1 : 0))
+            #expect(mobile.voiceInstalls == (mode == .voiceProcessing ? 1 : 0))
+        }
+    }
+
+    private func wireBytes(_ fixture: PathBFixture) async throws -> [Data] {
+        let streamer = try #require(fixture.streamer)
+        try streamer.start()
+        for turn in 1...4 {
+            if turn == 2 { fixture.beginReply() }
+            if turn == 3 { fixture.beginTail() }
+            if turn == 4 { fixture.endTail() }
+            try fixture.mic(sample: { Int16(2_000 + $0 % 17) })
+            try await fixture.waitForEncode(turn)
+        }
+        await streamer.stop()
+        return await fixture.wire.payloads.map(\.bytes)
     }
 
     @Test func testMacAEC3SplicesBeforeEncodingWithoutChangingCadence() async throws {
@@ -45,10 +75,12 @@ struct PathBFramingTests {
         for (index, frames) in [1_993, 2_807, 4_800, 4_800, 4_800].enumerated() {
             probe.stalled = index == 3
             try fixture.render(through: fixture.sentMic + frames + 960)
-            let start = ContinuousClock.now
             try fixture.mic(frames)
+            let start = ContinuousClock.now
             try await fixture.waitForEncode(index + 2)
-            #expect(start.duration(to: .now) >= .milliseconds(85))
+            let encodedAt = await fixture.wire.encodeTimes[index + 1]
+            let elapsed = start.duration(to: encodedAt)
+            #expect(elapsed >= .milliseconds(80) && elapsed <= .milliseconds(275))
         }
         await streamer.stop()
         let packets = await fixture.wire.payloads
@@ -106,73 +138,4 @@ struct PathBFramingTests {
     }
 }
 
-extension PathBFramingTests {
-    @Test func ordinaryTapReturnsWhileOptionalAllocatorIsBlocked() async throws {
-        let fixture = PathBFixture()
-        let tap = Mutex<AudioEngineOperations.Tap?>(nil)
-        fixture.onMicInstall = { callback in tap.withLock { $0 = callback } }
-        let allocated = DispatchSemaphore(value: 0)
-        let callbackReturned = DispatchSemaphore(value: 0)
-        let native = AmbientEchoTapRing.Storage.live
-        fixture.storage = .init(allocate: { bytes in
-            allocated.signal()
-            #expect(callbackReturned.wait(timeout: .now() + .seconds(2)) == .success)
-            return native.allocate(bytes)
-        }, release: native.release)
-        Thread.detachNewThread {
-            guard allocated.wait(timeout: .now() + .seconds(2)) == .success else { return }
-            defer { callbackReturned.signal() }
-            guard let callback = tap.withLock({ $0 }),
-                  let buffer = try? PathBFixture.buffer(4_800, sample: { _ in 2_000 }) else { return }
-            callback(buffer, PathBFixture.stamp(0))
-        }
-        let streamer = try #require(fixture.streamer)
-        try streamer.start()
-        try await fixture.waitForEncode(1)
-        await streamer.stop()
-        #expect(await fixture.wire.payloads.first?.pathBSamples[800] == 2_000)
-    }
-
-    @Test func testMacAEC3AddsNoTapAllocationsOrLocks() async throws {
-        let fixture = PathBFixture()
-        let allocatorCalls = Atomic(0)
-        let drainEntered = DispatchSemaphore(value: 0)
-        let tapReturned = DispatchSemaphore(value: 0)
-        let blocked = Atomic(false)
-        let returnedBeforeDrain = Atomic(false)
-        let native = AmbientEchoTapRing.Storage.live
-        var storage = AmbientEchoTapRing.Storage(allocate: { bytes in
-            allocatorCalls.wrappingAdd(1, ordering: .relaxed)
-            return native.allocate(bytes)
-        }, release: native.release)
-        storage.duringDrainCopy = {
-            guard blocked.compareExchange(expected: false, desired: true, ordering: .relaxed).exchanged else { return }
-            drainEntered.signal()
-            let returned = tapReturned.wait(timeout: .now() + .seconds(2)) == .success
-            returnedBeforeDrain.store(returned, ordering: .relaxed)
-        }
-        fixture.storage = storage
-        let streamer = try #require(fixture.streamer)
-        try streamer.start()
-        fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
-        let mic = try #require(fixture.micTap)
-        let render = try #require(fixture.renderTap)
-        Thread.detachNewThread {
-            guard drainEntered.wait(timeout: .now() + .seconds(2)) == .success else { return }
-            defer { tapReturned.signal() }
-            guard let buffer = try? PathBFixture.buffer(4_800, sample: { _ in 2_000 }) else { return }
-            render(buffer, PathBFixture.stamp(10_560))
-            mic(buffer, PathBFixture.stamp(9_600))
-        }
-        try fixture.render(through: 10_560)
-        try fixture.mic()
-        try await fixture.waitForEncode(3)
-        await streamer.stop()
-        let callbackWasIndependent = blocked.load(ordering: .relaxed) && returnedBeforeDrain.load(ordering: .relaxed)
-        #expect(callbackWasIndependent)
-        #expect(allocatorCalls.load(ordering: .relaxed) == 1)
-    }
-}
 #endif

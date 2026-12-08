@@ -92,8 +92,10 @@ public final class AEC3EchoCanceller: LiveFrameEchoCanceller {
         try submitFullBlocks(from: capture)
     }
 
-    public func takeReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
-        try worker.takeReady(in: interval)
+    public func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] { worker.readReady }
+
+    public func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+        try worker.retireReady(in: interval)
     }
 
     public func reset() {

@@ -280,13 +280,10 @@ actor AmbientCaptureBacklog {
         while true {
             if let first = buffers.first {
                 #if os(macOS)
-                if !finished, let selection = first.echoSelection, ContinuousClock.now < selection.deadline {
-                    let hold = await selection.owner.holding(selection)
-                    guard buffers.first?.echoSelection?.id == selection.id else { continue }
-                    if hold, !finished {
-                        try? await Task.sleep(until: min(selection.deadline, .now.advanced(by: .milliseconds(5))))
-                        continue
-                    }
+                if !finished, let selection = first.echoSelection, selection.holds,
+                   ContinuousClock.now < selection.deadline {
+                    try? await Task.sleep(until: min(selection.deadline, .now.advanced(by: .milliseconds(5))))
+                    continue
                 }
                 #endif
                 let buffer = buffers.removeFirst()
@@ -504,7 +501,7 @@ extension AmbientAudioStreamer {
                 continue
             }
             #if os(macOS)
-            if let selection = buffer.echoSelection, !(await preparation.substitute(selection, in: buffer)) {
+            if let selection = buffer.echoSelection, !preparation.substitute(selection, in: buffer) {
                 continue
             }
             #endif
@@ -596,10 +593,9 @@ private struct AmbientCapturePreparation: Sendable {
     }
 
     #if os(macOS)
-    func substitute(_ selection: AmbientLiveEchoCapture.Selection, in buffer: AudioCaptureBuffer) async -> Bool {
-        let samples = await selection.owner.replacement(for: selection)
+    func substitute(_ selection: AmbientLiveEchoCapture.Selection, in buffer: AudioCaptureBuffer) -> Bool {
         guard admission.accepts(buffer.admissionEpoch) else { selection.invalidate(); return false }
-        if let samples, selection.accepts() {
+        if let samples = selection.take() {
             AmbientFrameEchoCapture.LiveSpan.apply(samples, to: buffer.pcmBuffer)
         }
         return true

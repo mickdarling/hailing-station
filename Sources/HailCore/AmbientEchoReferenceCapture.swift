@@ -98,15 +98,12 @@ final class AmbientEchoReferenceFeed: Sendable {
 extension AmbientEchoReferenceCapture {
     @MainActor
     final class LiveRender {
-        typealias Install = @MainActor (AVAudioEngine, @escaping AudioEngineOperations.Tap) throws
-            -> (@MainActor () -> Void)?
-
         private let ingress: AmbientEchoReferenceFeed.Ingress
         private let drainer: AmbientEchoTapRing.Drainer
         private let port: AmbientEchoTapPort
         private let remove: @MainActor () -> Void
 
-        var publication: AmbientEchoTapRing.Publication { drainer.ring.publication }
+        nonisolated var publication: AmbientEchoTapRing.Publication { drainer.ring.publication }
         var stamp: AmbientEchoReferenceFeed.Stamp { ingress.stamp() }
 
         private init(ingress: AmbientEchoReferenceFeed.Ingress, drainer: AmbientEchoTapRing.Drainer,
@@ -117,11 +114,11 @@ extension AmbientEchoReferenceCapture {
             self.remove = remove
         }
 
-        static func make(engine: AVAudioEngine, install: Install, storage: AmbientEchoTapRing.Storage) -> LiveRender? {
+        static func make(engine: AVAudioEngine, native: NativeTap, storage: AmbientEchoTapRing.Storage) -> LiveRender? {
             let ingress = AmbientEchoReferenceFeed.Ingress()
             let drainer = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
             guard let port = try? AmbientEchoTapPort(drainer.ring) else { return nil }
-            if let remove = try? install(engine, AmbientEchoReferenceCapture.callback(port)) {
+            if let remove = try? install(engine, tap: AmbientEchoReferenceCapture.callback(port), native: native) {
                 return LiveRender(ingress: ingress, drainer: drainer, port: port, remove: remove)
             }
             port.close()
@@ -143,19 +140,59 @@ extension AmbientEchoReferenceCapture {
             port.retire(schedule: AmbientEchoTapPort.scheduleOnMain)
         }
 
-        /// The private ambient graph has one installer for this bus, with removal owned by LiveRender.
-        static func install(_ engine: AVAudioEngine, tap: @escaping AudioEngineOperations.Tap) throws
-            -> (@MainActor () -> Void)? {
-            guard engine.isRunning, !engine.isInManualRenderingMode else { return nil }
-            let mixer = engine.mainMixerNode
-            guard mixer.engine === engine, mixer.numberOfOutputs > 0 else { return nil }
-            let connections = engine.outputConnectionPoints(for: mixer, outputBus: 0)
-            guard connections.count == 1, connections.first?.node === engine.outputNode,
-                  let frames = AmbientFrameEchoCapture.renderTapFrames(mixer.outputFormat(forBus: 0)) else {
-                return nil
+        struct Graph {
+            let running: Bool
+            let manual: Bool
+            let ownsMixer: Bool
+            let outputBuses: Int
+            let directOutput: Bool
+            let format: AVAudioFormat?
+        }
+
+        struct NativeTap {
+            let inspect: @MainActor (AVAudioEngine) -> Graph
+            let attach: @MainActor (AVAudioEngine, AVAudioFrameCount, AVAudioFormat?,
+                                    @escaping AudioEngineOperations.Tap) throws -> (@MainActor () -> Void)
+
+            static let live = Self(inspect: { engine in
+                let mixer = engine.mainMixerNode
+                let buses = mixer.numberOfOutputs
+                let connections = buses > 0 ? engine.outputConnectionPoints(for: mixer, outputBus: 0) : []
+                return Graph(running: engine.isRunning, manual: engine.isInManualRenderingMode,
+                             ownsMixer: mixer.engine === engine, outputBuses: buses,
+                             directOutput: connections.count == 1 && connections.first?.node === engine.outputNode,
+                             format: buses > 0 ? mixer.outputFormat(forBus: 0) : nil)
+            }, attach: { engine, frames, format, tap in
+                let mixer = engine.mainMixerNode
+                mixer.installTap(onBus: 0, bufferSize: frames, format: format, block: tap)
+                return { mixer.removeTap(onBus: 0) }
+            })
+        }
+
+        // This is the sole installer for bus zero on the app-owned ambient graph.
+        private static var occupied: [ObjectIdentifier: UUID] = [:]
+
+        static func install(
+            _ engine: AVAudioEngine, tap: @escaping AudioEngineOperations.Tap, native: NativeTap = .live
+        ) throws -> (@MainActor () -> Void)? {
+            let key = ObjectIdentifier(engine)
+            let graph = native.inspect(engine)
+            guard graph.running, !graph.manual, graph.ownsMixer, graph.outputBuses > 0, graph.directOutput,
+                  let format = graph.format, let frames = AmbientFrameEchoCapture.renderTapFrames(format),
+                  occupied[key] == nil else { return nil }
+            let installation = UUID()
+            occupied[key] = installation
+            do {
+                let remove = try native.attach(engine, frames, nil, tap)
+                return {
+                    guard occupied[key] == installation else { return }
+                    remove()
+                    occupied.removeValue(forKey: key)
+                }
+            } catch {
+                occupied.removeValue(forKey: key)
+                throw error
             }
-            mixer.installTap(onBus: 0, bufferSize: frames, format: nil, block: tap)
-            return { mixer.removeTap(onBus: 0) }
         }
     }
 }
