@@ -3,6 +3,7 @@ import HailCore
 import SwiftUI
 #if os(macOS)
 import HailAEC3Canceller
+import Synchronization
 #endif
 #if os(macOS) && DEBUG
 import AppKit
@@ -15,10 +16,17 @@ struct HailApp: App {
     #if os(macOS)
     /// Shared by the station window and the menu-bar extra (#266).
     @State private var menuStatus = StationMenuStatus()
-    static let echoCancellers: EchoCancellerRegistry = {
+    static let makeEchoCanceller: @Sendable () -> (any LiveFrameEchoCanceller)? = {
         var registry = EchoCancellerRegistry()
         AEC3EchoCanceller.register(in: &registry)
-        return registry
+        let factories = Mutex(registry)
+        return {
+            factories.withLock { registry in
+                guard case .implementation(.frames(let frames)) = registry.resolve(platform: .mac, route: .roomSpeaker)
+                else { return nil }
+                return frames as? any LiveFrameEchoCanceller
+            }
+        }
     }()
     #endif
 

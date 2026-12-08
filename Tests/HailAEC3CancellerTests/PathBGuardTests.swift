@@ -17,7 +17,7 @@ extension PathBTests.Guard {
         fixture.beginReply()
         try fixture.mic()
         try await fixture.waitForEncode(1)
-        try await input(fixture, turn: 2)
+        try await fixture.feedAfterReady(2, probe: probe)
         try await input(fixture, turn: 3)
         try await input(fixture, turn: 4)
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
@@ -135,7 +135,7 @@ extension PathBTests.Guard {
         try streamer.start()
         fixture.beginReply()
         try await input(fixture, turn: 1)
-        try await input(fixture, turn: 2)
+        try await fixture.feedAfterReady(2, probe: probe)
         await fixture.wire.pause(on: 3)
         try fixture.render(through: fixture.sentMic + 5_760)
         try fixture.mic()

@@ -7,7 +7,7 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-// The deadline fixture blocks optional work on the main actor while other capture fixtures need that actor.
+// Keep the timing-sensitive synthetic capture fixtures serial.
 @Suite(.serialized)
 enum PathBTests {
     @MainActor @Suite struct Deadline {}
@@ -39,15 +39,23 @@ final class PathBFixture {
     var onMicInstall: ((@escaping AudioEngineOperations.Tap) -> Void)?
     var routeChanged: (@Sendable () -> Void)?
     var running = false
-    var bindingCurrent = true
-    var factoryCalls = 0
+    var bindingCurrent: Bool {
+        get { timingState.bindingCurrent.load(ordering: .relaxed) }
+        set { timingState.bindingCurrent.store(newValue, ordering: .relaxed) }
+    }
+    private let factories = FactoryCount()
+    var factoryCalls: Int { factories.count.load(ordering: .relaxed) }
     var installs = 0
     var removals = 0
     var timingCalls = 0
     var qualifications = 0
     var sentMic = 0
-    var rendered = 0
-    let make: @MainActor () -> (any LiveFrameEchoCanceller)?
+    var rendered: Int {
+        get { timingState.rendered.load(ordering: .relaxed) }
+        set { timingState.rendered.store(newValue, ordering: .relaxed) }
+    }
+    private let timingState = TimingState()
+    let make: @Sendable () -> (any LiveFrameEchoCanceller)?
     let baseline: Bool
     lazy var streamer = makeStreamer()
 
@@ -55,12 +63,21 @@ final class PathBFixture {
     enum Setup: CaseIterable { case install, unavailable, throwsError }
     enum Proof: CaseIterable { case matching, absent, wrongEngine }
 
+    private final class TimingState: Sendable {
+        let bindingCurrent = Atomic(true)
+        let rendered = Atomic(0)
+    }
+
+    private final class FactoryCount: Sendable {
+        let count = Atomic(0)
+    }
+
     private final class ReplyClock: Sendable {
         let time = Mutex(ContinuousClock.now)
     }
 
     init(enabled: Bool = true, baseline: Bool = false,
-         make: @escaping @MainActor () -> (any LiveFrameEchoCanceller)? = { PathBProbe() }) {
+         make: @escaping @Sendable () -> (any LiveFrameEchoCanceller)? = { PathBProbe() }) {
         preference = MacAmbientEchoPreference(enabled: enabled)
         self.make = make
         self.baseline = baseline
@@ -103,8 +120,8 @@ final class PathBFixture {
         let options = AmbientLiveEchoCapture.Options(
             preference: preference, capture: capture, nativeTap: nativeTap, qualify: qualify, readTiming: readTiming,
             storage: storage, clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 }),
-            makeCanceller: { [unowned self] in
-                factoryCalls += 1
+            makeCanceller: { [factories, make] in
+                factories.count.wrappingAdd(1, ordering: .relaxed)
                 return make()
             }
         )
@@ -123,7 +140,9 @@ final class PathBFixture {
                                  send: { [wire] in try await wire.send($0) })
         }
     }
+}
 
+extension PathBFixture {
     var nativeTap: AmbientEchoReferenceCapture.LiveRender.NativeTap {
         .init(inspect: { [unowned self] engine in
             if running { #expect(player.engine === engine) }
@@ -157,13 +176,16 @@ final class PathBFixture {
         #expect(running && player.engine === engine)
         timingCalls += 1
         let proofEngine = proof == .wrongEngine ? player.otherEngine : engine
-        return .init(engine: ObjectIdentifier(proofEngine), device: { [unowned self] in bindingCurrent ? 1 : 2 },
-                     latency: { 0.001 }, outputTime: { [unowned self] in
-            guard proof != .absent else { return nil }
-            let mixer = Self.stamp(rendered)
+        let timingState = timingState
+        let missing = proof == .absent
+        return .init(engine: ObjectIdentifier(proofEngine), device: {
+            timingState.bindingCurrent.load(ordering: .relaxed) ? 1 : 2
+        }, latency: { 0.001 }, outputTime: {
+            guard !missing else { return nil }
+            let mixer = Self.stamp(timingState.rendered.load(ordering: .relaxed))
             return AVAudioTime(hostTime: mixer.hostTime - 1_000_000, sampleTime: mixer.sampleTime,
                                atRate: mixer.sampleRate)
-        }, mixerTime: { [unowned self] in Self.stamp(rendered) },
+        }, mixerTime: { Self.stamp(timingState.rendered.load(ordering: .relaxed)) },
                      clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 }))
     }
 }
@@ -193,11 +215,11 @@ extension PathBFixture {
     }
 
     func feedAfterReady(_ turn: Int, probe: PathBProbe) async throws {
-        let submitted = probe.submissions
+        let prepared = probe.preparations
         await wire.pause(on: turn)
         try render(through: sentMic + 5_760)
         try mic()
-        try await encodeAfterReady(turn) { probe.submissions > submitted }
+        try await encodeAfterReady(turn) { probe.preparations > prepared }
     }
 
     func encodeAfterReady(_ turn: Int, ready: @escaping @MainActor @Sendable () -> Bool) async throws {
@@ -294,31 +316,51 @@ actor PathBWire {
     }
 }
 
-final class PathBProbe: LiveFrameEchoCanceller {
+final class PathBProbe: LiveFrameEchoCanceller, Sendable {
     var outputLatencySamples: Int64 { 0 }
-    var diagnostics = EchoDiagnostics(state: .ready)
+    let diagnostics = EchoDiagnostics(state: .ready)
     private let output = Output()
-    var fail = false
-    var stalled: Bool {
-        get { output.state.withLock { $0.stalled } }
-        set { output.state.withLock { $0.stalled = newValue } }
+    private let state = Mutex(State())
+    private struct State {
+        var fail = false
+        var submissions = 0
+        var submittedThrough: Int64 = 0
+        var preparedThrough: Int64 = 0
+        var preparations = 0
+        var resets = 0
+        var value: @Sendable (Int64) -> Int16 = { _ in 9_000 }
     }
-    var submissions = 0
-    private(set) var submittedThrough: Int64 = 0
-    var resets = 0
-    var value: (Int64) -> Int16 = { _ in 9_000 }
+
+    var fail: Bool {
+        get { state.withLock { $0.fail } }
+        set { state.withLock { $0.fail = newValue } }
+    }
+    var stalled: Bool {
+        get { output.stalled.load(ordering: .relaxed) }
+        set { output.stalled.store(newValue, ordering: .relaxed) }
+    }
+    var submissions: Int { state.withLock { $0.submissions } }
+    var preparedThrough: Int64 { state.withLock { $0.preparedThrough } }
+    var preparations: Int { state.withLock { $0.preparations } }
+    var resets: Int { state.withLock { $0.resets } }
+    var value: @Sendable (Int64) -> Int16 {
+        get { state.withLock { $0.value } }
+        set { state.withLock { $0.value = newValue } }
+    }
 
     func configure(format: EchoPCMFormat) throws(EchoCancellerError) {}
     func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError) {}
     func render(reference: EchoPCMFrame) throws(EchoCancellerError) {}
     func submit(capture: EchoPCMFrame) throws(EchoCancellerError) {
         guard !fail else { throw .processingFailed }
-        submissions += 1
         let end = capture.endSample ?? capture.startSample
-        submittedThrough = end
         let frame = EchoPCMFrame(format: capture.format, startSample: capture.startSample,
                                  samples: (capture.startSample..<end).map(value))
         output.state.withLock { $0.frames.append(frame) }
+        state.withLock {
+            $0.submissions += 1
+            $0.submittedThrough = end
+        }
     }
 
     func process(capture: EchoPCMFrame) throws(EchoCancellerError)
@@ -326,29 +368,53 @@ final class PathBProbe: LiveFrameEchoCanceller {
         throw .processingFailed
     }
 
-    func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] { output.read }
+    func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] {
+        state.withLock {
+            $0.preparedThrough = $0.submittedThrough
+            $0.preparations += 1
+        }
+        return output.read
+    }
 
     func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
         output.state.withLock { state in
-            let current = state.frames.filter { interval.overlaps($0.startSample..<($0.endSample ?? $0.startSample)) }
-            state.frames.removeAll { ($0.endSample ?? $0.startSample) <= interval.upperBound }
-            return state.stalled ? [] : current
+            let current = output.stalled.load(ordering: .relaxed) ? [] : Output.frames(in: interval, state: state)
+            state.retiredThrough = max(state.retiredThrough, interval.upperBound)
+            state.frames.removeAll { ($0.endSample ?? $0.startSample) <= state.retiredThrough }
+            return current
         }
     }
 
     func reset() {
-        resets += 1
-        output.state.withLock { $0.frames.removeAll() }
+        state.withLock { $0.resets += 1 }
+        output.state.withLock {
+            $0.frames.removeAll()
+            $0.retiredThrough = .min
+        }
     }
 
     private final class Output: Sendable {
-        let state = Mutex((frames: [EchoPCMFrame](), stalled: false))
+        struct State {
+            var frames: [EchoPCMFrame] = []
+            var retiredThrough: Int64 = .min
+        }
+        let state = Mutex(State())
+        let stalled = Atomic(false)
 
         func read(_ interval: Range<Int64>) -> [EchoPCMFrame] {
-            state.withLockIfAvailable { state in
-                guard !state.stalled else { return [] }
-                return state.frames.filter { interval.overlaps($0.startSample..<($0.endSample ?? $0.startSample)) }
-            } ?? []
+            guard !stalled.load(ordering: .relaxed) else { return [] }
+            return state.withLockIfAvailable { Self.frames(in: interval, state: $0) } ?? []
+        }
+
+        static func frames(in interval: Range<Int64>, state: State) -> [EchoPCMFrame] {
+            state.frames.compactMap { frame in
+                let lower = max(interval.lowerBound, state.retiredThrough, frame.startSample)
+                let upper = min(interval.upperBound, frame.endSample ?? frame.startSample)
+                guard lower < upper else { return nil }
+                let start = Int(lower - frame.startSample)
+                return EchoPCMFrame(format: frame.format, startSample: lower,
+                                    samples: Array(frame.samples[start..<(start + Int(upper - lower))]))
+            }
         }
     }
 }

@@ -104,7 +104,7 @@ extension AmbientEchoReferenceCapture {
         private let remove: @MainActor () -> Void
 
         nonisolated var publication: AmbientEchoTapRing.Publication { drainer.ring.publication }
-        var stamp: AmbientEchoReferenceFeed.Stamp { ingress.stamp() }
+        nonisolated var stamp: AmbientEchoReferenceFeed.Stamp { ingress.stamp() }
 
         private init(ingress: AmbientEchoReferenceFeed.Ingress, drainer: AmbientEchoTapRing.Drainer,
                      port: AmbientEchoTapPort, remove: @escaping @MainActor () -> Void) {
@@ -114,9 +114,17 @@ extension AmbientEchoReferenceCapture {
             self.remove = remove
         }
 
-        static func make(engine: AVAudioEngine, native: NativeTap, storage: AmbientEchoTapRing.Storage) -> LiveRender? {
+        struct Prepared: Sendable {
             let ingress = AmbientEchoReferenceFeed.Ingress()
-            let drainer = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
+            let drainer: AmbientEchoTapRing.Drainer
+
+            init(storage: AmbientEchoTapRing.Storage) {
+                drainer = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
+            }
+        }
+
+        static func make(engine: AVAudioEngine, native: NativeTap, prepared: Prepared) -> LiveRender? {
+            let (ingress, drainer) = (prepared.ingress, prepared.drainer)
             guard let port = try? AmbientEchoTapPort(drainer.ring) else { return nil }
             if let remove = try? install(engine, tap: AmbientEchoReferenceCapture.callback(port), native: native) {
                 return LiveRender(ingress: ingress, drainer: drainer, port: port, remove: remove)
@@ -126,13 +134,13 @@ extension AmbientEchoReferenceCapture {
             return nil
         }
 
-        func beginProof(clock: AmbientFrameEchoCapture.Clock) -> UInt64 {
+        nonisolated func beginProof(clock: AmbientFrameEchoCapture.Clock) -> UInt64 {
             let epoch = ingress.route.load(ordering: .relaxed)
             ingress.route.store(epoch &+ 1, ordering: .sequentiallyConsistent)
             return clock.ticks()
         }
 
-        func drain(_ receive: (AmbientEchoTapRing.Event) -> Void) { _ = drainer.drain(receive) }
+        nonisolated func drain(_ receive: (AmbientEchoTapRing.Event) -> Void) { _ = drainer.drain(receive) }
 
         func close() {
             port.close()

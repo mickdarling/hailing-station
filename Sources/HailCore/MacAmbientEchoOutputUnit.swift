@@ -5,18 +5,21 @@ import CoreAudio
 import IOKit.audio
 
 /// The engine can rebind its AUHAL to a new device without changing its stream format or the HAL default.
-@MainActor struct MacAmbientEchoOutputUnit {
+/// The output node is retained while the producer takes read-only timing snapshots.
+struct MacAmbientEchoOutputUnit: @unchecked Sendable {
     private let engine: AVAudioEngine
+    private let node: AVAudioOutputNode
     private let unit: AudioUnit
-
-    init?(_ engine: AVAudioEngine) {
-        guard engine.isRunning, let unit = engine.outputNode.audioUnit else { return nil }
+    @MainActor init?(_ engine: AVAudioEngine) {
+        let node = engine.outputNode
+        guard engine.isRunning, let unit = node.audioUnit else { return nil }
         self.engine = engine
+        self.node = node
         self.unit = unit
     }
 
     func currentDevice() -> AudioObjectID? {
-        guard engine.isRunning, engine.outputNode.audioUnit == unit else { return nil }
+        guard engine.isRunning, engine.outputNode === node, node.audioUnit == unit else { return nil }
         var device = kAudioObjectUnknown
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
         guard AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
@@ -25,7 +28,7 @@ import IOKit.audio
         return device
     }
 
-    func observe(_ handler: @escaping @Sendable () -> Void) throws -> (@MainActor () -> Void) {
+    @MainActor func observe(_ handler: @escaping @Sendable () -> Void) throws -> (@MainActor () -> Void) {
         let property = kAudioOutputUnitProperty_CurrentDevice
         return try AmbientEchoUnitListeners.observe(handler, add: { callback, context in
             AudioUnitAddPropertyListener(unit, property, callback, context)
@@ -35,29 +38,27 @@ import IOKit.audio
         })
     }
 
-    struct TimingSource {
+    struct TimingSource: Sendable {
         let engine: ObjectIdentifier
-        let device: @MainActor () -> AudioObjectID?
-        let latency: @MainActor () -> TimeInterval
-        let outputTime: @MainActor () -> AVAudioTime?
-        let mixerTime: @MainActor () -> AVAudioTime?
+        let device: @Sendable () -> AudioObjectID?
+        let latency: @Sendable () -> TimeInterval
+        let outputTime: @Sendable () -> AVAudioTime?
+        let mixerTime: @Sendable () -> AVAudioTime?
         let clock: AmbientFrameEchoCapture.Clock
 
         @MainActor static func live(_ engine: AVAudioEngine) -> Self? {
             guard let output = MacAmbientEchoOutputUnit(engine) else { return nil }
-            let node = engine.outputNode
             return Self(engine: ObjectIdentifier(engine), device: output.currentDevice,
-                        latency: { node.presentationLatency }, outputTime: { node.lastRenderTime },
-                        mixerTime: { engine.mainMixerNode.lastRenderTime }, clock: .host())
+                        latency: { output.node.presentationLatency },
+                        outputTime: { output.node.lastRenderTime },
+                        mixerTime: { output.engine.mainMixerNode.lastRenderTime }, clock: .host())
         }
     }
 
-    static func timingProvider(
-        _ engine: AVAudioEngine, read: @MainActor (AVAudioEngine) -> TimingSource? = TimingSource.live
-    ) -> AmbientLiveEchoCapture.TimingProvider? {
-        guard let source = read(engine), let device = source.device() else { return nil }
+    static func timingProvider(_ source: TimingSource) -> AmbientLiveEchoCapture.TimingProvider? {
+        guard let device = source.device() else { return nil }
         let hardwareLatency = source.latency()
-        let isCurrent: @MainActor () -> Bool = {
+        let isCurrent: @Sendable () -> Bool = {
             source.device() == device && source.latency() == hardwareLatency
         }
         return .init(isCurrent: isCurrent, measure: { route in

@@ -34,7 +34,15 @@ extension PathBTests.Framing {
     }
 
     @Test func testMacAEC3AddsNoTapAllocationsOrLocks() async throws {
-        try checkTapOperations()
+        if ProcessInfo.processInfo.environment[TapCounters.childVariable] == "1" {
+            try measureTapCallbacks()
+            return
+        }
+        try await TapCounters.runInChild()
+        try await callbacksReturnDuringDrain()
+    }
+
+    private func callbacksReturnDuringDrain() async throws {
         let fixture = PathBFixture()
         let allocatorCalls = Atomic(0)
         let drainEntered = DispatchSemaphore(value: 0)
@@ -76,36 +84,62 @@ extension PathBTests.Framing {
         #expect(allocatorCalls.load(ordering: .relaxed) == 1)
     }
 
-    private func checkTapOperations() throws {
-        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/HailCore")
-        let capture = try String(contentsOf: sources.appendingPathComponent("Capture.swift"), encoding: .utf8)
-        let reference = try String(contentsOf: sources.appendingPathComponent("AmbientEchoReferenceCapture.swift"),
-                                   encoding: .utf8)
-        // Explicitly audit the callback operations. Timing under contention alone cannot detect an uncontended lock.
-        #expect(capture.contains("""
-                operations.installTap(engine) { @Sendable buffer, time in
-                    delivered.increment()
-                    guard endingAdmission?.isPaused != true,
-                          let ownedBuffer = AudioCaptureAdmission.copy(buffer, through: admission) else { return }
-                    #if os(macOS)
-                    if let runID, let installation {
-                        continuation.yield(ownedBuffer.stamped(run: runID, installation: installation, time: time))
-                        return
-                    }
-                    #endif
-                    continuation.yield(ownedBuffer)
-                }
-        """))
-        #expect(reference.contains("""
-            private nonisolated static func callback(_ port: AmbientEchoTapPort) -> AudioEngineOperations.Tap {
-                { buffer, time in
-                    port.withStampedRing { ring, stamp in
-                        ring.submit(buffer, timing: AmbientEchoTapRing.Timing(time), stamp: stamp)
-                    }
-                }
-            }
-        """))
+    private func measureTapCallbacks() throws {
+        let counters = try TapCounters()
+        let mutex = Mutex(0)
+        let control = counters.measure {
+            mutex.withLock { $0 += 1 }
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: 128, alignment: 16)
+            bytes.storeBytes(of: UInt8(1), as: UInt8.self)
+            bytes.deallocate()
+        }
+        try #require(control.allocations > 0 && control.locks > 0)
+
+        let fixture = PathBFixture()
+        let prepared = AmbientEchoReferenceCapture.LiveRender.Prepared(storage: .live)
+        let render = try #require(AmbientEchoReferenceCapture.LiveRender.make(
+            engine: fixture.engine, native: fixture.nativeTap, prepared: prepared
+        ))
+        defer { render.close() }
+        let pcm = try PathBFixture.buffer(480) { _ in 2_000 }
+        let time = PathBFixture.stamp(0)
+        let renderTap = try #require(fixture.renderTap)
+        for _ in 0..<8 { renderTap(pcm, time) }
+        render.drain { _ in }
+        let renderCounts = counters.measure(repetitions: 8) { renderTap(pcm, time) }
+        #expect(renderCounts == .init(allocations: 0, locks: 0))
+
+        let baseline = try measureMic(counters, pcm: pcm, time: time, stamped: false)
+        let stamped = try measureMic(counters, pcm: pcm, time: time, stamped: true)
+        try #require(baseline.allocations > 0)
+        #expect(stamped == baseline)
+        print(TapCounters.completion)
+    }
+
+    private func measureMic(_ counters: TapCounters, pcm: AVAudioPCMBuffer, time: AVAudioTime,
+                            stamped: Bool) throws -> TapCounters.Counts {
+        let engine = AVAudioEngine()
+        var tap: AudioEngineOperations.Tap?
+        let operations = AudioEngineOperations(installTap: { _, callback in tap = callback },
+                                               removeTap: { _ in tap = nil }, start: { _ in },
+                                               stop: { _ in }, isRunning: { _ in false })
+        let input = AVAudioEngineCapture(engine: engine, notificationCenter: .default, operations: operations)
+        if stamped {
+            let guarder = AmbientReplyEchoGuard()
+            let routing = CaptureReplyRouting(engine: engine, route: ReplyRoute(),
+                                              echoGuard: guarder, cancelsEcho: false)
+            input.liveEcho = AmbientLiveEchoCapture(engine: engine, routing: routing, guard: guarder,
+                                                    options: .init(preference: .init(enabled: true)) { nil })
+        }
+        // Keeping the stream alive with no consumer exercises the same owned-copy and yield in both taps.
+        let stream = try input.start()
+        defer { input.stop() }
+        return try withExtendedLifetime(stream) {
+            let callback = try #require(tap)
+            for _ in 0..<32 { callback(pcm, time) }
+            return counters.measure(repetitions: 16) { callback(pcm, time) }
+        }
     }
 }
+
 #endif

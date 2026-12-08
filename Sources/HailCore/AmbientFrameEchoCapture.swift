@@ -851,6 +851,15 @@ extension AmbientFrameEchoCapture {
     }
 }
 
+/// An asynchronous processor that exposes ready PCM independently of capture submission.
+/// The owner serializes submission and retirement. The reader returns available output without waiting.
+public protocol LiveFrameEchoCanceller: FrameEchoCanceller {
+    func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError)
+    func submit(capture: EchoPCMFrame) throws(EchoCancellerError)
+    func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame]
+    func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame]
+}
+
 #if os(macOS)
 /// A single preference supplies the default to capture and Settings on first launch.
 public final class MacAmbientEchoPreference: Sendable {
@@ -889,9 +898,31 @@ public final class MacAmbientEchoPreference: Sendable {
 
 @MainActor
 final class AmbientLiveEchoCapture {
-    struct TimingProvider {
-        let isCurrent: @MainActor () -> Bool
-        let measure: @MainActor (MacAmbientEchoRoute.Qualification) -> AmbientFrameEchoCapture.TimingProof?
+    private let engine: AVAudioEngine
+    private let routing: CaptureReplyRouting
+    private let options: Options
+    private let producer: AmbientLiveEchoProducer
+    nonisolated let preference: MacAmbientEchoPreference
+    private let activeBinding = Mutex<Binding?>(nil)
+    private var binding: Binding? { activeBinding.withLock { $0 } }
+    private var renderSetup: Task<Void, Never>?
+    private var graph: Graph?
+
+    init(engine: AVAudioEngine, routing: CaptureReplyRouting, guard echoGuard: AmbientReplyEchoGuard,
+         options: Options) {
+        self.engine = engine
+        self.routing = routing
+        self.options = options
+        preference = options.preference
+        producer = AmbientLiveEchoProducer(echoGuard: echoGuard, preference: options.preference,
+                                           clock: options.clock, makeCanceller: options.makeCanceller)
+    }
+
+    isolated deinit { unbind() }
+
+    struct TimingProvider: Sendable {
+        let isCurrent: @Sendable () -> Bool
+        let measure: @Sendable (MacAmbientEchoRoute.Qualification) -> AmbientFrameEchoCapture.TimingProof?
     }
 
     @MainActor struct Options {
@@ -903,17 +934,11 @@ final class AmbientLiveEchoCapture {
             MacAmbientEchoOutputUnit.TimingSource.live
         var storage: AmbientEchoTapRing.Storage = .live
         var clock: AmbientFrameEchoCapture.Clock = .host()
-        let makeCanceller: @MainActor () -> (any LiveFrameEchoCanceller)?
-
-        static func live(registry: EchoCancellerRegistry) -> Self {
-            Self(preference: .shared) {
-                guard case .implementation(.frames(let frames)) = registry.resolve(platform: .mac, route: .roomSpeaker)
-                else { return nil }
-                return frames as? any LiveFrameEchoCanceller
-            }
-        }
+        let makeCanceller: @Sendable () -> (any LiveFrameEchoCanceller)?
     }
+}
 
+extension AmbientLiveEchoCapture {
     final class Revocation: Sendable {
         private let revoked = Atomic(false)
         var isCurrent: Bool { !revoked.load(ordering: .sequentiallyConsistent) }
@@ -935,7 +960,7 @@ final class AmbientLiveEchoCapture {
 
         init(capturedAt: ContinuousClock.Instant, permit: Revocation, enabled: @escaping @Sendable () -> Bool) {
             self.enabled = enabled
-            deadline = capturedAt.advanced(by: .milliseconds(100))
+            deadline = capturedAt.advanced(by: .milliseconds(AmbientLiveEchoCapture.holdMilliseconds))
             self.permit = permit
         }
 
@@ -951,7 +976,7 @@ final class AmbientLiveEchoCapture {
             }
         }
 
-        func take() -> [Int16]? {
+        func take() -> (samples: [Int16], accepts: @Sendable () -> Bool)? {
             defer { consumed.store(true, ordering: .releasing) }
             guard holds, let acquired = output.withLockIfAvailable({ value in
                 let ready = value
@@ -960,7 +985,7 @@ final class AmbientLiveEchoCapture {
             }), let ready = acquired, ready.accepts(), let samples = ready.read(), ready.accepts() else {
                 return nil
             }
-            return samples
+            return (samples, ready.accepts)
         }
     }
 
@@ -969,61 +994,209 @@ final class AmbientLiveEchoCapture {
         let decision: AmbientReplyEchoGuard.MaskDecision
         let raw: AudioCaptureBuffer?
         let selection: Selection?
+        let reservation: Reservation?
     }
 
-    private struct Binding: Sendable {
+    final class StagingBudget: Sendable {
+        fileprivate let frames = Atomic(0)
+
+        func reserve(_ count: Int) -> Reservation? {
+            let limit = Int(AmbientAudioFormat.maxPendingCaptureSeconds * Double(maximumNativeRate))
+            guard frames.wrappingAdd(count, ordering: .relaxed).newValue <= limit else {
+                frames.wrappingSubtract(count, ordering: .relaxed)
+                return nil
+            }
+            return Reservation(budget: self, frames: count)
+        }
+    }
+
+    final class Reservation: Sendable {
+        private let budget: StagingBudget
+        private let count: Int
+
+        fileprivate init(budget: StagingBudget, frames: Int) {
+            self.budget = budget
+            count = frames
+        }
+
+        deinit { budget.frames.wrappingSubtract(count, ordering: .relaxed) }
+    }
+
+    fileprivate final class Binding: Sendable {
         let run: UUID
         let installation: UUID
         let admission: AudioCaptureAdmission
         let ending: AudioCaptureAdmission
+        let lifetime = Revocation()
+        let installedRender = Mutex<AmbientEchoReferenceCapture.LiveRender?>(nil)
+
+        init(run: UUID, installation: UUID, admission: AudioCaptureAdmission, ending: AudioCaptureAdmission) {
+            self.run = run
+            self.installation = installation
+            self.admission = admission
+            self.ending = ending
+        }
+
+        var render: AmbientEchoReferenceCapture.LiveRender? { installedRender.withLock { $0 } }
     }
 
-    private let engine: AVAudioEngine
-    private let routing: CaptureReplyRouting
-    private let echoGuard: AmbientReplyEchoGuard
-    private let options: Options
-    nonisolated let preference: MacAmbientEchoPreference
-    private var binding: Binding?
-    private var render: AmbientEchoReferenceCapture.LiveRender?
-    private var attemptedTap = false
-    private var rejectedReply: UInt64?
-    private var episode: Episode?
-    private var refresh: Task<Void, Never>?
+    @MainActor
+    fileprivate final class Graph {
+        let render: AmbientEchoReferenceCapture.LiveRender
+        let binding: Binding
+        let route: MacAmbientEchoRoute
+        let qualification: MacAmbientEchoRoute.Qualification
+        let attachment: Revocation
+        let engine: ObjectIdentifier
 
-    init(engine: AVAudioEngine, routing: CaptureReplyRouting, guard echoGuard: AmbientReplyEchoGuard,
-         options: Options) {
-        self.engine = engine
-        self.routing = routing
-        self.echoGuard = echoGuard
-        self.options = options
-        preference = options.preference
+        init(render: AmbientEchoReferenceCapture.LiveRender, binding: Binding, route: MacAmbientEchoRoute,
+             qualification: MacAmbientEchoRoute.Qualification, attachment: Revocation, engine: ObjectIdentifier) {
+            self.render = render
+            self.binding = binding
+            self.route = route
+            self.qualification = qualification
+            self.attachment = attachment
+            self.engine = engine
+        }
+
+        nonisolated var isCurrent: Bool {
+            binding.lifetime.isCurrent && attachment.isCurrent && qualification.isValid
+        }
     }
 
-    isolated deinit { unbind() }
+    // Allow a callback at both ends of the hold and two producer ticks of scheduler margin.
+    // The normalizer accepts even one native frame per callback, at up to 48 kHz.
+    nonisolated static let holdMilliseconds = 100
+    nonisolated static let refreshMilliseconds = 5
+    private nonisolated static let maximumNativeRate = 48_000
+    nonisolated static let stagingCapacity =
+        (holdMilliseconds + 2 * refreshMilliseconds) * maximumNativeRate / 1_000 + 1
 
     func bind(run: UUID, installation: UUID, admission: AudioCaptureAdmission, ending: AudioCaptureAdmission) {
-        binding = Binding(run: run, installation: installation, admission: admission, ending: ending)
+        activeBinding.withLock {
+            $0 = Binding(run: run, installation: installation, admission: admission, ending: ending)
+        }
         preference.onDisable[installation] = { [weak self] in self?.disable() }
-        if preference.isEnabled { installRender() }
+        if preference.isEnabled { requestRender() }
     }
 
     func unbind() {
         if let binding { preference.onDisable.removeValue(forKey: binding.installation) }
         disable()
-        binding = nil
+        activeBinding.withLock { $0 = nil }
     }
 
     private func disable() {
-        if binding != nil { rejectedReply = echoGuard.echoPolicy.reply }
-        retireEpisode()
-        render?.close()
-        render = nil
-        attemptedTap = false
+        let previous = binding
+        previous?.lifetime.revoke()
+        if let previous {
+            activeBinding.withLock {
+                $0 = Binding(run: previous.run, installation: previous.installation,
+                             admission: previous.admission, ending: previous.ending)
+            }
+            let render = previous.installedRender.withLock {
+                let render = $0
+                $0 = nil
+                return render
+            }
+            render?.close()
+        }
+        if let graph { closeGraph(graph) }
+        renderSetup?.cancel()
+        renderSetup = nil
+        Task { [producer] in await producer.retireRevokedEpisode() }
+    }
+}
+
+extension AmbientLiveEchoCapture {
+    func consume(_ stream: AsyncStream<Staged>) {
+        Task.detached { [weak self, producer] in
+            for await input in stream {
+                guard let self else { break }
+                await producer.stage(input, owner: self)
+            }
+        }
     }
 
-    func stage(_ input: Staged) {
-        guard let binding, let source = input.source, binding.run == source.run,
-              binding.installation == source.installation else {
+    private func requestRender() {
+        guard renderSetup == nil, routing.echoAttachment?.isCurrent == true, options.capture.isRunning(engine),
+              let binding else { return }
+        renderSetup = Task { [weak self, producer, storage = options.storage] in
+            let prepared = await producer.prepareRender(storage)
+            guard let self, binding.lifetime.isCurrent, preference.isEnabled, routing.echoAttachment?.isCurrent == true,
+                  options.capture.isRunning(engine) else { return }
+            let render = AmbientEchoReferenceCapture.LiveRender.make(engine: engine, native: options.nativeTap,
+                                                                     prepared: prepared)
+            binding.installedRender.withLock { $0 = render }
+        }
+    }
+
+    fileprivate nonisolated func captureBinding(for source: AudioCaptureBuffer.Source) -> Binding? {
+        guard let binding = activeBinding.withLock({ $0 }), binding.run == source.run,
+              binding.installation == source.installation, binding.lifetime.isCurrent else { return nil }
+        return binding
+    }
+
+    fileprivate func timingSource(for binding: Binding) async
+        -> (MacAmbientEchoOutputUnit.TimingSource, Revocation)? {
+        guard binding.lifetime.isCurrent, preference.isEnabled else { return nil }
+        requestRender()
+        await renderSetup?.value
+        guard binding.lifetime.isCurrent, binding.render != nil, let attachment = routing.echoAttachment,
+              attachment.isCurrent, options.capture.isRunning(engine), let timing = options.readTiming(engine)
+        else { return nil }
+        return (timing, attachment)
+    }
+
+    fileprivate func prepareGraph(_ binding: Binding, attachment: Revocation) -> (Graph?, rejected: Bool) {
+        guard binding.lifetime.isCurrent, let render = binding.render, routing.echoAttachment === attachment,
+              attachment.isCurrent, options.capture.isRunning(engine) else { return (nil, false) }
+        let route = options.qualify(engine)
+        guard attachment.isCurrent, let qualification = route.takeSpeakerQualification() else {
+            route.stopObserving()
+            return (nil, true)
+        }
+        if let graph { closeGraph(graph) }
+        let graph = Graph(render: render, binding: binding, route: route, qualification: qualification,
+                          attachment: attachment, engine: ObjectIdentifier(engine))
+        self.graph = graph
+        return (graph, false)
+    }
+
+    fileprivate func closeGraph(_ graph: Graph) {
+        guard self.graph === graph else { return }
+        graph.route.stopObserving()
+        self.graph = nil
+    }
+}
+
+/// Owns the optional render consumer and every operation on the software canceller.
+private actor AmbientLiveEchoProducer {
+    private let queue = DispatchSerialQueue(label: "HailCore.AmbientLiveEcho", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    private let echoGuard: AmbientReplyEchoGuard
+    private let preference: MacAmbientEchoPreference
+    private let clock: AmbientFrameEchoCapture.Clock
+    private let makeCanceller: @Sendable () -> (any LiveFrameEchoCanceller)?
+    private var rejectedReply: UInt64?
+    private var episode: Episode?
+    private var refresh: Task<Void, Never>?
+
+    init(echoGuard: AmbientReplyEchoGuard, preference: MacAmbientEchoPreference,
+         clock: AmbientFrameEchoCapture.Clock, makeCanceller: @escaping @Sendable () -> (any LiveFrameEchoCanceller)?) {
+        self.echoGuard = echoGuard
+        self.preference = preference
+        self.clock = clock
+        self.makeCanceller = makeCanceller
+    }
+
+    func prepareRender(_ storage: AmbientEchoTapRing.Storage) -> AmbientEchoReferenceCapture.LiveRender.Prepared {
+        .init(storage: storage)
+    }
+
+    func stage(_ input: AmbientLiveEchoCapture.Staged, owner: AmbientLiveEchoCapture) async {
+        guard let source = input.source, let binding = owner.captureBinding(for: source) else {
             input.selection?.useFallback()
             return
         }
@@ -1031,7 +1204,7 @@ final class AmbientLiveEchoCapture {
         if let episode, episode.policy.reply != decision.policy.reply { retireEpisode() }
         guard decision.current, decision.reason == .plainCapture else {
             if !decision.current || decision.reason != nil { failEpisode() }
-            if episode == nil { render?.drain { _ in } }
+            if episode == nil { binding.render?.drain { _ in } }
             return
         }
         guard let selection = input.selection, let buffer = input.raw,
@@ -1043,70 +1216,86 @@ final class AmbientLiveEchoCapture {
             if let episode, episode.policy == decision.policy { failEpisode() }
             return
         }
-        stageEligible(buffer, source: source, binding: binding, policy: decision.policy, selection: selection)
+        await stageEligible(buffer, binding: binding, selection: selection, owner: owner,
+                            policy: decision.policy)
     }
 }
 
-extension AmbientLiveEchoCapture {
-    private func installRender() {
-        guard !attemptedTap, routing.hasSameEnginePlayer, options.capture.isRunning(engine) else { return }
-        attemptedTap = true
-        render = AmbientEchoReferenceCapture.LiveRender.make(engine: engine, native: options.nativeTap,
-                                                             storage: options.storage)
-    }
-
+extension AmbientLiveEchoProducer {
     private func stageEligible(
-        _ buffer: AudioCaptureBuffer, source: AudioCaptureBuffer.Source, binding: Binding,
-        policy: AmbientReplyEchoGuard.EchoPolicy, selection: Selection
-    ) {
-        installRender()
-        guard let render, let episode = qualify(policy, permit: selection.permit),
-              let timeline = prepareTimeline(episode, render: render) else {
+        _ buffer: AudioCaptureBuffer, binding: AmbientLiveEchoCapture.Binding,
+        selection: AmbientLiveEchoCapture.Selection, owner: AmbientLiveEchoCapture,
+        policy: AmbientReplyEchoGuard.EchoPolicy
+    ) async {
+        guard let source = buffer.echoSource,
+              let episode = await qualify(policy, binding: binding, permit: selection.permit,
+                                          owner: owner),
+              let timeline = prepareTimeline(episode) else {
             selection.useFallback()
-            render?.drain { _ in }
+            binding.render?.drain { _ in }
             return
         }
-        guard update(episode), episode.permit === selection.permit else { selection.useFallback(); return }
+        guard episode.permit === selection.permit, update(episode)
+        else { selection.useFallback(); return }
         do {
             // An installation attempt alone is not evidence of valid timestamped render PCM.
             guard timeline.hasReference,
-                  let span = try timeline.addCapture(buffer.pcmBuffer, timing: source.timing, clock: options.clock)
+                  let span = try timeline.addCapture(buffer.pcmBuffer, timing: source.timing, clock: clock)
             else { selection.useFallback(); return }
-            guard episode.pending.count < Self.stagingCapacity else { throw EchoCancellerError.processingFailed }
+            guard episode.pending.count < AmbientLiveEchoCapture.stagingCapacity
+            else { throw EchoCancellerError.processingFailed }
             episode.pending.append(Pending(selection: selection, span: span, epoch: buffer.admissionEpoch))
-            if update(episode) { scheduleRefresh() }
+            if publishReady(episode, timeline: timeline) { scheduleRefresh(owner) }
         } catch {
             failEpisode()
         }
     }
 
-    private func scheduleRefresh() {
+    private func scheduleRefresh(_ owner: AmbientLiveEchoCapture) {
         guard refresh == nil, episode?.pending.isEmpty == false else { return }
-        refresh = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(5))
-            guard !Task.isCancelled, let self else { return }
-            refresh = nil
-            if let episode, update(episode) { scheduleRefresh() }
+        refresh = Task { [weak self, weak owner] in
+            try? await Task.sleep(for: .milliseconds(AmbientLiveEchoCapture.refreshMilliseconds))
+            guard let self, let owner else { return }
+            await self.refreshNow(owner)
         }
     }
 
-    /// Only this optional producer drains and submits. The encoder reads published results without driving AEC.
+    private func refreshNow(_ owner: AmbientLiveEchoCapture) {
+        guard !Task.isCancelled else { return }
+        refresh = nil
+        if let episode, update(episode) { scheduleRefresh(owner) }
+    }
+
     private func update(_ episode: Episode) -> Bool {
-        guard let timeline = episode.timeline, let render, graphIsCurrent(episode), episode.permit.isCurrent,
-              episode.policy == echoGuard.echoPolicy, preference.enabledRevision == episode.policy.enablement,
-              let binding else { failEpisode(); return false }
+        guard episode.graph.isCurrent, episode.timing.isCurrent(),
+              let timeline = episode.timeline, episode.permit.isCurrent,
+              episode.policy == echoGuard.echoPolicy, preference.enabledRevision == episode.policy.enablement
+        else { failEpisode(); return false }
         do {
             while let first = episode.pending.first, first.selection.isConsumed {
-                // Missing complete reference coverage at selection latches masking through the tail.
-                try timeline.submit(dueThrough: first.span.normalized.upperBound)
+                // A missing frame belonging to this span latches masking through the tail.
+                try timeline.submit(dueThrough: first.span.captureEnd)
                 try timeline.retire(first.span)
                 episode.pending.removeFirst()
             }
-            try timeline.read(render, clock: options.clock)
+            try timeline.read(episode.graph.render, clock: clock)
+            return publishReady(episode, timeline: timeline)
+        } catch {
+            failEpisode()
+            return false
+        }
+    }
+
+    private func publishReady(_ episode: Episode, timeline: AmbientFrameEchoCapture.LiveTimeline) -> Bool {
+        do {
             try timeline.submit(dueThrough: nil)
-            for item in episode.pending {
-                guard binding.admission.accepts(item.epoch) else { failEpisode(); return false }
-                publish(item, episode: episode, timeline: timeline, render: render, binding: binding)
+            for index in episode.pending.indices {
+                let item = episode.pending[index]
+                guard episode.graph.binding.admission.accepts(item.epoch) else { failEpisode(); return false }
+                guard item.publishedThrough != timeline.submittedThrough,
+                      let read = timeline.reader(for: item.span) else { continue }
+                publish(item, episode: episode, read: read, faults: timeline.renderFaults)
+                episode.pending[index].publishedThrough = timeline.submittedThrough
             }
             return true
         } catch {
@@ -1115,64 +1304,60 @@ extension AmbientLiveEchoCapture {
         }
     }
 
-    private func publish(_ item: Pending, episode: Episode, timeline: AmbientFrameEchoCapture.LiveTimeline,
-                         render: AmbientEchoReferenceCapture.LiveRender, binding: Binding) {
-        guard let read = timeline.reader(for: item.span) else { return }
+    private func publish(_ item: Pending, episode: Episode, read: @escaping @Sendable () -> [Int16]?,
+                         faults: UInt64?) {
         let permit = episode.permit
         let policy = episode.policy
-        let qualification = episode.qualification
-        let faults = timeline.renderFaults
+        let graph = episode.graph
         let epoch = item.epoch
         item.selection.publish(.init(read: read, accepts: { [echoGuard, preference] in
-            permit.isCurrent && qualification.isValid && render.publication.faults == faults
-                && echoGuard.echoPolicy == policy && preference.enabledRevision == policy.enablement
-                && binding.admission.accepts(epoch) && !binding.ending.isPaused
+            permit.isCurrent && graph.isCurrent
+                && graph.render.publication.faults == faults && echoGuard.echoPolicy == policy
+                && preference.enabledRevision == policy.enablement && graph.binding.admission.accepts(epoch)
+                && !graph.binding.ending.isPaused
         }))
     }
 
-    private struct Pending: Sendable {
-        let selection: Selection
+    private struct Pending {
+        let selection: AmbientLiveEchoCapture.Selection
         let span: AmbientFrameEchoCapture.LiveSpan
         let epoch: UInt64
+        var publishedThrough: Int64?
     }
 
-    nonisolated static let stagingCapacity = 8
-
-    private func qualify(_ policy: AmbientReplyEchoGuard.EchoPolicy, permit: Revocation) -> Episode? {
-        if let episode { return episode }
-        guard routing.hasSameEnginePlayer, options.capture.isRunning(engine),
-              let timing = MacAmbientEchoOutputUnit.timingProvider(engine, read: options.readTiming),
-              timing.isCurrent() else { return nil }
-        let route = options.qualify(engine)
-        guard routing.hasSameEnginePlayer, let qualification = route.takeSpeakerQualification(), timing.isCurrent()
-        else {
-            route.stopObserving()
-            rejectedReply = policy.reply
-            return nil
-        }
-        let episode = Episode(policy: policy, route: route, qualification: qualification, timing: timing,
-                              permit: permit)
+    private func qualify(
+        _ policy: AmbientReplyEchoGuard.EchoPolicy, binding: AmbientLiveEchoCapture.Binding,
+        permit: AmbientLiveEchoCapture.Revocation, owner: AmbientLiveEchoCapture
+    ) async -> Episode? {
+        if let episode, episode.graph.binding === binding { return episode }
+        retireEpisode()
+        guard let (source, attachment) = await owner.timingSource(for: binding),
+              let timing = MacAmbientEchoOutputUnit.timingProvider(source) else { return nil }
+        let (graph, rejected) = await owner.prepareGraph(binding, attachment: attachment)
+        if rejected { rejectedReply = policy.reply }
+        guard let graph, graph.isCurrent, permit.isCurrent, timing.isCurrent() else { return nil }
+        let episode = Episode(policy: policy, graph: graph, permit: permit, timing: timing, owner: owner)
         self.episode = episode
         return episode
     }
 
-    private func prepareTimeline(_ episode: Episode, render: AmbientEchoReferenceCapture.LiveRender)
-        -> AmbientFrameEchoCapture.LiveTimeline? {
+    private func prepareTimeline(_ episode: Episode) -> AmbientFrameEchoCapture.LiveTimeline? {
         if let timeline = episode.timeline { return timeline }
-        guard let proof = episode.timing.measure(episode.qualification), graphIsCurrent(episode),
-              proof.route === episode.qualification, proof.replyEngine == ObjectIdentifier(engine),
-              proof.uncertaintyNanoseconds <= 925_000 else { return nil }
+        let graph = episode.graph
+        guard graph.isCurrent, episode.permit.isCurrent, let proof = episode.timing.measure(graph.qualification),
+              graph.isCurrent, proof.replyEngine == graph.engine, proof.uncertaintyNanoseconds <= 925_000
+        else { return nil }
+        let render = episode.graph.render
         render.drain { _ in }
-        let boundary = render.beginProof(clock: options.clock)
+        let boundary = render.beginProof(clock: clock)
         let timeline = AmbientFrameEchoCapture.LiveTimeline(proof: proof, boundary: boundary,
-                                                            makeCanceller: options.makeCanceller)
+                                                            makeCanceller: makeCanceller)
         episode.timeline = timeline
         return timeline
     }
 
-    private func graphIsCurrent(_ episode: Episode) -> Bool {
-        options.capture.isRunning(engine) && routing.hasSameEnginePlayer
-            && episode.qualification.isValid && episode.timing.isCurrent()
+    func retireRevokedEpisode() {
+        if let episode, !episode.graph.binding.lifetime.isCurrent { failEpisode() }
     }
 
     private func failEpisode() {
@@ -1183,28 +1368,30 @@ extension AmbientLiveEchoCapture {
     private func retireEpisode() {
         refresh?.cancel()
         refresh = nil
-        episode?.permit.revoke()
-        episode?.timeline?.reset()
-        episode?.route.stopObserving()
-        episode = nil
+        guard let episode else { return }
+        self.episode = nil
+        episode.permit.revoke()
+        episode.timeline?.reset()
+        Task { @MainActor [graph = episode.graph, weak owner = episode.owner] in owner?.closeGraph(graph) }
     }
 
     private final class Episode {
         let policy: AmbientReplyEchoGuard.EchoPolicy
-        let route: MacAmbientEchoRoute
-        let qualification: MacAmbientEchoRoute.Qualification
-        let timing: TimingProvider
-        let permit: Revocation
+        let graph: AmbientLiveEchoCapture.Graph
+        let permit: AmbientLiveEchoCapture.Revocation
+        let timing: AmbientLiveEchoCapture.TimingProvider
+        weak var owner: AmbientLiveEchoCapture?
         var pending: [Pending] = []
         var timeline: AmbientFrameEchoCapture.LiveTimeline?
 
-        init(policy: AmbientReplyEchoGuard.EchoPolicy, route: MacAmbientEchoRoute,
-             qualification: MacAmbientEchoRoute.Qualification, timing: TimingProvider, permit: Revocation) {
+        init(policy: AmbientReplyEchoGuard.EchoPolicy, graph: AmbientLiveEchoCapture.Graph,
+             permit: AmbientLiveEchoCapture.Revocation, timing: AmbientLiveEchoCapture.TimingProvider,
+             owner: AmbientLiveEchoCapture) {
             self.permit = permit
             self.policy = policy
-            self.route = route
-            self.qualification = qualification
+            self.graph = graph
             self.timing = timing
+            self.owner = owner
         }
     }
 }
@@ -1224,6 +1411,11 @@ extension AmbientFrameEchoCapture {
         let origin: Int64
         let nativeRate: Int64
 
+        var captureEnd: Int64 {
+            let end = (native.upperBound - origin) * 16_000
+            return end / nativeRate + (end % nativeRate == 0 ? 0 : 1)
+        }
+
         init?(_ native: Range<Int64>, origin: Int64, rate: Int) {
             let (distance, overflow) = native.upperBound.subtractingReportingOverflow(origin)
             guard !overflow, distance > 0, distance < Int64.max / 16_000, native.lowerBound >= origin else {
@@ -1233,21 +1425,29 @@ extension AmbientFrameEchoCapture {
             self.origin = origin
             nativeRate = Int64(rate)
             let first = (native.lowerBound - origin) * 16_000 / nativeRate
-            let last = (native.upperBound - 1 - origin) * 16_000
+            let last = (distance - 1) * 16_000
             normalized = first..<(last / nativeRate + (last % nativeRate == 0 ? 1 : 2))
         }
 
         func expand(_ samples: [Int64: Int16]) -> [Int16] {
-            native.map { position in
-                let phase = (position - origin) * 16_000
+            var pcm = [Int16](repeating: 0, count: native.count)
+            var phase = (native.lowerBound - origin) * 16_000
+            var offset = 0
+            while offset < pcm.count {
                 let index = phase / nativeRate
                 let remainder = phase % nativeRate
-                guard let left = samples[index] else { return 0 }
-                guard remainder != 0 else { return left }
-                guard let right = samples[index + 1] else { return 0 }
-                let value = Int64(left) * (nativeRate - remainder) + Int64(right) * remainder
-                return Int16(value / nativeRate)
+                if let left = samples[index] {
+                    if remainder == 0 {
+                        pcm[offset] = left
+                    } else if let right = samples[index + 1] {
+                        let value = Int64(left) * (nativeRate - remainder) + Int64(right) * remainder
+                        pcm[offset] = Int16(value / nativeRate)
+                    }
+                }
+                phase += 16_000
+                offset += 1
             }
+            return pcm
         }
 
         static func apply(_ samples: [Int16], to buffer: AVAudioPCMBuffer) {
@@ -1285,22 +1485,20 @@ extension AmbientFrameEchoCapture {
         }
     }
 
-    @MainActor
     final class LiveTimeline {
         private static let capacity = 64
         private let proof: TimingProof
         private let boundary: UInt64
-        private let makeCanceller: @MainActor () -> (any LiveFrameEchoCanceller)?
+        private let makeCanceller: @Sendable () -> (any LiveFrameEchoCanceller)?
         private var microphone = Normalizer()
         private var render = Normalizer()
         private var played: [Playout] = []
         private var pending: [Normalized] = []
         private var submitted: Range<Int64>?
         private var worker: (any LiveFrameEchoCanceller)?
-        private var lastSample: (Int64, Int16)?
         private var checkedFaults: UInt64?
 
-        init(proof: TimingProof, boundary: UInt64, makeCanceller: @escaping @MainActor () -> (
+        init(proof: TimingProof, boundary: UInt64, makeCanceller: @escaping @Sendable () -> (
             any LiveFrameEchoCanceller
         )?) {
             self.proof = proof
@@ -1310,6 +1508,7 @@ extension AmbientFrameEchoCapture {
 
         var hasReference: Bool { !played.isEmpty }
         var renderFaults: UInt64? { checkedFaults }
+        var submittedThrough: Int64? { submitted?.upperBound }
 
         func read(_ input: AmbientEchoReferenceCapture.LiveRender, clock: Clock) throws {
             var events: [AmbientEchoTapRing.Event] = []
@@ -1369,21 +1568,19 @@ extension AmbientFrameEchoCapture {
         }
 
         func retire(_ span: LiveSpan) throws {
-            guard let worker, let policy = outputPolicy else { return }
-            // Retain only the shared interpolation edge for the following native span.
-            let edge = span.normalized.upperBound - 1
-            let samples = try policy.samples(for: span, frames: worker.retireReady(in: span.normalized))
-            lastSample = samples[edge].map { (edge, $0) }
+            // Both normalized neighbors of the last native sample can also bracket the next one.
+            let edge = max(span.normalized.lowerBound, span.normalized.upperBound - 2)
+            _ = try worker?.retireReady(in: span.normalized.lowerBound..<edge)
         }
 
         func reader(for span: LiveSpan) -> (@Sendable () -> [Int16]?)? {
-            guard pending.first.map({ $0.frame.startSample >= span.normalized.upperBound }) ?? true,
+            guard pending.first.map({ $0.frame.startSample >= span.captureEnd }) ?? true,
                   let worker, let policy = outputPolicy else { return nil }
             let read = worker.readyReader()
             return {
                 let frames = read(span.normalized)
-                guard !frames.isEmpty, let samples = try? policy.samples(for: span, frames: frames),
-                      !samples.isEmpty else { return nil }
+                guard let samples = try? policy.samples(for: span, frames: frames), !samples.isEmpty
+                else { return nil }
                 return span.expand(samples)
             }
         }
@@ -1391,7 +1588,7 @@ extension AmbientFrameEchoCapture {
         private var outputPolicy: OutputPolicy? {
             guard let worker, let submitted else { return nil }
             return OutputPolicy(submitted: submitted, spread: worker.outputSpreadSamples,
-                                lookbehind: worker.outputLookbehindSamples, lastSample: lastSample)
+                                lookbehind: worker.outputLookbehindSamples)
         }
 
         func reset() { worker?.reset() }
@@ -1403,11 +1600,9 @@ extension AmbientFrameEchoCapture {
         let submitted: Range<Int64>
         let spread: Int64
         let lookbehind: Int64
-        let lastSample: (Int64, Int16)?
 
         func samples(for span: LiveSpan, frames: [EchoPCMFrame]) throws -> [Int64: Int16] {
             var samples: [Int64: Int16] = [:]
-            if let lastSample, span.normalized.contains(lastSample.0) { samples[lastSample.0] = lastSample.1 }
             for frame in frames {
                 guard frame.format == AmbientFrameEchoCapture.format, frame.endSample != nil
                 else { throw EchoCancellerError.invalidFrame }
@@ -1472,13 +1667,15 @@ extension AmbientFrameEchoCapture.LiveTimeline {
         let width = mic.frame.samples.count
         var samples: [Int16] = []
         var index = 0
-        for offset in 0..<width {
+        var offset = 0
+        while offset < width {
             let target = mic.time + (mic.lastTime - mic.time) * UInt64(offset) / UInt64(width - 1)
             while index + 1 < played.count, played[index + 1].time.lowerBound <= target { index += 1 }
             let (sample, difference) = nearest(to: target, index: index)
             guard difference <= 75_000, margin - 1_000_001 + difference <= 1_000_000
             else { throw AmbientFrameEchoCapture.Discontinuity.broken }
             samples.append(sample)
+            offset += 1
         }
         return EchoPCMFrame(format: mic.frame.format, startSample: mic.frame.startSample, samples: samples)
     }

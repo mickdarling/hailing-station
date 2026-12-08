@@ -221,10 +221,12 @@ extension AmbientReplyEchoGuard {
     }
 
     @MainActor
-    public func macAmbientCapture(registry: EchoCancellerRegistry) -> any AudioCapturing {
+    public func macAmbientCapture(
+        makeCanceller: @escaping @Sendable () -> (any LiveFrameEchoCanceller)?
+    ) -> any AudioCapturing {
         let engine = AVAudioEngine()
         _ = engine.mainMixerNode
-        return macAmbientCapture(engine: engine, options: .live(registry: registry))
+        return macAmbientCapture(engine: engine, options: .init(preference: .shared, makeCanceller: makeCanceller))
     }
 
     @MainActor
@@ -685,7 +687,17 @@ final class EchoGuardedReplyPlayer: ReplyAudioPlaying {
 
 /// The reply player that echo-cancelled capture moves onto its engine. Only the main actor touches it.
 final class ReplyRoute: @unchecked Sendable {
-    @MainActor weak var player: (any CaptureRoutedReplies)?
+    @MainActor weak var player: (any CaptureRoutedReplies)? {
+        didSet {
+            #if os(macOS)
+            echoAttachment?.revoke()
+            echoAttachment = nil
+            #endif
+        }
+    }
+    #if os(macOS)
+    @MainActor var echoAttachment: AmbientLiveEchoCapture.Revocation?
+    #endif
 
     nonisolated init() {}
 }
@@ -718,16 +730,24 @@ final class CaptureReplyRouting {
     }
 
     func attach() {
+        #if os(macOS)
+        route.echoAttachment?.revoke()
+        route.echoAttachment = nil
+        #endif
         guard let player = route.player else { return echoGuard.setRoutedThroughCapture(false) }
         player.route(through: engine)
         let routed = player.isRoutedThroughCapture
+        #if os(macOS)
+        if routed && !player.isOnAnotherCapture(than: engine) { route.echoAttachment = .init() }
+        #endif
         echoGuard.setRoutedThroughCapture(Self.echoCancelled(cancelsEcho: cancelsEcho, routed: routed))
     }
 
     #if os(macOS)
-    var hasSameEnginePlayer: Bool {
-        guard let player = route.player else { return false }
-        return player.isRoutedThroughCapture && !player.isOnAnotherCapture(than: engine)
+    var echoAttachment: AmbientLiveEchoCapture.Revocation? {
+        guard let player = route.player, player.isRoutedThroughCapture, !player.isOnAnotherCapture(than: engine)
+        else { return nil }
+        return route.echoAttachment
     }
     #endif
 
@@ -737,6 +757,10 @@ final class CaptureReplyRouting {
     /// A no-op once a newer run has attached: a quick off-on must not pull replies off the new engine.
     func detach() {
         if let player = route.player, player.isOnAnotherCapture(than: engine) { return }
+        #if os(macOS)
+        route.echoAttachment?.revoke()
+        route.echoAttachment = nil
+        #endif
         echoGuard.setRoutedThroughCapture(false)
         route.player?.route(through: nil)
     }
@@ -832,15 +856,14 @@ final class EchoMaskedCapture: AudioCapturing {
     private static func echoStaging(_ owner: AmbientLiveEchoCapture) -> EchoStaging {
         let (stream, staging) = AsyncStream<AmbientLiveEchoCapture.Staged>.makeStream(
             bufferingPolicy: .bufferingNewest(AmbientLiveEchoCapture.stagingCapacity))
-        Task { @MainActor [weak owner] in
-            for await input in stream { owner?.stage(input) }
-        }
+        owner.consume(stream)
         return EchoStaging(staging: staging, preference: owner.preference)
     }
 
     private struct EchoStaging: Sendable {
         let staging: AsyncStream<AmbientLiveEchoCapture.Staged>.Continuation
         let preference: MacAmbientEchoPreference
+        private let budget = AmbientLiveEchoCapture.StagingBudget()
         private var reply: UInt64?
         private var permit = AmbientLiveEchoCapture.Revocation()
 
@@ -871,7 +894,9 @@ final class EchoMaskedCapture: AudioCapturing {
             -> AmbientLiveEchoCapture.Selection? {
             let eligible = decision.current && decision.reason == .plainCapture
                 && decision.policy.enablement == revision
-            let raw = eligible && permit.isCurrent && buffer.echoSource != nil ? buffer.echoStagingCopy() : nil
+            let reservation = eligible && permit.isCurrent && buffer.echoSource != nil
+                ? budget.reserve(Int(buffer.pcmBuffer.frameLength)) : nil
+            let raw = reservation.flatMap { _ in buffer.echoStagingCopy() }
             if eligible && raw == nil { permit.revoke() }
             let selection = raw.map { buffer in
                 AmbientLiveEchoCapture.Selection(capturedAt: buffer.capturedAt, permit: permit) { [preference] in
@@ -879,7 +904,7 @@ final class EchoMaskedCapture: AudioCapturing {
                 }
             }
             let item = AmbientLiveEchoCapture.Staged(source: buffer.echoSource, decision: decision, raw: raw,
-                                                     selection: selection)
+                                                     selection: selection, reservation: reservation)
             if case .dropped(let dropped) = staging.yield(item) {
                 dropped.selection?.invalidate()
                 selection?.invalidate()

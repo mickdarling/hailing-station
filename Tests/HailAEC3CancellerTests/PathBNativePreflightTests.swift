@@ -76,15 +76,13 @@ extension PathBTests.Guard {
         try streamer.start()
         fixture.beginReply()
         try await input(fixture, turn: 1)
-        try await input(fixture, turn: 2)
-        try await input(fixture, turn: 3)
-        try await input(fixture, turn: 4)
+        for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
         #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
         await fixture.wire.pause(on: 5)
         try fixture.render(through: fixture.sentMic + 5_760)
         try fixture.mic(sample: { _ in 12_000 })
-        try await PathBFixture.wait { await fixture.wire.entered == 5 }
+        try await PathBFixture.wait { await fixture.wire.entered == 5 && probe.preparedThrough > 4_800 }
         let submitted = probe.submissions
         try #require(submitted >= 30 && probe.resets == 0)
         try await Task.sleep(for: .milliseconds(25))

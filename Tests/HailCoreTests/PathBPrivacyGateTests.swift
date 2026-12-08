@@ -48,7 +48,7 @@ import Testing
         try await waitUntil { @MainActor in rig.store.duckMode[rig.endpoint.id]?.on == false }
         await rig.close()
     }
-    private func controller(for mac: PrivatePathBCapture, rig: AmbientReconnectRig) -> AmbientListeningController {
+    func controller(for mac: PrivatePathBCapture, rig: AmbientReconnectRig) -> AmbientListeningController {
         AmbientListeningController(
             notificationCenter: rig.center, requestPermission: { true },
             makeStreamer: { send in
@@ -65,12 +65,13 @@ import Testing
 }
 
 @MainActor
-private final class PrivatePathBCapture {
+final class PrivatePathBCapture {
     private nonisolated static let origin: UInt64 = 1_000_000_000
     private let taps = EchoTapFixture()
     private let player = Player()
     private var renderTap: AudioEngineOperations.Tap?
     private var position = 0
+    var storage: AmbientEchoTapRing.Storage = .live
     private var rendered = 0
     let echoGuard = AmbientReplyEchoGuard(tail: .zero)
     nonisolated let encodes = Atomic(0)
@@ -94,7 +95,8 @@ private final class PrivatePathBCapture {
                 return .init(engine: ObjectIdentifier(engine), device: { 1 }, latency: { 0.001 },
                              outputTime: { output }, mixerTime: { mixer },
                              clock: .init(ticks: { Self.origin }, nanoseconds: { $0 }))
-            }, clock: .init(ticks: { Self.origin }, nanoseconds: { $0 }), makeCanceller: { LivePCM() }
+            }, storage: storage, clock: .init(ticks: { Self.origin }, nanoseconds: { $0 }),
+            makeCanceller: { LivePCM() }
         )
         return echoGuard.macAmbientCapture(engine: AVAudioEngine(), options: options)
     }
@@ -103,15 +105,29 @@ private final class PrivatePathBCapture {
         let pcm = try sineBuffer()
         if render {
             while rendered <= position + 4_800 {
-                renderTap?(pcm, timestamp(rendered))
+                renderTap?(pcm, Self.timestamp(rendered))
                 rendered += 4_800
             }
         }
-        taps.legacyTap?(pcm, timestamp(position))
+        taps.legacyTap?(pcm, Self.timestamp(position))
         position += 4_800
     }
 
-    private func timestamp(_ native: Int) -> AVAudioTime {
+    func stalledTaps(count: Int) throws -> @Sendable (Int) throws -> Void {
+        let mic = try #require(taps.legacyTap)
+        let render = try #require(renderTap)
+        let pcm = try #require(AudioCaptureBuffer(copying: sineBuffer()))
+        let start = self.position
+        let renderStart = rendered
+        position += count * 4_800
+        rendered += count * 4_800
+        return { index in
+            render(pcm.pcmBuffer, Self.timestamp(renderStart + index * 4_800))
+            mic(pcm.pcmBuffer, Self.timestamp(start + index * 4_800))
+        }
+    }
+
+    private nonisolated static func timestamp(_ native: Int) -> AVAudioTime {
         AVAudioTime(hostTime: Self.origin + UInt64(native) * 1_000_000_000 / 48_000,
                     sampleTime: Int64(native), atRate: 48_000)
     }

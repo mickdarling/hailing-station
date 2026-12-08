@@ -101,15 +101,6 @@ public extension FrameEchoCanceller {
     var outputLookbehindSamples: Int64 { 0 }
 }
 
-/// An asynchronous processor that exposes ready PCM independently of capture submission.
-/// The owner serializes submission and retirement. The reader returns available output without waiting.
-public protocol LiveFrameEchoCanceller: FrameEchoCanceller {
-    func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError)
-    func submit(capture: EchoPCMFrame) throws(EchoCancellerError)
-    func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame]
-    func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame]
-}
-
 /// Requirements are interpreted by the capture factory. Frame delivery is exclusive to FrameEchoCanceller.
 public enum EchoGraphRequirement: Sendable {
     case voiceProcessingWithSameEngineReplies

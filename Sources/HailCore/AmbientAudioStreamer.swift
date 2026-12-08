@@ -1,4 +1,5 @@
 public import AVFAudio
+import Dispatch
 public import Foundation
 public import HailProtocol
 public import Observation
@@ -480,6 +481,9 @@ extension AmbientAudioStreamer {
         var encoder = initial
         var queue = initialQueue
         var converted = true
+        #if os(macOS)
+        let lookup = AmbientEncoderLookup()
+        #endif
         while let buffer = await buffers.next() {
             guard await preparation.accepts(buffer) else { continue }
             // A drop between admission and the queue check can report notReady before recovery is armed.
@@ -501,9 +505,8 @@ extension AmbientAudioStreamer {
                 continue
             }
             #if os(macOS)
-            if let selection = buffer.echoSelection, !preparation.substitute(selection, in: buffer) {
-                continue
-            }
+            if let selection = buffer.echoSelection,
+               !(await preparation.substitute(selection, in: buffer, using: lookup)) { continue }
             #endif
             guard let segments = try? encoder.encode(buffer.pcmBuffer) else {
                 converted = false
@@ -578,6 +581,18 @@ extension AmbientAudioStreamer {
     func discardCapture() { admission.setPaused(true); capture.stop() }
 }
 
+#if os(macOS)
+/// Keeps the encoder's ready-result lookup and interpolation apart from both AEC work and socket sends.
+private actor AmbientEncoderLookup {
+    private let queue = DispatchSerialQueue(label: "HailCore.AmbientEncoderLookup", qos: .userInitiated)
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+
+    func take(_ selection: AmbientLiveEchoCapture.Selection) -> (samples: [Int16], accepts: @Sendable () -> Bool)? {
+        selection.take()
+    }
+}
+#endif
+
 /// The converter hook may suspend; check the capture epoch after it, before touching PCM.
 private struct AmbientCapturePreparation: Sendable {
     let beforeEncode: (@Sendable () async -> Void)?
@@ -593,10 +608,12 @@ private struct AmbientCapturePreparation: Sendable {
     }
 
     #if os(macOS)
-    func substitute(_ selection: AmbientLiveEchoCapture.Selection, in buffer: AudioCaptureBuffer) -> Bool {
+    func substitute(_ selection: AmbientLiveEchoCapture.Selection, in buffer: AudioCaptureBuffer,
+                    using lookup: AmbientEncoderLookup) async -> Bool {
+        let replacement = await lookup.take(selection)
         guard admission.accepts(buffer.admissionEpoch) else { selection.invalidate(); return false }
-        if let samples = selection.take() {
-            AmbientFrameEchoCapture.LiveSpan.apply(samples, to: buffer.pcmBuffer)
+        if let replacement, selection.holds, replacement.accepts() {
+            AmbientFrameEchoCapture.LiveSpan.apply(replacement.samples, to: buffer.pcmBuffer)
         }
         return true
     }

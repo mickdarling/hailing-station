@@ -15,7 +15,7 @@ extension PathBTests.Framing {
                                  encoding: .utf8)
         #expect(station.contains("""
                         #if os(macOS) && !SWIFT_PACKAGE
-                        let capture = echoGuard.macAmbientCapture(registry: HailApp.echoCancellers)
+                        let capture = echoGuard.macAmbientCapture(makeCanceller: HailApp.makeEchoCanceller)
                         #else
                         // Headphones keep their A2DP route only without voice processing (#343).
                         let capture = try echoGuard.ambientCapture(mode: StationPlatform.ambientCaptureMode)
@@ -31,6 +31,8 @@ extension PathBTests.Framing {
 
         let baseline = try await wireBytes(PathBFixture(enabled: false))
         try #require(baseline.count == 4 && baseline[1][400..<2_600].allSatisfy { $0 == 0 })
+        let clear = try await wireBytes(PathBFixture(enabled: false), reply: false)
+        try #require(clear[1] != baseline[1] && clear[2] != baseline[2])
         let routes: [([AudioOutputKind], Bool)] = [
             ([.wiredHeadphones], false), ([.builtInSpeaker], false), ([.builtInSpeaker], true)
         ]
@@ -38,23 +40,25 @@ extension PathBTests.Framing {
             let mode = AmbientCaptureModeResolver.mode(for: ports, onMac: onMac)
             let mobile = PathBFixture()
             mobile.mobileMode = mode
-            // Simulate confirmed voice processing in the speaker case while keeping the explicit reply mask.
-            mobile.echoGuard.masksDuringReplies = true
             let bytes = try await wireBytes(mobile)
-            #expect(bytes == baseline)
+            #expect(bytes == (mode == .voiceProcessing ? clear : baseline) && !mobile.echoGuard.masksDuringReplies)
             #expect(mobile.factoryCalls == 0 && mobile.installs == 0)
             #expect(mobile.plainInstalls == (mode == .plain ? 1 : 0))
             #expect(mobile.voiceInstalls == (mode == .voiceProcessing ? 1 : 0))
         }
+        let explicit = PathBFixture()
+        explicit.mobileMode = .voiceProcessing
+        explicit.echoGuard.masksDuringReplies = true
+        #expect(try await wireBytes(explicit) == baseline)
     }
 
-    private func wireBytes(_ fixture: PathBFixture) async throws -> [Data] {
+    private func wireBytes(_ fixture: PathBFixture, reply: Bool = true) async throws -> [Data] {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         for turn in 1...4 {
-            if turn == 2 { fixture.beginReply() }
-            if turn == 3 { fixture.beginTail() }
-            if turn == 4 { fixture.endTail() }
+            if reply && turn == 2 { fixture.beginReply() }
+            if reply && turn == 3 { fixture.beginTail() }
+            if reply && turn == 4 { fixture.endTail() }
             try fixture.mic(sample: { Int16(2_000 + $0 % 17) })
             try await fixture.waitForEncode(turn)
         }
@@ -104,7 +108,7 @@ extension PathBTests.Framing {
         if stalled {
             try await fixture.waitForEncode(turn)
         } else {
-            try await fixture.encodeAfterReady(turn) { probe.submittedThrough > midpoint }
+            try await fixture.encodeAfterReady(turn) { probe.preparedThrough > midpoint }
         }
         let encodedAt = await fixture.wire.encodeTimes[turn - 1]
         return start.duration(to: encodedAt)

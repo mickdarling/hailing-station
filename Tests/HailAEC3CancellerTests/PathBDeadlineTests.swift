@@ -32,7 +32,7 @@ extension PathBTests.Deadline {
         try fixture.render(through: fixture.sentMic + 5_760)
         try fixture.mic()
         // The first callback warms up the timeline. This position is inside the sixth callback.
-        try await fixture.encodeAfterReady(6) { probe.submittedThrough > 6_400 }
+        try await fixture.encodeAfterReady(6) { probe.preparedThrough > 6_400 }
         await streamer.stop()
         let packets = await wire.payloads
         try #require(packets.count == 6)

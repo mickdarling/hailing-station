@@ -11,9 +11,9 @@ just before the existing encoder. All fixtures inject audio buffers and timestam
 | F-2 | `testMacAEC3QualificationLossMasksThroughReplyTail`, `nativePreflightVetoesUnsafeGraphs`, `nativePreflightOwnsBusUntilRemoval`, `unqualifiedOrNonDeliveringSetupKeepsOrdinaryMaskedCapture` | The production timing provider and mixer preflight run with synthetic hardware reads. A ready packet precedes render loss, worker failure, device rebinding, or route revocation. Unsafe graphs and occupied buses veto installation. A successful tap install with no callbacks continues to pass ordinary masked mic PCM through the tail. A later qualified reply recovers. |
 | F-3 | `testMacAEC3PreservesHardMasksAndAdmission`, `admissionVetoRetiresAnActiveReplyWithReadyPCM`, `privatePathBResumeWithholdsPCMUntilDuckConfirmation` | Hard masks invalidate an already-submitted span. A marked ready callback is vetoed while its episode is still active, never reaches the encoder, and causes the worker to reset. Private reconnect withholds replacement audio until Duck confirmation. |
 | F-4 | `testMacAEC3OffMatchesMainAndOnWaitsForNextReply`, `disablingAECRemovesTheActiveTapAndResetsTheWorker` | Off invalidates an already-submitted span, resets the worker, and removes the render tap while ordinary mic capture continues. On during that reply preserves the mask through the tail. Starting Off matches baseline packet bytes. |
-| F-5 | `testMobileAndIPadOnMacKeepBaselineAmbientPath` | The mobile plain and voice-processing paths produce the same wire bytes as native Off under a matched capture and masking pattern. The route resolver preserves headphone and speaker selection. The iPad app on Mac uses plain capture. No mobile target links AEC3 or calls its factory. |
-| F-6 | `testMacAEC3SplicesBeforeEncodingWithoutChangingCadence`, `aBlockedRenderDrainCannotDelayTheEncoderOrWire`, `liveRenewalRetiresTheActiveReplyBeforeTheNewEncoder`, `backlogOverflowRetiresTheReadyHeadBeforeEncoding` | Uneven callbacks preserve sample placement and 3,200-byte packet sizing. A blocked producer stays blocked until several encodes and sends complete within the test deadline. Output falls back to masking during the stall and uses AEC again after release. Live stream renewal retires the current reply before the new encoder and preserves sequence, resume and final flags. |
-| F-7 | `testMacAEC3AddsNoTapAllocationsOrLocks`, `ordinaryTapReturnsWhileOptionalAllocatorIsBlocked` | The test audits the direct mic and render callback bodies for added operations, including a direct allocation or an uncontended lock. The warmed callbacks return during drain contention, and the optional ring allocator runs only during setup. |
+| F-5 | `testMobileAndIPadOnMacKeepBaselineAmbientPath` | With the default override setting, the iPhone/iPad speaker route preserves injected voice-processed PCM on the wire during playback and its tail. Headphones and the iPad app on Mac use plain capture and match native Off masking. No mobile target links AEC3 or calls its factory. |
+| F-6 | `testMacAEC3SplicesBeforeEncodingWithoutChangingCadence`, `aBlockedRenderDrainCannotDelayTheEncoderOrWire`, `blockedRenderDrainDoesNotDelayProductionBindingOrWire`, `healthyShortCallbacksFitInsideTheHold`, `backlogOverflowRetiresTheReadyHeadBeforeEncoding`, `retiringUnevenSpanKeepsBothSharedNeighborsAt4097`, `liveRenewalRetiresTheActiveReplyBeforeTheNewEncoder` | The production sender resolves the binding through the controller and store and sends masked packets within 450 ms of capture with the render drain held open, including the normal resampler and held-packet cadence. AEC resumes after release. Continuous 48 kHz/480-frame callbacks fit the hold, and a real capture backlog falls back to masking. After a split at native sample 4,097, both shared interpolation samples survive retirement. Framing and renewal preserve 3,200-byte packets, sequence, resume and final flags. |
+| F-7 | `testMacAEC3AddsNoTapAllocationsOrLocks`, `ordinaryTapReturnsWhileOptionalAllocatorIsBlocked` | A test-only child process counts actual allocations and lock acquisitions on the warmed callback thread. The stamped mic callback matches the ordinary owned-copy and yield counts, and the render callback does zero of each. Contention tests also verify tap return while the drain or optional allocator is blocked. |
 
 The tests substitute synthetic data at the hardware reads, tap attachment, and mic input.
 They exercise the same preflight and timing provider used by native capture.
@@ -25,13 +25,16 @@ host timestamp quantization, and caps its proof uncertainty at 925 µs. The fram
 also budgets native callback drift, interpolation and continuous render coverage.
 
 The ordinary capture forwarder sends masked PCM to the encoder backlog and offers a
-separate copy to bounded optional staging. The AEC owner drains render and submits
-work independently. At its turn, the encoder makes a nonblocking read of ready
-samples for the published source interval and checks that capture, reply, and
-admission still agree. If optional work stalls, it releases fallback
-at the 100 ms deadline. The blocked-drain test allows up to 275 ms for scheduler and
-converter overhead under load. It holds the drain until encoding and wire progress
-are observed. Positive controls that compare exact packet contents wait for
+separate copy to bounded optional staging. The producer has its own serial executor for
+ring allocation and draining, output timing reads, normalization, worker submission,
+and retirement. The capture graph owner performs native speaker qualification and mixer
+tap preflight and lifecycle operations. A separate encoder executor makes a nonblocking
+ready-PCM lookup and interpolates the selected span, checking capture, reply, admission,
+and worker validity. If optional work stalls, it releases fallback
+at the 100 ms deadline. The encoder deadline fixture allows up to 275 ms per encoder turn. The fixture using the
+production sender measures each masked packet from its own capture and allows 450 ms for
+the source hold, normal packet cadence, and scheduler overhead. Both hold the drain until
+wire progress is observed. Positive controls that compare exact packet contents wait for
 matching synthetic submissions before the encoder reads ready samples. A dropped
 buffer, a hard-mask transition, or an admission veto retires
 substitution through the current reply. The existing host gates classify packets on
