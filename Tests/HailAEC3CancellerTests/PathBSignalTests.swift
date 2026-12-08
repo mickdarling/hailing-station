@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
-import HailAEC3Canceller
+import Synchronization
+@testable import HailAEC3Canceller
 import Testing
 @testable import HailCore
 
@@ -29,18 +30,27 @@ extension PathBTests.Signal {
     }
 
     private func run(_ pcm: [Int16], playing: Bool, baseline: Bool, render: [Int16] = []) async throws -> [Int16] {
-        let fixture = PathBFixture(baseline: baseline) { AEC3EchoCanceller() }
+        let publications = SignalPublications()
+        let fixture = PathBFixture(baseline: baseline) { SignalWorker(publications: publications) }
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         if playing { fixture.beginReply() }
-        // Each callback crosses the real encoder turn before the next microphone callback is issued.
-        for packet in 0..<(pcm.count / 1_600) {
-            if !baseline, packet > 0 {
-                let end = min((packet + 1) * 4_800 + 960, render.count * 3)
-                try fixture.render(through: end) { render[$0] }
+        if !baseline { try await fixture.warmUpReply(encoding: 1) { pcm[$0] } }
+        // Each callback crosses the real encoder before the next callback is issued. For
+        // the cleaned control, run the native worker inline on the optional producer.
+        for packet in (baseline ? 0 : 1)..<(pcm.count / 1_600) {
+            let turn = packet + 1
+            let published = publications.count.load(ordering: .acquiring)
+            if !baseline {
+                await fixture.wire.pause(on: turn)
+                try fixture.render(through: turn * 4_800 + 960) { render.indices.contains($0) ? render[$0] : 0 }
             }
             try fixture.mic { pcm[$0] }
-            try await fixture.waitForEncode(packet + 1)
+            if baseline {
+                try await fixture.waitForEncode(turn)
+            } else {
+                try await fixture.encodeAfterReady(turn) { publications.count.load(ordering: .acquiring) > published }
+            }
         }
         await streamer.stop()
         if !baseline { #expect(fixture.factoryCalls == 1) }
@@ -63,6 +73,44 @@ extension PathBTests.Signal {
     private func projection(_ pcm: [Int16], onto source: [Int16], at indices: [Int]) -> Double {
         let cross = indices.reduce(0.0) { $0 + Double(pcm[$1]) * Double(source[$1]) }
         return cross / power(source, at: indices)
+    }
+
+    private final class SignalPublications: Sendable {
+        let count = Atomic(0)
+    }
+
+    private final class SignalWorker: LiveFrameEchoCanceller {
+        private let native = AEC3EchoCanceller(calls: .init(), executor: { $0() })
+        private let publications: SignalPublications
+        private var requested = 0
+
+        init(publications: SignalPublications) { self.publications = publications }
+
+        var diagnostics: EchoDiagnostics {
+            // This producer turn follows the turn that installed the requested reader.
+            publications.count.store(requested, ordering: .releasing)
+            return native.diagnostics
+        }
+        var outputLatencySamples: Int64 { native.outputLatencySamples }
+        var outputSpreadSamples: Int64 { native.outputSpreadSamples }
+        var outputLookbehindSamples: Int64 { native.outputLookbehindSamples }
+
+        func configure(format: EchoPCMFormat) throws(EchoCancellerError) { try native.configure(format: format) }
+        func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError) {
+            try native.configureForLive(format: format)
+        }
+        func render(reference: EchoPCMFrame) throws(EchoCancellerError) { try native.render(reference: reference) }
+        func submit(capture: EchoPCMFrame) throws(EchoCancellerError) { try native.submit(capture: capture) }
+        func process(capture: EchoPCMFrame) throws(EchoCancellerError)
+            -> (frame: EchoPCMFrame, diagnostics: EchoDiagnostics) { try native.process(capture: capture) }
+        func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] {
+            requested += 1
+            return native.readyReader()
+        }
+        func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+            try native.retireReady(in: interval)
+        }
+        func reset() { native.reset() }
     }
 }
 #endif

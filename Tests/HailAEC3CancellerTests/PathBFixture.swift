@@ -29,6 +29,7 @@ final class PathBFixture {
     var route: EchoRouteClass = .roomSpeaker
     var proof: Proof = .matching
     var setup: Setup = .install
+    var observeFirstSelection = false
     var preflight: Preflight = .qualified
     var mobileMode: AmbientCaptureMode?
     var voiceInstalls = 0
@@ -50,10 +51,7 @@ final class PathBFixture {
     var timingCalls = 0
     var qualifications = 0
     var sentMic = 0
-    var rendered: Int {
-        get { timingState.rendered.load(ordering: .relaxed) }
-        set { timingState.rendered.store(newValue, ordering: .relaxed) }
-    }
+    var rendered = 0
     private let timingState = TimingState()
     let make: @Sendable () -> (any LiveFrameEchoCanceller)?
     let baseline: Bool
@@ -65,7 +63,6 @@ final class PathBFixture {
 
     private final class TimingState: Sendable {
         let bindingCurrent = Atomic(true)
-        let rendered = Atomic(0)
         let proofs = Atomic(0)
     }
 
@@ -138,8 +135,10 @@ final class PathBFixture {
     }
 
     private func makeStreamer() -> AmbientAudioStreamer? {
-        makeCapture().map {
-            AmbientAudioStreamer(capture: $0, maxBacklogChunks: 20, makeStreamID: { UUID() },
+        makeCapture().map { capture in
+            let source: any AudioCapturing =
+                observeFirstSelection ? PathBObservedCapture(source: capture, wire: wire) : capture
+            return AmbientAudioStreamer(capture: source, maxBacklogChunks: 20, makeStreamID: { UUID() },
                                  beforeEncode: { [wire] in await wire.enter() },
                                  afterEncode: { [wire] in await wire.encoded() },
                                  send: { [wire] in try await wire.send($0) })
@@ -183,31 +182,36 @@ extension PathBFixture {
         let proofEngine = proof == .wrongEngine ? player.otherEngine : engine
         let timingState = timingState
         let missing = proof == .absent
+        let mixer = Self.stamp(rendered)
         return .init(engine: ObjectIdentifier(proofEngine), device: {
             timingState.bindingCurrent.load(ordering: .relaxed) ? 1 : 2
         }, latency: { 0.001 }, outputTime: {
             guard !missing else { return nil }
-            let mixer = Self.stamp(timingState.rendered.load(ordering: .relaxed))
             return AVAudioTime(hostTime: mixer.hostTime - 1_000_000, sampleTime: mixer.sampleTime,
                                atRate: mixer.sampleRate)
-        }, mixerTime: { Self.stamp(timingState.rendered.load(ordering: .relaxed)) },
+        }, mixerTime: { mixer },
                      clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 }))
     }
 }
 
 extension PathBFixture {
-    func warmUpReply(encoding turn: Int) async throws {
+    func warmUpReply(encoding turn: Int, sample: (Int) -> Int16 = { _ in 2_000 }) async throws {
         let proofs = timingState.proofs.load(ordering: .acquiring)
-        try mic()
-        try await Self.wait { @MainActor in self.timingState.proofs.load(ordering: .acquiring) > proofs }
-        try await waitForEncode(turn)
+        await wire.pauseNext()
+        try mic(beforeProof: true, sample: sample)
+        try await encodeAfterReady(turn) { self.timingState.proofs.load(ordering: .acquiring) > proofs }
     }
 
-    func mic(_ frames: Int = 4_800, sample: (Int) -> Int16 = { _ in 2_000 }) throws {
+    func mic(_ frames: Int = 4_800, beforeProof: Bool = false, sample: (Int) -> Int16 = { _ in 2_000 }) throws {
         let tap = try #require(micTap)
         let position = sentMic
         let buffer = try Self.buffer(frames, sample: { sample((position + $0) / 3) })
-        tap(buffer, Self.stamp(position))
+        // The warm-up callback is outside the render proof even if the producer
+        // resumes draining it after the fixture has begun supplying reference.
+        let time = beforeProof
+            ? AVAudioTime(hostTime: Self.hostOrigin - 1, sampleTime: Int64(position), atRate: 48_000)
+            : Self.stamp(position)
+        tap(buffer, time)
         sentMic += frames
     }
 
@@ -228,7 +232,7 @@ extension PathBFixture {
 
     func feedAfterReady(_ turn: Int, probe: PathBProbe) async throws {
         let prepared = probe.preparations
-        await wire.pause(on: turn)
+        await wire.pauseNext()
         try render(through: sentMic + 5_760)
         try mic()
         try await encodeAfterReady(turn) { probe.preparations > prepared }
@@ -246,14 +250,18 @@ extension PathBFixture {
     }
 
     nonisolated static func wait(
-        until end: ContinuousClock.Instant = .now.advanced(by: .seconds(6)),
+        until end: ContinuousClock.Instant? = nil,
         sourceLocation: SourceLocation = #_sourceLocation,
         _ predicate: @escaping @Sendable () async -> Bool
     ) async throws {
-        while !(await predicate()) {
-            try #require(ContinuousClock.now < end, sourceLocation: sourceLocation)
+        // Spend the fixture watchdog only on completed observations. Scheduler delay
+        // matters only to callers that supply a production deadline.
+        for _ in 0..<5_000 {
+            if await predicate() { return }
+            if let end { try #require(ContinuousClock.now < end, sourceLocation: sourceLocation) }
             try await Task.sleep(for: .milliseconds(2))
         }
+        try #require(await predicate(), "Path B fixture made no progress", sourceLocation: sourceLocation)
     }
 
     nonisolated static func stamp(_ native: Int, rate: Int = 48_000) -> AVAudioTime {
@@ -298,7 +306,29 @@ final class PathBPlayer: ReplyAudioPlaying, CaptureRoutedReplies {
     func resume() throws {}
 }
 
+private struct PathBObservedCapture: AudioCapturing {
+    let source: any AudioCapturing
+    let wire: PathBWire
+
+    @MainActor func start() throws -> AsyncStream<AudioCaptureBuffer> {
+        let source = try source.start()
+        let (stream, continuation) = AsyncStream<AudioCaptureBuffer>.makeStream()
+        let forward = Task.detached {
+            for await buffer in source {
+                await wire.observeFirstSelection(buffer.echoSelection)
+                continuation.yield(buffer)
+            }
+            continuation.finish()
+        }
+        continuation.onTermination = { _ in forward.cancel() }
+        return stream
+    }
+
+    @MainActor func stop() { source.stop() }
+}
+
 actor PathBWire {
+    private(set) var firstSelection: AmbientLiveEchoCapture.Selection?
     private(set) var payloads: [AudioPayload] = []
     private(set) var sendTimes: [ContinuousClock.Instant] = []
     private(set) var entered = 0
@@ -309,7 +339,13 @@ actor PathBWire {
     private(set) var failed = false
     private var paused: CheckedContinuation<Void, Never>?
 
+    func observeFirstSelection(_ selection: AmbientLiveEchoCapture.Selection?) {
+        if firstSelection == nil { firstSelection = selection }
+    }
+
     func pause(on turn: Int) { pauseAt = turn }
+    // A discarded capture turn can enter the encoder without incrementing encodeCount.
+    func pauseNext() { pauseAt = entered + 1 }
     func enter() async {
         entered += 1
         if entered == pauseAt { await withCheckedContinuation { paused = $0 } }
@@ -336,13 +372,21 @@ actor PathBWire {
 
 final class PathBProbe: LiveFrameEchoCanceller, Sendable {
     var outputLatencySamples: Int64 { 0 }
-    let diagnostics = EchoDiagnostics(state: .ready)
+    var diagnostics: EchoDiagnostics {
+        state.withLock {
+            $0.preparedThrough = $0.submittedForPublication
+            $0.preparations = $0.requestedPublications
+        }
+        return .init(state: .ready)
+    }
     private let output = Output()
     private let state = Mutex(State())
     private struct State {
         var fail = false
         var submissions = 0
         var submittedThrough: Int64 = 0
+        var submittedForPublication: Int64 = 0
+        var requestedPublications = 0
         var preparedThrough: Int64 = 0
         var preparations = 0
         var resets = 0
@@ -389,8 +433,10 @@ final class PathBProbe: LiveFrameEchoCanceller, Sendable {
 
     func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] {
         state.withLock {
-            $0.preparedThrough = $0.submittedThrough
-            $0.preparations += 1
+            // The producer installs the reader after this call returns. Its next diagnostics read
+            // is on the same serial executor and confirms that publication has completed.
+            $0.submittedForPublication = $0.submittedThrough
+            $0.requestedPublications += 1
         }
         return output.read
     }

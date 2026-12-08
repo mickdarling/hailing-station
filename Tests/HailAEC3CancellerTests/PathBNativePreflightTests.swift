@@ -49,10 +49,15 @@ extension PathBTests.Guard {
         let probe = PathBProbe()
         let fixture = PathBFixture { probe }
         fixture.setup = failure
+        fixture.observeFirstSelection = true
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        for turn in 1...2 { try await input(fixture, turn: turn) }
+        try await input(fixture, turn: 1)
+        // A completed encode can be a hold expiry. Wait for the producer to reject
+        // this selection before making the graph eligible for the later reply.
+        try await PathBFixture.wait { await fixture.wire.firstSelection?.holds == false }
+        try await input(fixture, turn: 2)
         let failedInstalls = failure == .throwsError ? 1 : 0
         #expect(fixture.installs == failedInstalls && fixture.renderTap == nil)
 
@@ -64,7 +69,7 @@ extension PathBTests.Guard {
 
         fixture.endTail()
         fixture.beginReply()
-        try await input(fixture, turn: 5)
+        try await fixture.warmUpReply(encoding: 5)
         try #require(fixture.renderTap != nil && fixture.installs == failedInstalls + 1)
         try await fixture.feedAfterReady(6, probe: probe)
         await streamer.stop()
@@ -82,7 +87,7 @@ extension PathBTests.Guard {
         try streamer.start()
         let stream = streamer.streamID
         fixture.beginReply()
-        try await input(fixture, turn: 1)
+        try await fixture.warmUpReply(encoding: 1)
         for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
         #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
@@ -93,7 +98,7 @@ extension PathBTests.Guard {
 
         fixture.endTail()
         fixture.beginReply()
-        try await input(fixture, turn: 7)
+        try await fixture.warmUpReply(encoding: 7)
         try await fixture.feedAfterReady(8, probe: probe)
         await streamer.stop()
         let packets = await fixture.wire.payloads
@@ -131,15 +136,14 @@ extension PathBTests.Guard {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        try await input(fixture, turn: 1)
-        try await input(fixture, turn: 2)
-        try await input(fixture, turn: 3)
-        try await input(fixture, turn: 4)
+        try await fixture.warmUpReply(encoding: 1)
+        for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
         #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
 
         fixture.preference.setEnabled(false)
         try await input(fixture, turn: 5)
+        try await PathBFixture.wait { probe.resets > 0 }
         #expect(probe.resets == 1 && fixture.removals == 1 && fixture.renderTap == nil)
         #expect(fixture.running && fixture.micTap != nil)
         try await input(fixture, turn: 6)
@@ -156,7 +160,7 @@ extension PathBTests.Guard {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        try await input(fixture, turn: 1)
+        try await fixture.warmUpReply(encoding: 1)
         for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
         #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
@@ -166,7 +170,6 @@ extension PathBTests.Guard {
         try await PathBFixture.wait { await fixture.wire.entered == 5 && probe.preparedThrough > 4_800 }
         let submitted = probe.submissions
         try #require(submitted >= 30 && probe.resets == 0)
-        try await Task.sleep(for: .milliseconds(25))
         streamer.suspendTransport()
         await fixture.wire.release()
         await fixture.wire.pause(on: 6)

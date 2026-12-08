@@ -15,11 +15,10 @@ extension PathBTests.Guard {
         #expect(fixture.timingCalls == 0 && fixture.qualifications == 0)
         try streamer.start()
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
         try await fixture.feedAfterReady(2, probe: probe)
-        try await input(fixture, turn: 3)
-        try await input(fixture, turn: 4)
+        try await fixture.feedAfterReady(3, probe: probe)
+        try await fixture.feedAfterReady(4, probe: probe)
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
         #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
         switch loss {
@@ -29,6 +28,7 @@ extension PathBTests.Guard {
         case .route: fixture.routeChanged?()
         }
         try await input(fixture, turn: 5, render: loss != .render)
+        try await PathBFixture.wait { probe.resets > 0 }
         probe.fail = false
         fixture.bindingCurrent = true
         try await input(fixture, turn: 6)
@@ -37,7 +37,7 @@ extension PathBTests.Guard {
         fixture.endTail()
         try await input(fixture, turn: 8)
         fixture.beginReply()
-        try await input(fixture, turn: 9)
+        try await fixture.warmUpReply(encoding: 9)
         try await fixture.feedAfterReady(10, probe: probe)
         await streamer.stop()
         let samples = await fixture.wire.payloads.flatMap { $0.pathBSamples }
@@ -98,12 +98,12 @@ extension PathBTests.Guard {
         let streamer = try #require(primary.streamer)
         try streamer.start()
         primary.beginReply()
-        try await input(primary, turn: 1)
+        try await primary.warmUpReply(encoding: 1)
         try await primary.feedAfterReady(2, probe: probe)
         await primary.wire.pause(on: 3)
         try primary.render(through: primary.sentMic + 5_760)
         try primary.mic()
-        try await PathBFixture.wait { await primary.wire.entered == 3 }
+        try await PathBFixture.wait { await primary.wire.entered == 3 && probe.preparedThrough > 2_400 }
         #expect(probe.submissions > 10)
         primary.preference.setEnabled(false)
         await primary.wire.release()
@@ -114,7 +114,7 @@ extension PathBTests.Guard {
         try await input(primary, turn: 5)
         primary.endTail()
         primary.beginReply()
-        try await input(primary, turn: 6)
+        try await primary.warmUpReply(encoding: 6)
         try await primary.feedAfterReady(7, probe: probe)
         await streamer.stop()
         let replaced = await primary.wire.payloads.flatMap { $0.pathBSamples }
@@ -134,12 +134,12 @@ extension PathBTests.Guard {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        try await input(fixture, turn: 1)
+        try await fixture.warmUpReply(encoding: 1)
         try await fixture.feedAfterReady(2, probe: probe)
         await fixture.wire.pause(on: 3)
         try fixture.render(through: fixture.sentMic + 5_760)
         try fixture.mic()
-        try await PathBFixture.wait { await fixture.wire.entered == 3 }
+        try await PathBFixture.wait { await fixture.wire.entered == 3 && probe.preparedThrough > 2_400 }
         switch mask {
         case .tapToTalk: fixture.echoGuard.setTapCaptureActive(true)
         case .explicitSetting: fixture.echoGuard.masksDuringReplies = true

@@ -16,14 +16,20 @@ extension PathBTests.Deadline {
         try streamer.start()
         fixture.beginReply()
         try await fixture.warmUpReply(encoding: 1)
-        try await fixture.feedAfterReady(2, probe: probe)
+        let wire = fixture.wire
+        defer { drain.release.signal() }
+        await wire.pause(on: 2)
+        try fixture.render(through: fixture.sentMic + 5_760)
+        try fixture.mic()
+        try await PathBFixture.wait { probe.preparedThrough > 800 }
 
+        // Refreshes of the parked selection can drain render before the measured mic callbacks.
+        drain.armed.store(true, ordering: .releasing)
+        try fixture.render(through: fixture.rendered + 480)
         let mic = try #require(fixture.micTap)
         let render = try #require(fixture.renderTap)
-        let wire = fixture.wire
-        let renderStart = fixture.rendered
-        drain.armed.store(true, ordering: .releasing)
-        try await verifyOutputWhileBlocked(mic: mic, render: render, wire: wire, start: renderStart, drain: drain)
+        try await verifyOutputWhileBlocked(mic: mic, render: render, wire: wire,
+                                           start: fixture.rendered, drain: drain)
 
         // Let the producer drain and submit the backlog before delivering the recovery callback.
         try await PathBFixture.wait { probe.submittedThrough > 5_600 }
@@ -49,11 +55,15 @@ extension PathBTests.Deadline {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 defer { drain.release.signal() }
+                try await PathBFixture.wait { drain.entered.load(ordering: .acquiring) }
+                await wire.release()
+                try await PathBFixture.wait { await wire.encodeCount == 2 }
                 let pcm = try PathBFixture.buffer(4_800) { _ in 2_000 }
                 for turn in 3...5 {
-                    let deadline = ContinuousClock.now.advanced(by: .milliseconds(275))
                     render(pcm, PathBFixture.stamp(renderStart + (turn - 3) * 4_800))
-                    mic(pcm, PathBFixture.stamp((turn - 1) * 4_800))
+                    let time = PathBFixture.stamp((turn - 1) * 4_800)
+                    let deadline = ContinuousClock.now.advanced(by: .milliseconds(275))
+                    mic(pcm, time)
                     try await PathBFixture.wait(until: deadline) {
                         let encoded = await wire.encodeCount
                         let sent = await wire.payloads.count

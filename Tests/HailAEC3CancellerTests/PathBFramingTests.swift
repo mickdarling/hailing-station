@@ -74,8 +74,7 @@ extension PathBTests.Framing {
         streamer.opensAsResume = true
         try streamer.start()
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
         for (index, frames) in [1_993, 2_807, 4_800, 4_800, 4_800].enumerated() {
             let stalled = index == 3
             let elapsed = try await encodeSpan(fixture, frames: frames, turn: index + 2,
@@ -103,8 +102,7 @@ extension PathBTests.Framing {
         streamer.opensAsResume = true
         try streamer.start()
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
         for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
         try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
         #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
@@ -135,8 +133,8 @@ extension PathBTests.Framing {
         try fixture.render(through: fixture.sentMic + frames + 960)
         let midpoint = Int64((fixture.sentMic - 4_800 + frames / 2) / 3)
         if !stalled { await fixture.wire.pause(on: turn) }
-        try fixture.mic(frames)
         let start = ContinuousClock.now
+        try fixture.mic(frames)
         if stalled {
             try await fixture.waitForEncode(turn)
         } else {

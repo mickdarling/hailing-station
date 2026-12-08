@@ -13,15 +13,16 @@ final class PrivatePathBCapture {
     private let player = Player()
     private var renderTap: AudioEngineOperations.Tap?
     private var position = 0
+    private var originOfCapture = 0
     var storage: AmbientEchoTapRing.Storage = .live
     private var rendered = 0
     let echoGuard = AmbientReplyEchoGuard(tail: .zero)
     let preference = MacAmbientEchoPreference(enabled: true)
     nonisolated let encodes = Atomic(0)
     nonisolated private let readiness = Readiness()
-    private let encoderGate = SleepGate()
+    nonisolated private let encoderGate = SleepGate()
     nonisolated private let parkNext = Atomic(false)
-    var proofs: Int { readiness.proofs.load(ordering: .acquiring) }
+    var preparedThrough: Int64 { readiness.preparedThrough.load(ordering: .acquiring) }
     weak var streamer: AmbientAudioStreamer?
     lazy var capture = makeCapture()
 
@@ -52,7 +53,7 @@ final class PrivatePathBCapture {
         return echoGuard.macAmbientCapture(engine: AVAudioEngine(), options: options)
     }
 
-    func feed(render: Bool = true, frames: Int = 4_800) throws {
+    func feed(render: Bool = true, frames: Int = 4_800, beforeProof: Bool = false) throws {
         let pcm = try sineBuffer()
         if render {
             while rendered <= position + 4_800 {
@@ -61,19 +62,34 @@ final class PrivatePathBCapture {
             }
         }
         pcm.frameLength = AVAudioFrameCount(frames)
-        taps.legacyTap?(pcm, Self.timestamp(position))
+        let time = beforeProof
+            ? AVAudioTime(hostTime: Self.origin - 1, sampleTime: Int64(position), atRate: 48_000)
+            : Self.timestamp(position)
+        taps.legacyTap?(pcm, time)
         position += frames
     }
 
+    func warmUpReply(frames: Int = 4_800) async throws {
+        let proofs = readiness.proofs.load(ordering: .acquiring)
+        try await withParkedEncoderTurn(render: false, frames: frames) {
+            try await Self.waitFor { self.readiness.proofs.load(ordering: .acquiring) > proofs }
+        }
+    }
+
     func withReadyEncoderTurn(_ action: () async throws -> Void) async throws {
-        let prepared = readiness.publications.load(ordering: .acquiring)
+        let pcmMidpoint = Int64((position - originOfCapture + 2_400) / 3)
+        try await withParkedEncoderTurn(render: true, frames: 4_800) {
+            try await Self.waitFor { @MainActor in self.preparedThrough > pcmMidpoint }
+            try await action()
+        }
+    }
+
+    private func withParkedEncoderTurn(render: Bool, frames: Int, _ action: () async throws -> Void) async throws {
+        if !render { originOfCapture = position + frames }
         parkNext.store(true, ordering: .releasing)
         do {
-            try feed()
-            try await waitUntil(timeout: .seconds(6)) { await self.encoderGate.isWaiting() }
-            try await waitUntil(timeout: .seconds(6)) {
-                self.readiness.publications.load(ordering: .acquiring) > prepared
-            }
+            try feed(render: render, frames: frames, beforeProof: !render)
+            try await Self.waitFor { await self.encoderGate.isWaiting() }
             try await action()
         } catch {
             parkNext.store(false, ordering: .releasing)
@@ -83,11 +99,33 @@ final class PrivatePathBCapture {
         await encoderGate.fire()
     }
 
+    nonisolated static func waitFor(
+        sourceLocation: SourceLocation = #_sourceLocation,
+        _ ready: @escaping @Sendable () async throws -> Bool
+    ) async throws {
+        // Count completed observations so suspended polls cannot spend fixture readiness budget.
+        for _ in 0..<5_000 {
+            if try await ready() { return }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        try #require(try await ready(), "Path B fixture made no progress", sourceLocation: sourceLocation)
+    }
+
+    nonisolated func releaseEncoderTurn() async { await encoderGate.fire() }
+
     nonisolated func parkIfArmed() async {
         if parkNext.exchange(false, ordering: .acquiring) { try? await encoderGate.sleep(.zero) }
     }
 
-    func stalledTaps(count: Int) throws -> @Sendable (Int) throws -> Void {
+    func feedRenderForStall() throws {
+        let tap = try #require(renderTap)
+        let pcm = try sineBuffer()
+        pcm.frameLength = 480
+        tap(pcm, Self.timestamp(rendered))
+        rendered += 480
+    }
+
+    func stalledTaps(count: Int) throws -> @Sendable (Int) -> ContinuousClock.Instant {
         let mic = try #require(taps.legacyTap)
         let render = try #require(renderTap)
         let pcm = try #require(AudioCaptureBuffer(copying: sineBuffer()))
@@ -96,61 +134,17 @@ final class PrivatePathBCapture {
         position += count * 4_800
         rendered += count * 4_800
         return { index in
+            let time = Self.timestamp(start + index * 4_800)
             render(pcm.pcmBuffer, Self.timestamp(renderStart + index * 4_800))
-            mic(pcm.pcmBuffer, Self.timestamp(start + index * 4_800))
+            let capturedAt = ContinuousClock.now
+            mic(pcm.pcmBuffer, time)
+            return capturedAt
         }
     }
 
     private nonisolated static func timestamp(_ native: Int) -> AVAudioTime {
         AVAudioTime(hostTime: Self.origin + UInt64(native) * 1_000_000_000 / 48_000,
                     sampleTime: Int64(native), atRate: 48_000)
-    }
-
-    private final class LivePCM: LiveFrameEchoCanceller {
-        var diagnostics: EchoDiagnostics { .init(state: .ready) }
-        var outputLatencySamples: Int64 { 0 }
-        private let output = Output()
-        private let readiness: Readiness
-
-        init(readiness: Readiness) { self.readiness = readiness }
-
-        func configure(format: EchoPCMFormat) throws(EchoCancellerError) {}
-        func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError) {}
-        func render(reference: EchoPCMFrame) throws(EchoCancellerError) {}
-        func submit(capture: EchoPCMFrame) throws(EchoCancellerError) {
-            let marker = EchoPCMFrame(format: capture.format, startSample: capture.startSample,
-                                      samples: Array(repeating: 9_000, count: capture.samples.count))
-            output.samples.withLock { $0.append(marker) }
-        }
-        func process(capture: EchoPCMFrame) throws(EchoCancellerError)
-            -> (frame: EchoPCMFrame, diagnostics: EchoDiagnostics) { throw .processingFailed }
-        func readyReader() -> @Sendable (Range<Int64>) -> [EchoPCMFrame] {
-            readiness.publications.wrappingAdd(1, ordering: .releasing)
-            return output.read
-        }
-
-        func retireReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
-            output.samples.withLock { samples in
-                let ready = samples.filter { interval.contains($0.startSample) }
-                samples.removeAll { $0.startSample < interval.upperBound }
-                return ready
-            }
-        }
-
-        func reset() { output.samples.withLock { $0.removeAll() } }
-    }
-
-    private final class Readiness: Sendable {
-        let proofs = Atomic(0)
-        let publications = Atomic(0)
-    }
-
-    private final class Output: Sendable {
-        let samples = Mutex<[EchoPCMFrame]>([])
-
-        func read(_ interval: Range<Int64>) -> [EchoPCMFrame] {
-            samples.withLockIfAvailable { $0.filter { interval.contains($0.startSample) } } ?? []
-        }
     }
 }
 

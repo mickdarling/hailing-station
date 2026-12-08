@@ -17,26 +17,29 @@ extension PathBPrivacyGateTests {
         rig.transport = transport
         rig.controller = controller(for: mac, rig: rig)
         try await rig.start()
-        mac.echoGuard.setReplyAudible(true)
-        let warmup = 4
-        for turn in 1...warmup {
-            try mac.feed(render: turn > 1)
-            try await waitUntil { mac.encodes.load(ordering: .relaxed) == turn }
-        }
-        try await waitUntil { transport.packets.withLock { $0.count >= 2 } }
-        #expect(transport.packets.withLock { $0[1].payload.bytes.contains { $0 != 0 } })
-
+        let warmup = 5
         let stalledCallbacks = 4
-        let taps = try mac.stalledTaps(count: stalledCallbacks)
-        gate.armed.store(true, ordering: .releasing)
-        try await verifyBlockedPackets(transport, firstSequence: warmup, taps: taps, gate: gate)
+        defer { gate.release.signal() }
+        try await warmUpDeadlineCapture(mac, through: warmup - 1)
+        // Establish the real controller/store binding and a positive wire packet before the stall.
+        try await PrivatePathBCapture.waitFor { transport.packets.withLock { $0.count >= 2 } }
+        #expect(transport.packets.withLock { $0[1].payload.bytes.contains { $0 != 0 } })
+        try await mac.withReadyEncoderTurn {
+            gate.armed.store(true, ordering: .releasing)
+            try mac.feedRenderForStall()
+            let taps = try mac.stalledTaps(count: stalledCallbacks)
+            try await verifyBlockedPackets(transport, firstSequence: warmup, taps: taps, gate: gate, mac: mac)
+        }
 
-        // Allow the producer to catch up with the callbacks queued during the stall.
+        // All four callbacks belong to the same reply. Wait until the producer has published
+        // through the stalled input before setting a new readiness target for the next callback.
         let firstRecovery = warmup + stalledCallbacks + 1
         let lastRecovery = firstRecovery + 5
+        let stalledMidpoint = Int64((firstRecovery - 3) * 1_600 + 800)
+        try await PrivatePathBCapture.waitFor { @MainActor in mac.preparedThrough > stalledMidpoint }
         for turn in firstRecovery...lastRecovery {
-            try mac.feed()
-            try await waitUntil { mac.encodes.load(ordering: .relaxed) == turn }
+            try await mac.withReadyEncoderTurn {}
+            try await PrivatePathBCapture.waitFor { mac.encodes.load(ordering: .relaxed) == turn }
         }
         await rig.close()
         let packets = transport.packets.withLock { $0.map(\.payload) }
@@ -47,35 +50,41 @@ extension PathBPrivacyGateTests {
         #expect(recovered.contains { $0.bytes.dropFirst(400).prefix(2_200).contains { $0 != 0 } })
     }
 
+    private func warmUpDeadlineCapture(_ mac: PrivatePathBCapture, through lastTurn: Int) async throws {
+        mac.echoGuard.setReplyAudible(true)
+        try await mac.warmUpReply()
+        try await PrivatePathBCapture.waitFor { mac.encodes.load(ordering: .relaxed) == 1 }
+        for turn in 2...lastTurn {
+            try await mac.withReadyEncoderTurn {}
+            try await PrivatePathBCapture.waitFor { mac.encodes.load(ordering: .relaxed) == turn }
+        }
+    }
+
     private func verifyBlockedPackets(
-        _ transport: DeadlineTransport, firstSequence: Int, taps: @escaping @Sendable (Int) throws -> Void,
-        gate: RenderDrainGate
+        _ transport: DeadlineTransport, firstSequence: Int, taps: @escaping @Sendable (Int) -> ContinuousClock.Instant,
+        gate: RenderDrainGate, mac: PrivatePathBCapture
     ) async throws {
         // A child on the general executor owns the timeout and releases the fixture even if a
         // regression parks the main actor. The production controller and store still send on their own actors.
-        let observations = try await Task.detached {
+        let observations = try await Task.detached(priority: .userInitiated) {
             defer { gate.release.signal() }
-            let start = ContinuousClock.now
-            var captures = [start]
+            try await PrivatePathBCapture.waitFor { gate.entered.load(ordering: .acquiring) }
+            await mac.releaseEncoderTurn()
+            try await PrivatePathBCapture.waitFor { mac.encodes.load(ordering: .relaxed) == firstSequence }
+            var captures: [ContinuousClock.Instant] = []
             var observed: [PacketTiming] = []
-            try taps(0)
-            while !gate.entered.load(ordering: .acquiring) {
-                guard ContinuousClock.now < start.advanced(by: .milliseconds(450))
-                else { throw DeadlineFailure.drainDidNotEnter }
-                try await Task.sleep(for: .milliseconds(2))
-            }
-            // Supply the successors needed for resampling and the held packet without adding
-            // wall-clock sleeps to the fixture. The taps still carry consecutive native timestamps.
-            for index in 1..<4 {
-                captures.append(.now)
-                try taps(index)
-            }
+            // Consecutive mic callbacks drive the normal resampler and held-packet cadence.
+            for index in 0..<4 { captures.append(taps(index)) }
             for index in 0..<2 {
                 // Allow the source hold, resampler latency, and the encoder's held packet.
                 let deadline = captures[index].advanced(by: .milliseconds(450))
                 let sequence = firstSequence + index
                 while transport.packets.withLock({ $0.count }) <= sequence {
-                    guard ContinuousClock.now < deadline else { throw DeadlineFailure.missingPacket(sequence) }
+                    guard ContinuousClock.now < deadline else {
+                        let encoded = mac.encodes.load(ordering: .relaxed)
+                        let sent = transport.packets.withLock { $0.count }
+                        throw DeadlineFailure.missingPacket(sequence, encoded: encoded, sent: sent)
+                    }
                     try await Task.sleep(for: .milliseconds(2))
                 }
                 let packet = transport.packets.withLock { $0[sequence] }
@@ -98,8 +107,7 @@ extension PathBPrivacyGateTests {
     }
 
     private enum DeadlineFailure: Error {
-        case drainDidNotEnter
-        case missingPacket(Int)
+        case missingPacket(Int, encoded: Int, sent: Int)
     }
 
     private final class RenderDrainGate: Sendable {

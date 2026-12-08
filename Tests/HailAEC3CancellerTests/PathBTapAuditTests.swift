@@ -19,12 +19,9 @@ extension PathBTests.Framing {
             #expect(callbackReturned.wait(timeout: .now() + .seconds(2)) == .success)
             return native.allocate(bytes)
         }, release: native.release)
-        Thread.detachNewThread {
-            guard allocated.wait(timeout: .now() + .seconds(2)) == .success else { return }
-            defer { callbackReturned.signal() }
-            guard let callback = tap.withLock({ $0 }),
-                  let buffer = try? PathBFixture.buffer(4_800, sample: { _ in 2_000 }) else { return }
-            callback(buffer, PathBFixture.stamp(0))
+        defer { allocated.signal() }
+        try await startCallback(during: allocated, returned: callbackReturned) { buffer in
+            tap.withLock { $0 }?(buffer, PathBFixture.stamp(0))
         }
         let streamer = try #require(fixture.streamer)
         try streamer.start()
@@ -64,14 +61,11 @@ extension PathBTests.Framing {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
         let mic = try #require(fixture.micTap)
         let render = try #require(fixture.renderTap)
-        Thread.detachNewThread {
-            guard drainEntered.wait(timeout: .now() + .seconds(2)) == .success else { return }
-            defer { tapReturned.signal() }
-            guard let buffer = try? PathBFixture.buffer(4_800, sample: { _ in 2_000 }) else { return }
+        defer { drainEntered.signal() }
+        try await startCallback(during: drainEntered, returned: tapReturned) { buffer in
             render(buffer, PathBFixture.stamp(10_560))
             mic(buffer, PathBFixture.stamp(9_600))
         }
@@ -82,6 +76,21 @@ extension PathBTests.Framing {
         let callbackWasIndependent = blocked.load(ordering: .relaxed) && returnedBeforeDrain.load(ordering: .relaxed)
         #expect(callbackWasIndependent)
         #expect(allocatorCalls.load(ordering: .relaxed) == 1)
+    }
+
+    private func startCallback(
+        during ready: DispatchSemaphore, returned: DispatchSemaphore,
+        _ callback: @escaping @Sendable (AVAudioPCMBuffer) -> Void
+    ) async throws {
+        let threadReady = Atomic(false)
+        let input = try #require(AudioCaptureBuffer(copying: PathBFixture.buffer(4_800) { _ in 2_000 }))
+        Thread.detachNewThread {
+            threadReady.store(true, ordering: .releasing)
+            ready.wait()
+            defer { returned.signal() }
+            callback(input.pcmBuffer)
+        }
+        try await PathBFixture.wait { threadReady.load(ordering: .acquiring) }
     }
 
     private func measureTapCallbacks() throws {
