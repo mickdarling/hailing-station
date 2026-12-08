@@ -243,13 +243,14 @@ extension PathBFixture {
         }
     }
 
-    nonisolated static func stamp(_ native: Int) -> AVAudioTime {
-        AVAudioTime(hostTime: hostOrigin + UInt64(native) * 1_000_000_000 / 48_000,
-                    sampleTime: Int64(native), atRate: 48_000)
+    nonisolated static func stamp(_ native: Int, rate: Int = 48_000) -> AVAudioTime {
+        AVAudioTime(hostTime: hostOrigin + UInt64(native) * 1_000_000_000 / UInt64(rate),
+                    sampleTime: Int64(native), atRate: Double(rate))
     }
 
-    nonisolated static func buffer(_ frames: Int, sample: (Int) -> Int16) throws -> AVAudioPCMBuffer {
-        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+    nonisolated static func buffer(_ frames: Int, rate: Int = 48_000, sample: (Int) -> Int16) throws
+        -> AVAudioPCMBuffer {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1))
         let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(frames)))
         buffer.frameLength = UInt32(frames)
         let samples = try #require(buffer.floatChannelData?[0])
@@ -264,6 +265,7 @@ final class PathBPlayer: ReplyAudioPlaying, CaptureRoutedReplies {
     let otherEngine = AVAudioEngine()
     var attaches = true
     var wrongEngine = false
+    private(set) var restarts = 0
     var isRoutedThroughCapture: Bool { engine != nil }
 
     func route(through capture: AVAudioEngine?) {
@@ -271,7 +273,10 @@ final class PathBPlayer: ReplyAudioPlaying, CaptureRoutedReplies {
     }
 
     func isOnAnotherCapture(than capture: AVAudioEngine) -> Bool { engine !== capture }
-    func captureEngineRestarted(_ capture: AVAudioEngine) {}
+    func captureEngineRestarted(_ capture: AVAudioEngine) {
+        #expect(engine === capture)
+        restarts += 1
+    }
     func schedule(_ payload: AudioPayload, onPlayed: (@MainActor @Sendable () -> Void)?) throws {}
     func replaceQueue(with payloads: [AudioPayload], onPlayed: (@MainActor @Sendable () -> Void)?) throws {}
     func setMuted(_ muted: Bool) {}

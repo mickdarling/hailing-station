@@ -96,6 +96,38 @@ extension PathBTests.Framing {
         #expect(samples[7_200] < -7_000)
     }
 
+    @Test func formatChangeFlushesSelectedPCMWithoutLeakingIntoTheNewFormat() async throws {
+        let probe = PathBProbe()
+        let fixture = PathBFixture { probe }
+        let streamer = try #require(fixture.streamer)
+        streamer.opensAsResume = true
+        try streamer.start()
+        fixture.beginReply()
+        try fixture.mic()
+        try await fixture.waitForEncode(1)
+        for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
+        try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
+        #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
+
+        let micTap = try #require(fixture.micTap)
+        let firstNewSample = fixture.sentMic / 3
+        let changed = try PathBFixture.buffer(1_600, rate: 16_000) { _ in 2_000 }
+        for index in 0..<3 {
+            try fixture.render(through: fixture.sentMic + (index + 1) * 4_800 + 960)
+            micTap(changed, PathBFixture.stamp(firstNewSample + index * 1_600, rate: 16_000))
+            try await fixture.waitForEncode(index + 5)
+        }
+        await streamer.stop()
+        let packets = await fixture.wire.payloads
+        try #require(packets.count == 7)
+        #expect(packets.allSatisfy { $0.bytes.count == 3_200 && $0.streamID == streamer.streamID })
+        #expect(packets.map(\.sequence) == Array(0..<7))
+        #expect(packets.map(\.isResume) == [true, false, false, false, false, false, false])
+        #expect(packets.map(\.isFinal) == [false, false, false, false, false, false, true])
+        #expect(packets[3].pathBSamples[1_500] > 7_000)
+        #expect(packets.suffix(3).allSatisfy { $0.bytes == Data(count: 3_200) })
+    }
+
     private func encodeSpan(
         _ fixture: PathBFixture, frames: Int, turn: Int, probe: PathBProbe, stalled: Bool
     ) async throws -> Duration {

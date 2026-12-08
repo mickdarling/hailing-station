@@ -1137,15 +1137,27 @@ extension AmbientLiveEchoCapture {
         return binding
     }
 
-    fileprivate func timingSource(for binding: Binding) async
-        -> (MacAmbientEchoOutputUnit.TimingSource, Revocation)? {
-        guard binding.lifetime.isCurrent, preference.isEnabled else { return nil }
+    fileprivate enum TimingAttempt {
+        case unavailable
+        case renderSetupFailed
+        case available(MacAmbientEchoOutputUnit.TimingSource, Revocation)
+    }
+
+    fileprivate func timingSource(for binding: Binding) async -> TimingAttempt {
+        guard binding.lifetime.isCurrent, preference.isEnabled else { return .unavailable }
         requestRender()
-        await renderSetup?.value
-        guard binding.lifetime.isCurrent, binding.render != nil, let attachment = routing.echoAttachment,
+        guard let attempt = renderSetup else { return .unavailable }
+        await attempt.value
+        guard binding.lifetime.isCurrent else { return .unavailable }
+        guard binding.render != nil else {
+            // Let this reply fall back through its tail, then try again on a later eligible reply.
+            renderSetup = nil
+            return .renderSetupFailed
+        }
+        guard let attachment = routing.echoAttachment,
               attachment.isCurrent, options.capture.isRunning(engine), let timing = options.readTiming(engine)
-        else { return nil }
-        return (timing, attachment)
+        else { return .unavailable }
+        return .available(timing, attachment)
     }
 
     fileprivate func prepareGraph(_ binding: Binding, attachment: Revocation) -> (Graph?, rejected: Bool) {
@@ -1331,7 +1343,9 @@ extension AmbientLiveEchoProducer {
     ) async -> Episode? {
         if let episode, episode.graph.binding === binding { return episode }
         retireEpisode()
-        guard let (source, attachment) = await owner.timingSource(for: binding),
+        let attempt = await owner.timingSource(for: binding)
+        if case .renderSetupFailed = attempt { rejectedReply = policy.reply }
+        guard case .available(let source, let attachment) = attempt,
               let timing = MacAmbientEchoOutputUnit.timingProvider(source) else { return nil }
         let (graph, rejected) = await owner.prepareGraph(binding, attachment: attachment)
         if rejected { rejectedReply = policy.reply }

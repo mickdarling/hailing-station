@@ -44,6 +44,87 @@ extension PathBTests.Guard {
         #expect(fixture.installs == 2 && fixture.removals == 2)
     }
 
+    @Test(arguments: [PathBFixture.Setup.unavailable, .throwsError])
+    func failedRenderSetupRetriesOnTheNextReply(_ failure: PathBFixture.Setup) async throws {
+        let probe = PathBProbe()
+        let fixture = PathBFixture { probe }
+        fixture.setup = failure
+        let streamer = try #require(fixture.streamer)
+        try streamer.start()
+        fixture.beginReply()
+        for turn in 1...2 { try await input(fixture, turn: turn) }
+        let failedInstalls = failure == .throwsError ? 1 : 0
+        #expect(fixture.installs == failedInstalls && fixture.renderTap == nil)
+
+        fixture.setup = .install
+        try await input(fixture, turn: 3)
+        fixture.beginTail()
+        try await input(fixture, turn: 4)
+        #expect(fixture.installs == failedInstalls && fixture.factoryCalls == 0)
+
+        fixture.endTail()
+        fixture.beginReply()
+        try await input(fixture, turn: 5)
+        try #require(fixture.renderTap != nil && fixture.installs == failedInstalls + 1)
+        try await fixture.feedAfterReady(6, probe: probe)
+        await streamer.stop()
+        let packets = await fixture.wire.payloads
+        try #require(packets.count == 6)
+        #expect(packets.prefix(4).allSatisfy { $0.bytes == Data(count: 3_200) })
+        #expect(packets[5].pathBSamples[800] > 7_000)
+        #expect(fixture.factoryCalls == 1 && fixture.player.restarts == 0)
+    }
+
+    @Test func stalledEngineRestartMasksQueuedPCMAndRequalifiesTheSameStream() async throws {
+        let probe = PathBProbe()
+        let fixture = PathBFixture { probe }
+        let streamer = try #require(fixture.streamer)
+        try streamer.start()
+        let stream = streamer.streamID
+        fixture.beginReply()
+        try await input(fixture, turn: 1)
+        for turn in 2...4 { try await fixture.feedAfterReady(turn, probe: probe) }
+        try await PathBFixture.wait { await fixture.wire.payloads.count >= 2 }
+        #expect(await fixture.wire.payloads[1].pathBSamples[800] > 7_000)
+
+        try await restartWithReadyBuffer(fixture, probe: probe, turn: 5)
+        fixture.beginTail()
+        try await input(fixture, turn: 6)
+
+        fixture.endTail()
+        fixture.beginReply()
+        try await input(fixture, turn: 7)
+        try await fixture.feedAfterReady(8, probe: probe)
+        await streamer.stop()
+        let packets = await fixture.wire.payloads
+        try #require(packets.count == 8)
+        #expect(packets.allSatisfy { $0.streamID == stream })
+        #expect(packets.map(\.sequence) == Array(0..<8))
+        let samples = packets.flatMap(\.pathBSamples)
+        #expect([4, 5].allSatisfy { nearZero(samples, packet: $0) })
+        #expect(packets[7].pathBSamples[800] > 7_000)
+        #expect(fixture.installs == 2 && fixture.removals == 2 && fixture.factoryCalls == 2)
+    }
+
+    private func restartWithReadyBuffer(_ fixture: PathBFixture, probe: PathBProbe, turn: Int) async throws {
+        let prepared = probe.preparations
+        await fixture.wire.pause(on: turn)
+        try fixture.render(through: fixture.sentMic + 5_760)
+        try fixture.mic()
+        do {
+            try await PathBFixture.wait { await fixture.wire.entered == turn && probe.preparations > prepared }
+            try await PathBFixture.wait(until: .now.advanced(by: .seconds(12))) { @MainActor in
+                fixture.player.restarts == 1
+            }
+        } catch {
+            await fixture.wire.release()
+            throw error
+        }
+        #expect(fixture.running && fixture.removals == 1)
+        await fixture.wire.release()
+        try await fixture.waitForEncode(turn)
+    }
+
     @Test func disablingAECRemovesTheActiveTapAndResetsTheWorker() async throws {
         let probe = PathBProbe()
         let fixture = PathBFixture { probe }

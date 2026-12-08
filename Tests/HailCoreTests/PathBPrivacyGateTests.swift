@@ -46,8 +46,10 @@ import Testing
         await #expect(privateHost.audioBeforeConfirmation() == 0)
         try await rig.socket.push(.duckMode(on: false, reason: "device"))
         try await waitUntil { @MainActor in rig.store.duckMode[rig.endpoint.id]?.on == false }
+        try await expectMaskedReplyOnWire(mac, rig: rig)
         await rig.close()
     }
+
     func controller(for mac: PrivatePathBCapture, rig: AmbientReconnectRig) -> AmbientListeningController {
         AmbientListeningController(
             notificationCenter: rig.center, requestPermission: { true },
@@ -74,12 +76,12 @@ final class PrivatePathBCapture {
     var storage: AmbientEchoTapRing.Storage = .live
     private var rendered = 0
     let echoGuard = AmbientReplyEchoGuard(tail: .zero)
+    let preference = MacAmbientEchoPreference(enabled: true)
     nonisolated let encodes = Atomic(0)
     lazy var capture = makeCapture()
 
     private func makeCapture() -> any AudioCapturing {
         _ = echoGuard.guarding(player)
-        let preference = MacAmbientEchoPreference(enabled: true)
         let options = AmbientLiveEchoCapture.Options(
             preference: preference, capture: taps.referenceOperations.capture,
             nativeTap: .init(inspect: { _ in
