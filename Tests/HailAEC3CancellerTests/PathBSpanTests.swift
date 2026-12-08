@@ -10,13 +10,17 @@ extension PathBTests.Framing {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
 
         for batch in 0..<3 {
             let first = 2 + batch * 10
             await fixture.wire.pause(on: first)
-            try await feedCaughtUpCallbacks(fixture, probe: probe)
+            do {
+                try await feedCaughtUpCallbacks(fixture, probe: probe)
+            } catch {
+                await fixture.wire.release()
+                throw error
+            }
             await fixture.wire.release()
             try await fixture.waitForEncode(first + 9)
         }
@@ -30,14 +34,53 @@ extension PathBTests.Framing {
     }
 
     private func feedCaughtUpCallbacks(_ fixture: PathBFixture, probe: PathBProbe) async throws {
-        let start = ContinuousClock.now
-        for index in 0..<10 {
-            try await ContinuousClock().sleep(until: start.advanced(by: .milliseconds(10 * index)))
-            let prepared = probe.preparations
+        // Native timestamps advance by 10 ms. A scheduler delay between callbacks should not
+        // turn the next batch into a burst or reuse a publication for an earlier range.
+        for _ in 0..<10 {
+            let midpoint = Int64((fixture.sentMic - 4_800 + 240) / 3)
             try fixture.render(through: fixture.sentMic + 1_440)
             try fixture.mic(480)
-            try await PathBFixture.wait { probe.preparations > prepared }
+            try await PathBFixture.wait { probe.preparedThrough > midpoint }
         }
+    }
+
+    @Test func backlogOverflowRetiresTheReadyHeadBeforeEncoding() async throws {
+        let probe = PathBProbe()
+        let fixture = PathBFixture { probe }
+        let streamer = try #require(fixture.streamer)
+        try streamer.start()
+        fixture.beginReply()
+        try await fixture.warmUpReply(encoding: 1)
+        try await fixture.feedAfterReady(2, probe: probe)
+        await fixture.wire.pause(on: 3)
+        do {
+            try fixture.render(through: fixture.sentMic + 5_760)
+            try fixture.mic()
+            try await PathBFixture.wait { probe.preparedThrough > 2_400 }
+            try await PathBFixture.wait { await fixture.wire.entered >= 3 }
+
+            // Fill the capture backlog only after the ready head is parked at the encoder.
+            // Keep the render ring caught up so a separate reference fault cannot mask it.
+            for index in 0..<11 {
+                try fixture.render(through: fixture.sentMic + 5_760)
+                try fixture.mic()
+                if index < 9 {
+                    let midpoint = Int64((fixture.sentMic - 7_200) / 3)
+                    try await PathBFixture.wait { probe.preparedThrough > midpoint }
+                }
+            }
+            try await PathBFixture.wait { await streamer.droppedCaptureBufferCount > 0 }
+        } catch {
+            await fixture.wire.release()
+            throw error
+        }
+        await fixture.wire.release()
+        try await fixture.waitForEncode(5)
+        await streamer.stop()
+        let packets = await fixture.wire.payloads
+        try #require(packets.count >= 4)
+        #expect(packets[1].pathBSamples[800] > 7_000)
+        #expect(packets.dropFirst(2).allSatisfy { abs(Int($0.pathBSamples[800])) <= 1 })
     }
 
     @Test func retiringUnevenSpanKeepsBothSharedNeighborsAt4097() throws {

@@ -146,32 +146,6 @@ extension PathBTests.Framing {
         return start.duration(to: encodedAt)
     }
 
-    @Test func backlogOverflowRetiresTheReadyHeadBeforeEncoding() async throws {
-        let probe = PathBProbe()
-        let fixture = PathBFixture { probe }
-        let streamer = try #require(fixture.streamer)
-        try streamer.start()
-        fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
-        try await fixture.feedAfterReady(2, probe: probe)
-        await fixture.wire.pause(on: 3)
-        for _ in 0..<16 {
-            try fixture.render(through: fixture.sentMic + 5_760)
-            try fixture.mic()
-            try await Task.sleep(for: .milliseconds(4))
-        }
-        try await PathBFixture.wait { await streamer.droppedCaptureBufferCount > 0 }
-        try await PathBFixture.wait { await fixture.wire.entered >= 3 }
-        await fixture.wire.release()
-        try await fixture.waitForEncode(5)
-        await streamer.stop()
-        let packets = await fixture.wire.payloads
-        try #require(packets.count >= 4)
-        #expect(packets[1].pathBSamples[800] > 7_000)
-        #expect(packets.dropFirst(2).allSatisfy { abs(Int($0.pathBSamples[800])) <= 1 })
-    }
-
     @Test func nativeTimingRejectsUnmatchedOrOverBudgetAnchors() {
         let clock = AmbientFrameEchoCapture.Clock(ticks: { 0 }, nanoseconds: { $0 })
         let mix = AmbientEchoTapRing.Timing(AVAudioTime(hostTime: 900_000, sampleTime: 64, atRate: 48_000))

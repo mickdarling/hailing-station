@@ -66,6 +66,7 @@ final class PathBFixture {
     private final class TimingState: Sendable {
         let bindingCurrent = Atomic(true)
         let rendered = Atomic(0)
+        let proofs = Atomic(0)
     }
 
     private final class FactoryCount: Sendable {
@@ -117,9 +118,13 @@ final class PathBFixture {
                 makeInput(engine)
             })
         }
+        let timingState = timingState
         let options = AmbientLiveEchoCapture.Options(
             preference: preference, capture: capture, nativeTap: nativeTap, qualify: qualify, readTiming: readTiming,
-            storage: storage, clock: .init(ticks: { Self.hostOrigin }, nanoseconds: { $0 }),
+            storage: storage, clock: .init(ticks: {
+                timingState.proofs.wrappingAdd(1, ordering: .releasing)
+                return Self.hostOrigin
+            }, nanoseconds: { $0 }),
             makeCanceller: { [factories, make] in
                 factories.count.wrappingAdd(1, ordering: .relaxed)
                 return make()
@@ -191,6 +196,13 @@ extension PathBFixture {
 }
 
 extension PathBFixture {
+    func warmUpReply(encoding turn: Int) async throws {
+        let proofs = timingState.proofs.load(ordering: .acquiring)
+        try mic()
+        try await Self.wait { @MainActor in self.timingState.proofs.load(ordering: .acquiring) > proofs }
+        try await waitForEncode(turn)
+    }
+
     func mic(_ frames: Int = 4_800, sample: (Int) -> Int16 = { _ in 2_000 }) throws {
         let tap = try #require(micTap)
         let position = sentMic
@@ -235,10 +247,11 @@ extension PathBFixture {
 
     nonisolated static func wait(
         until end: ContinuousClock.Instant = .now.advanced(by: .seconds(6)),
+        sourceLocation: SourceLocation = #_sourceLocation,
         _ predicate: @escaping @Sendable () async -> Bool
     ) async throws {
         while !(await predicate()) {
-            try #require(ContinuousClock.now < end)
+            try #require(ContinuousClock.now < end, sourceLocation: sourceLocation)
             try await Task.sleep(for: .milliseconds(2))
         }
     }
@@ -345,6 +358,7 @@ final class PathBProbe: LiveFrameEchoCanceller, Sendable {
         set { output.stalled.store(newValue, ordering: .relaxed) }
     }
     var submissions: Int { state.withLock { $0.submissions } }
+    var submittedThrough: Int64 { state.withLock { $0.submittedThrough } }
     var preparedThrough: Int64 { state.withLock { $0.preparedThrough } }
     var preparations: Int { state.withLock { $0.preparations } }
     var resets: Int { state.withLock { $0.resets } }
@@ -408,7 +422,8 @@ final class PathBProbe: LiveFrameEchoCanceller, Sendable {
 
         func read(_ interval: Range<Int64>) -> [EchoPCMFrame] {
             guard !stalled.load(ordering: .relaxed) else { return [] }
-            return state.withLockIfAvailable { Self.frames(in: interval, state: $0) } ?? []
+            let snapshot = state.withLock { $0 }
+            return Self.frames(in: interval, state: snapshot)
         }
 
         static func frames(in interval: Range<Int64>, state: State) -> [EchoPCMFrame] {

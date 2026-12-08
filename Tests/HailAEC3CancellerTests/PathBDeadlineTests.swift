@@ -15,8 +15,7 @@ extension PathBTests.Deadline {
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
         try await fixture.feedAfterReady(2, probe: probe)
 
         let mic = try #require(fixture.micTap)
@@ -26,6 +25,8 @@ extension PathBTests.Deadline {
         drain.armed.store(true, ordering: .releasing)
         try await verifyOutputWhileBlocked(mic: mic, render: render, wire: wire, start: renderStart, drain: drain)
 
+        // Let the producer drain and submit the backlog before delivering the recovery callback.
+        try await PathBFixture.wait { probe.submittedThrough > 5_600 }
         fixture.sentMic += 3 * 4_800
         fixture.rendered += 3 * 4_800
         await wire.pause(on: 6)
@@ -50,8 +51,7 @@ extension PathBTests.Deadline {
                 defer { drain.release.signal() }
                 let pcm = try PathBFixture.buffer(4_800) { _ in 2_000 }
                 for turn in 3...5 {
-                    let start = ContinuousClock.now
-                    let deadline = start.advanced(by: .milliseconds(275))
+                    let deadline = ContinuousClock.now.advanced(by: .milliseconds(275))
                     render(pcm, PathBFixture.stamp(renderStart + (turn - 3) * 4_800))
                     mic(pcm, PathBFixture.stamp((turn - 1) * 4_800))
                     try await PathBFixture.wait(until: deadline) {
@@ -97,19 +97,21 @@ extension PathBTests.Deadline {
         try streamer.start()
         let original = try #require(streamer.streamID)
         fixture.beginReply()
-        try fixture.mic()
-        try await fixture.waitForEncode(1)
+        try await fixture.warmUpReply(encoding: 1)
         try await fixture.feedAfterReady(2, probe: probe)
-        for turn in 3...5 { try await feed(fixture, turn: turn) }
-        try await PathBFixture.wait { await fixture.wire.failed }
-        try fixture.render(through: fixture.sentMic + 5_760)
-        try fixture.mic()
+        for turn in 3...5 { try await fixture.feedAfterReady(turn, probe: probe) }
+        try await PathBFixture.wait {
+            let failed = await fixture.wire.failed
+            let observed = await streamer.failure != nil
+            return failed && observed
+        }
+        try await queueReadyRenewal(fixture, probe: probe)
         try await PathBFixture.wait { @MainActor in streamer.streamID != original }
         let resumed = try #require(streamer.streamID)
-        try await feed(fixture, turn: 6)
+        try await fixture.waitForEncode(6)
         try await feed(fixture, turn: 7)
         fixture.nextReply()
-        try await feed(fixture, turn: 8)
+        try await fixture.warmUpReply(encoding: 8)
         try await fixture.feedAfterReady(9, probe: probe)
         await streamer.stop()
 
@@ -125,6 +127,22 @@ extension PathBTests.Deadline {
         #expect(next.prefix(2).allSatisfy { abs(Int($0.pathBSamples[800])) <= 1 })
         #expect(next[3].pathBSamples[800] > 7_000)
         #expect(probe.resets >= 1 && fixture.factoryCalls == 2)
+    }
+
+    private func queueReadyRenewal(_ fixture: PathBFixture, probe: PathBProbe) async throws {
+        // The recovery turn and its successor both have ready output from the old reply.
+        await fixture.wire.pause(on: 6)
+        do {
+            for midpoint in [Int64(7_200), 8_800] {
+                try fixture.render(through: fixture.sentMic + 5_760)
+                try fixture.mic()
+                try await PathBFixture.wait { probe.preparedThrough > midpoint }
+            }
+        } catch {
+            await fixture.wire.release()
+            throw error
+        }
+        await fixture.wire.release()
     }
 
     private func feed(_ fixture: PathBFixture, turn: Int) async throws {
