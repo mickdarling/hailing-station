@@ -63,14 +63,14 @@ final class AmbientReconnectRig {
                                     sleep: retrySleep ?? { delay in try await retry.sleep(delay) }, jitter: jitter)
     }
 
-    func start(listening: Bool = true) async throws {
+    func start(listening: Bool = true, mode: ControlPayload? = nil) async throws {
         store.ambientController = controller
         controller.onUnexpectedStop = { [weak self] in self?.unexpected.append($0) }
         controller.reconnect.onNotice = { [weak self] in self?.notices.append($0) }
         await connector.enqueue(.socket(transport ?? socket), for: endpoint.url)
         await store.upsert(endpoint)
         await store.connect(endpoint.id)
-        try await handshake(socket)
+        try await handshake(socket, mode: mode)
         try await select(restoring: false)
         if listening { await controller.turnOn(for: try currentBinding()) }
     }
@@ -111,6 +111,7 @@ final class AmbientReconnectRig {
             deviceName: "Synthetic"
         )))
         if let mode { try await socket.push(mode) }
+        if capabilities.contains(ModeSnapshot.capability) { try await socket.push(.mediaMode(on: false)) }
         try await socket.push(.targets([target]))
         try await waitUntil { await MainActor.run {
             self.store.snapshots[self.endpoint.id]?.receivedTargetList == true
