@@ -31,7 +31,9 @@ samples for the published source interval and checks that capture, reply, and
 admission still agree. If optional work stalls, it releases fallback
 at the 100 ms deadline. The blocked-drain test allows up to 275 ms for scheduler and
 converter overhead under load. It holds the drain until encoding and wire progress
-are observed. A dropped buffer, a hard-mask transition, or an admission veto retires
+are observed. Positive controls that compare exact packet contents wait for
+matching synthetic submissions before the encoder reads ready samples. A dropped
+buffer, a hard-mask transition, or an admission veto retires
 substitution through the current reply. The existing host gates classify packets on
 receipt. The source hold can shift when a packet arrives relative to a Duck transition.
 

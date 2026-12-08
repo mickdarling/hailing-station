@@ -38,11 +38,7 @@ extension PathBTests.Guard {
         try await input(fixture, turn: 8)
         fixture.beginReply()
         try await input(fixture, turn: 9)
-        let submitted = probe.submissions
-        await fixture.wire.pause(on: 10)
-        try fixture.render(through: fixture.sentMic + 5_760)
-        try fixture.mic()
-        try await fixture.encodeAfterReady(10) { probe.submissions > submitted }
+        try await fixture.feedAfterReady(10, probe: probe)
         await streamer.stop()
         let samples = await fixture.wire.payloads.flatMap { $0.pathBSamples }
         #expect([4, 5, 6].allSatisfy { nearZero(samples, packet: $0) })
@@ -103,7 +99,7 @@ extension PathBTests.Guard {
         try streamer.start()
         primary.beginReply()
         try await input(primary, turn: 1)
-        try await input(primary, turn: 2)
+        try await primary.feedAfterReady(2, probe: probe)
         await primary.wire.pause(on: 3)
         try primary.render(through: primary.sentMic + 5_760)
         try primary.mic()
@@ -119,7 +115,7 @@ extension PathBTests.Guard {
         primary.endTail()
         primary.beginReply()
         try await input(primary, turn: 6)
-        try await input(primary, turn: 7)
+        try await primary.feedAfterReady(7, probe: probe)
         await streamer.stop()
         let replaced = await primary.wire.payloads.flatMap { $0.pathBSamples }
         #expect(replaced[1 * 1_600 + 800] > 7_000)

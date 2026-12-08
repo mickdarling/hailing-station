@@ -96,15 +96,14 @@ extension PathBTests.Framing {
     }
 
     @Test func backlogOverflowRetiresTheReadyHeadBeforeEncoding() async throws {
-        let fixture = PathBFixture()
+        let probe = PathBProbe()
+        let fixture = PathBFixture { probe }
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         fixture.beginReply()
         try fixture.mic()
         try await fixture.waitForEncode(1)
-        try fixture.render(through: 10_560)
-        try fixture.mic()
-        try await fixture.waitForEncode(2)
+        try await fixture.feedAfterReady(2, probe: probe)
         await fixture.wire.pause(on: 3)
         for _ in 0..<16 {
             try fixture.render(through: fixture.sentMic + 5_760)

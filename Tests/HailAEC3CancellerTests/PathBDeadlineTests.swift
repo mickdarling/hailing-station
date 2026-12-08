@@ -17,9 +17,7 @@ extension PathBTests.Deadline {
         fixture.beginReply()
         try fixture.mic()
         try await fixture.waitForEncode(1)
-        try fixture.render(through: 10_560)
-        try fixture.mic()
-        try await fixture.waitForEncode(2)
+        try await fixture.feedAfterReady(2, probe: probe)
 
         let mic = try #require(fixture.micTap)
         let render = try #require(fixture.renderTap)
@@ -101,7 +99,8 @@ extension PathBTests.Deadline {
         fixture.beginReply()
         try fixture.mic()
         try await fixture.waitForEncode(1)
-        for turn in 2...5 { try await feed(fixture, turn: turn) }
+        try await fixture.feedAfterReady(2, probe: probe)
+        for turn in 3...5 { try await feed(fixture, turn: turn) }
         try await PathBFixture.wait { await fixture.wire.failed }
         try fixture.render(through: fixture.sentMic + 5_760)
         try fixture.mic()
@@ -111,7 +110,7 @@ extension PathBTests.Deadline {
         try await feed(fixture, turn: 7)
         fixture.nextReply()
         try await feed(fixture, turn: 8)
-        try await feed(fixture, turn: 9)
+        try await fixture.feedAfterReady(9, probe: probe)
         await streamer.stop()
 
         let packets = await fixture.wire.payloads

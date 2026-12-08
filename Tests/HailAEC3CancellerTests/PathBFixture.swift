@@ -192,6 +192,14 @@ extension PathBFixture {
         try await Self.wait { [wire] in await wire.encodeCount >= count }
     }
 
+    func feedAfterReady(_ turn: Int, probe: PathBProbe) async throws {
+        let submitted = probe.submissions
+        await wire.pause(on: turn)
+        try render(through: sentMic + 5_760)
+        try mic()
+        try await encodeAfterReady(turn) { probe.submissions > submitted }
+    }
+
     func encodeAfterReady(_ turn: Int, ready: @escaping @MainActor @Sendable () -> Bool) async throws {
         do {
             try await Self.wait { await ready() }
