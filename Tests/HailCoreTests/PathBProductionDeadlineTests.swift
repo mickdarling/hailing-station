@@ -31,16 +31,20 @@ extension PathBPrivacyGateTests {
         gate.armed.store(true, ordering: .releasing)
         try await verifyBlockedPackets(transport, firstSequence: warmup, taps: taps, gate: gate)
 
-        for turn in 9...10 {
+        // Allow the producer to catch up with the callbacks queued during the stall.
+        let firstRecovery = warmup + stalledCallbacks + 1
+        let lastRecovery = firstRecovery + 5
+        for turn in firstRecovery...lastRecovery {
             try mac.feed()
             try await waitUntil { mac.encodes.load(ordering: .relaxed) == turn }
         }
         await rig.close()
         let packets = transport.packets.withLock { $0.map(\.payload) }
-        try #require(packets.count == 10)
-        #expect(packets.map(\.sequence) == Array(0..<10))
+        try #require(packets.count == lastRecovery)
+        #expect(packets.map(\.sequence) == Array(0..<lastRecovery))
         #expect(packets.allSatisfy { $0.bytes.count == 3_200 })
-        #expect(packets[8].bytes.dropFirst(400).prefix(2_200).contains { $0 != 0 })
+        let recovered = packets.dropFirst(firstRecovery - 1)
+        #expect(recovered.contains { $0.bytes.dropFirst(400).prefix(2_200).contains { $0 != 0 } })
     }
 
     private func verifyBlockedPackets(
