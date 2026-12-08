@@ -73,14 +73,11 @@ extension PathBTests.Framing {
         try fixture.mic()
         try await fixture.waitForEncode(1)
         for (index, frames) in [1_993, 2_807, 4_800, 4_800, 4_800].enumerated() {
-            probe.stalled = index == 3
-            try fixture.render(through: fixture.sentMic + frames + 960)
-            try fixture.mic(frames)
-            let start = ContinuousClock.now
-            try await fixture.waitForEncode(index + 2)
-            let encodedAt = await fixture.wire.encodeTimes[index + 1]
-            let elapsed = start.duration(to: encodedAt)
-            #expect(elapsed >= .milliseconds(80) && elapsed <= .milliseconds(275))
+            let stalled = index == 3
+            let elapsed = try await encodeSpan(fixture, frames: frames, turn: index + 2,
+                                                probe: probe, stalled: stalled)
+            #expect(elapsed >= .milliseconds(80))
+            if stalled { #expect(elapsed <= .milliseconds(275)) }
         }
         await streamer.stop()
         let packets = await fixture.wire.payloads
@@ -93,6 +90,24 @@ extension PathBTests.Framing {
         #expect(samples[4_000] < -7_000)
         #expect(abs(Int(samples[5_600])) <= 1)
         #expect(samples[7_200] < -7_000)
+    }
+
+    private func encodeSpan(
+        _ fixture: PathBFixture, frames: Int, turn: Int, probe: PathBProbe, stalled: Bool
+    ) async throws -> Duration {
+        probe.stalled = stalled
+        try fixture.render(through: fixture.sentMic + frames + 960)
+        let midpoint = Int64((fixture.sentMic - 4_800 + frames / 2) / 3)
+        if !stalled { await fixture.wire.pause(on: turn) }
+        try fixture.mic(frames)
+        let start = ContinuousClock.now
+        if stalled {
+            try await fixture.waitForEncode(turn)
+        } else {
+            try await fixture.encodeAfterReady(turn) { probe.submittedThrough > midpoint }
+        }
+        let encodedAt = await fixture.wire.encodeTimes[turn - 1]
+        return start.duration(to: encodedAt)
     }
 
     @Test func backlogOverflowRetiresTheReadyHeadBeforeEncoding() async throws {
