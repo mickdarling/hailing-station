@@ -192,6 +192,17 @@ extension PathBFixture {
         try await Self.wait { [wire] in await wire.encodeCount >= count }
     }
 
+    func encodeAfterReady(_ turn: Int, ready: @escaping @MainActor @Sendable () -> Bool) async throws {
+        do {
+            try await Self.wait { await ready() }
+        } catch {
+            await wire.release()
+            throw error
+        }
+        await wire.release()
+        try await waitForEncode(turn)
+    }
+
     nonisolated static func wait(
         until end: ContinuousClock.Instant = .now.advanced(by: .seconds(6)),
         _ predicate: @escaping @Sendable () async -> Bool
@@ -285,6 +296,7 @@ final class PathBProbe: LiveFrameEchoCanceller {
         set { output.state.withLock { $0.stalled = newValue } }
     }
     var submissions = 0
+    private(set) var submittedThrough: Int64 = 0
     var resets = 0
     var value: (Int64) -> Int16 = { _ in 9_000 }
 
@@ -295,6 +307,7 @@ final class PathBProbe: LiveFrameEchoCanceller {
         guard !fail else { throw .processingFailed }
         submissions += 1
         let end = capture.endSample ?? capture.startSample
+        submittedThrough = end
         let frame = EchoPCMFrame(format: capture.format, startSample: capture.startSample,
                                  samples: (capture.startSample..<end).map(value))
         output.state.withLock { $0.frames.append(frame) }

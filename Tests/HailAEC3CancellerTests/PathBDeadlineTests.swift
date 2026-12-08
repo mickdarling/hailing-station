@@ -8,7 +8,8 @@ import Testing
 
 extension PathBTests.Deadline {
     @Test func aBlockedRenderDrainCannotDelayTheEncoderOrWire() async throws {
-        let fixture = PathBFixture()
+        let probe = PathBProbe()
+        let fixture = PathBFixture { probe }
         let drain = DrainGate()
         fixture.storage.duringDrainCopy = drain.waitIfArmed
         let streamer = try #require(fixture.streamer)
@@ -29,7 +30,11 @@ extension PathBTests.Deadline {
 
         fixture.sentMic += 3 * 4_800
         fixture.rendered += 3 * 4_800
-        try await feed(fixture, turn: 6)
+        await wire.pause(on: 6)
+        try fixture.render(through: fixture.sentMic + 5_760)
+        try fixture.mic()
+        // The first callback warms up the timeline. This position is inside the sixth callback.
+        try await fixture.encodeAfterReady(6) { probe.submittedThrough > 6_400 }
         await streamer.stop()
         let packets = await wire.payloads
         try #require(packets.count == 6)
