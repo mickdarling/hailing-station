@@ -30,6 +30,7 @@ final class PathBFixture {
     var proof: Proof = .matching
     var setup: Setup = .install
     var observeFirstSelection = false
+    var watchesForCaptureStall = true
     var preflight: Preflight = .qualified
     var mobileMode: AmbientCaptureMode?
     var voiceInstalls = 0
@@ -136,6 +137,13 @@ final class PathBFixture {
 
     private func makeStreamer() -> AmbientAudioStreamer? {
         makeCapture().map { capture in
+            if !watchesForCaptureStall {
+                // Keep the production capture and its AEC wiring. The signal fixture paces
+                // its synthetic tap with the encoder and exercises no real engine watchdog.
+                let input = Mirror(reflecting: capture).descendant("capture") as? AVAudioEngineCapture
+                #expect(input != nil)
+                input?.stallPolicy = nil
+            }
             let source: any AudioCapturing =
                 observeFirstSelection ? PathBObservedCapture(source: capture, wire: wire) : capture
             return AmbientAudioStreamer(capture: source, maxBacklogChunks: 20, makeStreamID: { UUID() },
@@ -238,9 +246,12 @@ extension PathBFixture {
         try await encodeAfterReady(turn) { probe.preparations > prepared }
     }
 
-    func encodeAfterReady(_ turn: Int, ready: @escaping @MainActor @Sendable () -> Bool) async throws {
+    func encodeAfterReady(
+        _ turn: Int, sourceLocation: SourceLocation = #_sourceLocation,
+        ready: @escaping @MainActor @Sendable () -> Bool
+    ) async throws {
         do {
-            try await Self.wait { await ready() }
+            try await Self.wait(sourceLocation: sourceLocation) { await ready() }
         } catch {
             await wire.release()
             throw error

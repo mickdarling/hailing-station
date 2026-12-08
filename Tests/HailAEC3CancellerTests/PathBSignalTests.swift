@@ -32,6 +32,7 @@ extension PathBTests.Signal {
     private func run(_ pcm: [Int16], playing: Bool, baseline: Bool, render: [Int16] = []) async throws -> [Int16] {
         let publications = SignalPublications()
         let fixture = PathBFixture(baseline: baseline) { SignalWorker(publications: publications) }
+        fixture.watchesForCaptureStall = false
         let streamer = try #require(fixture.streamer)
         try streamer.start()
         if playing { fixture.beginReply() }

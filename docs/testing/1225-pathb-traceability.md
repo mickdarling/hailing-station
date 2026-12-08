@@ -40,7 +40,9 @@ render drain to block before starting their wire clocks. The successors carry
 consecutive native timestamps. Positive fixtures wait for the production render proof
 before sending reference, then hold the encoder until the producer has installed a
 reader for the corresponding span. The real-signal fixture runs the native AEC3 worker
-inline on the optional producer. The deadline fixtures wait for queued submissions
+inline on the optional producer. Its callbacks are paced by the test, so it disables
+the engine stall watchdog for the signal measurements. The restart test runs that watchdog
+through the production capture. The deadline fixtures wait for queued submissions
 after releasing the drain and before feeding recovery. The renewal fixture prepares
 both the recovery turn and its queued successor before releasing the encoder. It parks
 the next encoder entry using the entry count, which includes discarded input. A dropped buffer, a hard-mask transition, or an admission veto retires
