@@ -34,7 +34,8 @@ and worker validity. If optional work stalls, it releases fallback
 at the 100 ms deadline. The encoder deadline fixture allows up to 275 ms per encoder turn. The fixture using the
 production sender measures each masked packet from its own capture and allows 450 ms for
 the source hold, normal packet cadence, and scheduler overhead. Both hold the drain until
-wire progress is observed. Positive controls that compare exact packet contents wait for
+wire progress is observed. The production sender fixture supplies the successor callbacks
+after the drain has entered its stall, using consecutive native timestamps. Positive controls that compare exact packet contents wait for
 matching synthetic submissions before the encoder reads ready samples. A dropped
 buffer, a hard-mask transition, or an admission veto retires
 substitution through the current reply. The existing host gates classify packets on

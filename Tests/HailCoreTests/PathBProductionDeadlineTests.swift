@@ -52,10 +52,17 @@ extension PathBPrivacyGateTests {
         let observations = try await Task.detached {
             defer { gate.release.signal() }
             let start = ContinuousClock.now
-            var captures: [ContinuousClock.Instant] = []
+            var captures = [start]
             var observed: [PacketTiming] = []
-            for index in 0..<4 {
-                try await ContinuousClock().sleep(until: start.advanced(by: .milliseconds(100 * index)))
+            try taps(0)
+            while !gate.entered.load(ordering: .acquiring) {
+                guard ContinuousClock.now < start.advanced(by: .milliseconds(450))
+                else { throw DeadlineFailure.drainDidNotEnter }
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            // Supply the successors needed for resampling and the held packet without adding
+            // wall-clock sleeps to the fixture. The taps still carry consecutive native timestamps.
+            for index in 1..<4 {
                 captures.append(.now)
                 try taps(index)
             }
@@ -86,7 +93,10 @@ extension PathBPrivacyGateTests {
         let deadline: ContinuousClock.Instant
     }
 
-    private enum DeadlineFailure: Error { case missingPacket(Int) }
+    private enum DeadlineFailure: Error {
+        case drainDidNotEnter
+        case missingPacket(Int)
+    }
 
     private final class RenderDrainGate: Sendable {
         let armed = Atomic(false)
