@@ -34,6 +34,51 @@ import IOKit.audio
             return AudioUnitRemovePropertyListenerWithUserData(unit, property, callback, context)
         })
     }
+
+    static func timingProvider(_ engine: AVAudioEngine) -> AmbientLiveEchoCapture.TimingProvider? {
+        guard let output = Self(engine), let device = output.currentDevice() else { return nil }
+        let node = engine.outputNode
+        let hardwareLatency = node.presentationLatency
+        let isCurrent: @MainActor () -> Bool = {
+            output.currentDevice() == device && node.presentationLatency == hardwareLatency
+        }
+        return .init(isCurrent: isCurrent, measure: { route in
+            let mixer = engine.mainMixerNode
+            guard isCurrent(), let before = node.lastRenderTime, let mixed = mixer.lastRenderTime,
+                  let after = node.lastRenderTime else { return nil }
+            let clock = AmbientFrameEchoCapture.Clock.host()
+            guard let measurement = Self.measure(mixer: .init(mixed), output: .init(before),
+                confirmedOutput: .init(after), hardwareLatency: hardwareLatency, clock: clock),
+                  isCurrent(), route.isValid else { return nil }
+            return .init(route: route, replyEngine: ObjectIdentifier(engine),
+                         mixerToPlayoutNanoseconds: measurement.delay, uncertaintyNanoseconds: measurement.error,
+                         renderAnchor: .init(mixed))
+        })
+    }
+
+    /// On the direct mixer-to-AUHAL connection, equal sample/rate anchors identify the same render quantum.
+    /// Bracket the mixer read with the AUHAL timestamp so a render-cycle race cannot supply a different quantum.
+    /// Add the output node's device/stream presentation latency to the AUHAL host time. Budget one hardware
+    /// frame for presentation timestamp quantization and two nanoseconds for the converted host anchors.
+    nonisolated static func measure(
+        mixer: AmbientEchoTapRing.Timing, output: AmbientEchoTapRing.Timing,
+        confirmedOutput: AmbientEchoTapRing.Timing, hardwareLatency: TimeInterval, clock: AmbientFrameEchoCapture.Clock
+    ) -> (delay: Int64, error: UInt64)? {
+        let rate = mixer.sampleRate
+        guard output == confirmedOutput, rate == output.sampleRate, rate.isFinite, rate > 0,
+              let sample = mixer.sampleTime, sample == output.sampleTime,
+              let mixerHost = mixer.hostTime, let outputHost = output.hostTime,
+              let mixed = clock.nanoseconds(mixerHost), let played = clock.nanoseconds(outputHost),
+              hardwareLatency.isFinite, hardwareLatency > 0, hardwareLatency <= 0.5 else { return nil }
+        let gap = played >= mixed ? played - mixed : mixed - played
+        guard gap <= 500_000_000 else { return nil }
+        let frameTime = (1_000_000_000 / (rate * 0.999)).rounded(.up)
+        guard frameTime <= 923_000 else { return nil }
+        let transport = played >= mixed ? Int64(gap) : -Int64(gap)
+        let delay = transport + Int64((hardwareLatency * 1_000_000_000).rounded())
+        guard (0...500_000_000).contains(delay) else { return nil }
+        return (delay, UInt64(frameTime) + 2)
+    }
 }
 
 // A multi-selection, contradictory controls, or a source we cannot identify invalidates the proof.

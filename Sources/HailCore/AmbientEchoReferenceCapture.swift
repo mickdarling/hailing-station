@@ -94,6 +94,73 @@ final class AmbientEchoReferenceFeed: Sendable {
     }
 }
 
+#if os(macOS)
+extension AmbientEchoReferenceCapture {
+    @MainActor
+    final class LiveRender {
+        typealias Install = @MainActor (AVAudioEngine, @escaping AudioEngineOperations.Tap) throws
+            -> (@MainActor () -> Void)?
+
+        private let ingress: AmbientEchoReferenceFeed.Ingress
+        private let drainer: AmbientEchoTapRing.Drainer
+        private let port: AmbientEchoTapPort
+        private let remove: @MainActor () -> Void
+
+        var publication: AmbientEchoTapRing.Publication { drainer.ring.publication }
+        var stamp: AmbientEchoReferenceFeed.Stamp { ingress.stamp() }
+
+        private init(ingress: AmbientEchoReferenceFeed.Ingress, drainer: AmbientEchoTapRing.Drainer,
+                     port: AmbientEchoTapPort, remove: @escaping @MainActor () -> Void) {
+            self.ingress = ingress
+            self.drainer = drainer
+            self.port = port
+            self.remove = remove
+        }
+
+        static func make(engine: AVAudioEngine, install: Install, storage: AmbientEchoTapRing.Storage) -> LiveRender? {
+            let ingress = AmbientEchoReferenceFeed.Ingress()
+            let drainer = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
+            guard let port = try? AmbientEchoTapPort(drainer.ring) else { return nil }
+            if let remove = try? install(engine, AmbientEchoReferenceCapture.callback(port)) {
+                return LiveRender(ingress: ingress, drainer: drainer, port: port, remove: remove)
+            }
+            port.close()
+            port.retire(schedule: AmbientEchoTapPort.scheduleOnMain)
+            return nil
+        }
+
+        func beginProof(clock: AmbientFrameEchoCapture.Clock) -> UInt64 {
+            let epoch = ingress.route.load(ordering: .relaxed)
+            ingress.route.store(epoch &+ 1, ordering: .sequentiallyConsistent)
+            return clock.ticks()
+        }
+
+        func drain(_ receive: (AmbientEchoTapRing.Event) -> Void) { _ = drainer.drain(receive) }
+
+        func close() {
+            port.close()
+            remove()
+            port.retire(schedule: AmbientEchoTapPort.scheduleOnMain)
+        }
+
+        /// The private ambient graph has one installer for this bus, with removal owned by LiveRender.
+        static func install(_ engine: AVAudioEngine, tap: @escaping AudioEngineOperations.Tap) throws
+            -> (@MainActor () -> Void)? {
+            guard engine.isRunning, !engine.isInManualRenderingMode else { return nil }
+            let mixer = engine.mainMixerNode
+            guard mixer.engine === engine, mixer.numberOfOutputs > 0 else { return nil }
+            let connections = engine.outputConnectionPoints(for: mixer, outputBus: 0)
+            guard connections.count == 1, connections.first?.node === engine.outputNode,
+                  let frames = AmbientFrameEchoCapture.renderTapFrames(mixer.outputFormat(forBus: 0)) else {
+                return nil
+            }
+            mixer.installTap(onBus: 0, bufferSize: frames, format: nil, block: tap)
+            return { mixer.removeTap(onBus: 0) }
+        }
+    }
+}
+#endif
+
 extension AmbientEchoReferenceCapture {
     @MainActor
     final class FrameDelivery {

@@ -2,7 +2,7 @@ public import HailCore
 
 /// Owns one capture run. Serialize all calls, including diagnostics access and reset, on its owner.
 /// The owner can allocate when assembling blocks but never waits for native processing on submission.
-public final class AEC3EchoCanceller: FrameEchoCanceller {
+public final class AEC3EchoCanceller: LiveFrameEchoCanceller {
     private static let warmUpBlocks = 20
     private static let maximumReferenceSpans = 512
     private let worker: AEC3Worker
@@ -34,6 +34,20 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
 
     /// Accepts 16, 32 or 48 kHz with one or two channels. The caller owns any resampling.
     public func configure(format: EchoPCMFormat) throws(EchoCancellerError) {
+        try configureTimeline(format)
+        do {
+            try worker.prepare(format: format)
+        } catch {
+            throw fail(error)
+        }
+    }
+
+    public func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError) {
+        try configureTimeline(format)
+        worker.invalidate(with: EchoDiagnostics(state: .adapting), delivery: .separateLookup)
+    }
+
+    private func configureTimeline(_ format: EchoPCMFormat) throws(EchoCancellerError) {
         try checkFailed()
         guard let lag = AEC3Native.pcmLagSamples[format.sampleRate],
               let spread = AEC3Native.pcmSpreadSamples[format.sampleRate], [1, 2].contains(format.channels) else {
@@ -44,11 +58,6 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
         nativeLag = lagOverride ?? lag
         outputSpreadSamples = spread
         clearTimeline()
-        do {
-            try worker.prepare(format: format)
-        } catch {
-            throw fail(error)
-        }
     }
 
     public func render(reference: EchoPCMFrame) throws(EchoCancellerError) {
@@ -67,14 +76,24 @@ public final class AEC3EchoCanceller: FrameEchoCanceller {
         let (dueStart, overflow) = capture.startSample.subtractingReportingOverflow(latency)
         guard !overflow else { throw fail(.invalidFrame) }
 
-        startTimelineIfNeeded(at: capture.startSample, end: end)
-        nextCaptureSample = end
-        try submitFullBlocks(from: capture)
+        try submit(capture: capture)
 
         let output = worker.take(dueStart..<(end - latency), channels: capture.format.channels)
         if case .failed(let error) = output.diagnostics.state { throw fail(error) }
         let samples = output.samples ?? [Int16](repeating: 0, count: capture.samples.count)
         return (EchoPCMFrame(format: capture.format, startSample: dueStart, samples: samples), output.diagnostics)
+    }
+
+    public func submit(capture: EchoPCMFrame) throws(EchoCancellerError) {
+        let end = try validatedEnd(of: capture)
+        guard capture.startSample >= Int64.min + outputLatencySamples else { throw fail(.invalidFrame) }
+        startTimelineIfNeeded(at: capture.startSample, end: end)
+        nextCaptureSample = end
+        try submitFullBlocks(from: capture)
+    }
+
+    public func takeReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+        try worker.takeReady(in: interval)
     }
 
     public func reset() {

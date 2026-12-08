@@ -1,0 +1,150 @@
+#if os(macOS)
+import AVFAudio
+import Foundation
+import HailProtocol
+import Synchronization
+import Testing
+@testable import HailCore
+
+@MainActor
+@Suite(.serialized) struct PathBPrivacyGateTests {
+    @Test func privatePathBResumeWithholdsPCMUntilDuckConfirmation() async throws {
+        let rig = try AmbientReconnectRig()
+        let mac = PrivatePathBCapture()
+        rig.controller = controller(for: mac, rig: rig)
+        try await rig.start()
+        mac.echoGuard.setReplyAudible(true)
+        try mac.feed(render: false)
+        try await waitUntil { mac.encodes.load(ordering: .relaxed) == 1 }
+        for turn in 2...4 {
+            try mac.feed()
+            try await waitUntil { mac.encodes.load(ordering: .relaxed) == turn }
+        }
+        try await waitUntil {
+            try await rig.socket.sentFrames().contains { frame in
+                if case .audio(let audio) = frame.payload { return audio.bytes.contains { $0 != 0 } }
+                return false
+            }
+        }
+        try await rig.confirmInitialPrivacy()
+        try await rig.drop()
+        let privateHost = try await rig.privateReconnect(parked: true)
+        let before = mac.encodes.load(ordering: .relaxed)
+        for _ in 0..<3 { try mac.feed() }
+        try await rig.expectNoRestoredPCM()
+        #expect(mac.encodes.load(ordering: .relaxed) == before)
+        await #expect(privateHost.audioBeforeConfirmation() == 0)
+
+        let oldBinding = rig.controller.binding
+        try await privateHost.answer()
+        try await waitUntil { @MainActor in rig.controller.binding != oldBinding }
+        mac.echoGuard.setReplyAudible(false)
+        for _ in 0..<4 { try mac.feed() }
+        try await waitUntil { try await rig.socket.sentFrames().contains { if case .audio = $0.payload {
+            return true
+        }; return false } }
+        await #expect(privateHost.audioBeforeConfirmation() == 0)
+        try await rig.socket.push(.duckMode(on: false, reason: "device"))
+        try await waitUntil { @MainActor in rig.store.duckMode[rig.endpoint.id]?.on == false }
+        await rig.close()
+    }
+    private func controller(for mac: PrivatePathBCapture, rig: AmbientReconnectRig) -> AmbientListeningController {
+        AmbientListeningController(
+            notificationCenter: rig.center, requestPermission: { true },
+            makeStreamer: { send in
+                AmbientAudioStreamer(capture: mac.capture, maxBacklogChunks: 10, makeStreamID: { UUID() },
+                                     beforeEncode: nil, afterEncode: { mac.encodes.wrappingAdd(1, ordering: .relaxed) },
+                                     send: send)
+            },
+            releaseSession: {}, send: { [weak rig] audio, binding in
+                guard let rig else { throw HostConnectionFailure.notReady }
+                try await rig.store.sendAudio(audio, to: binding)
+            }
+        )
+    }
+}
+
+@MainActor
+private final class PrivatePathBCapture {
+    private nonisolated static let origin: UInt64 = 1_000_000_000
+    private let taps = EchoTapFixture()
+    private let player = Player()
+    private var renderTap: AudioEngineOperations.Tap?
+    private var position = 0
+    private var rendered = 0
+    let echoGuard = AmbientReplyEchoGuard(tail: .zero)
+    nonisolated let encodes = Atomic(0)
+    lazy var capture = makeCapture()
+
+    private func makeCapture() -> any AudioCapturing {
+        _ = echoGuard.guarding(player)
+        let preference = MacAmbientEchoPreference(enabled: true)
+        let options = AmbientLiveEchoCapture.Options(
+            preference: preference, capture: taps.referenceOperations.capture,
+            install: { [weak self] _, tap in
+                self?.renderTap = tap
+                return { [weak self] in self?.renderTap = nil }
+            }, qualify: { _ in MacAmbientEchoRoute(observers: [], qualify: { .roomSpeaker }) },
+            timing: { engine in
+                .init(isCurrent: { true }, measure: { route in
+                    .init(route: route, replyEngine: ObjectIdentifier(engine), mixerToPlayoutNanoseconds: 0,
+                          uncertaintyNanoseconds: 0)
+                })
+            }, clock: .init(ticks: { Self.origin }, nanoseconds: { $0 }), makeCanceller: { LivePCM() }
+        )
+        return echoGuard.macAmbientCapture(engine: AVAudioEngine(), options: options)
+    }
+
+    func feed(render: Bool = true) throws {
+        let pcm = try sineBuffer()
+        if render {
+            while rendered <= position + 4_800 {
+                renderTap?(pcm, timestamp(rendered))
+                rendered += 4_800
+            }
+        }
+        taps.legacyTap?(pcm, timestamp(position))
+        position += 4_800
+    }
+
+    private func timestamp(_ native: Int) -> AVAudioTime {
+        AVAudioTime(hostTime: Self.origin + UInt64(native) * 1_000_000_000 / 48_000,
+                    sampleTime: Int64(native), atRate: 48_000)
+    }
+
+    private final class LivePCM: LiveFrameEchoCanceller {
+        var diagnostics: EchoDiagnostics { .init(state: .ready) }
+        var outputLatencySamples: Int64 { 0 }
+        private var samples: [EchoPCMFrame] = []
+
+        func configure(format: EchoPCMFormat) throws(EchoCancellerError) {}
+        func configureForLive(format: EchoPCMFormat) throws(EchoCancellerError) {}
+        func render(reference: EchoPCMFrame) throws(EchoCancellerError) {}
+        func submit(capture: EchoPCMFrame) throws(EchoCancellerError) { samples.append(capture) }
+        func process(capture: EchoPCMFrame) throws(EchoCancellerError)
+            -> (frame: EchoPCMFrame, diagnostics: EchoDiagnostics) { throw .processingFailed }
+        func takeReady(in interval: Range<Int64>) throws(EchoCancellerError) -> [EchoPCMFrame] {
+            let ready = samples.filter { interval.contains($0.startSample) }
+            samples.removeAll { $0.startSample < interval.upperBound }
+            return ready
+        }
+        func reset() { samples.removeAll() }
+    }
+}
+
+extension PrivatePathBCapture {
+    private final class Player: ReplyAudioPlaying, CaptureRoutedReplies {
+        private weak var engine: AVAudioEngine?
+        var isRoutedThroughCapture: Bool { engine != nil }
+        func isOnAnotherCapture(than capture: AVAudioEngine) -> Bool { engine !== capture }
+        func route(through capture: AVAudioEngine?) { engine = capture }
+        func captureEngineRestarted(_ capture: AVAudioEngine) {}
+        func schedule(_ payload: AudioPayload, onPlayed: (@MainActor @Sendable () -> Void)?) throws {}
+        func replaceQueue(with payloads: [AudioPayload], onPlayed: (@MainActor @Sendable () -> Void)?) throws {}
+        func setMuted(_ muted: Bool) {}
+        func cancel() {}
+        func pause() {}
+        func resume() throws {}
+    }
+}
+#endif

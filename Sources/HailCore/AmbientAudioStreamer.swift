@@ -177,16 +177,20 @@ actor AmbientAudioSendQueue {
     /// Counts a capture buffer discarded before conversion (a gap in audio, not in sequence numbers).
     func recordCaptureDrop() { droppedCaptureBuffers += 1 }
 
-    func enqueue(_ payload: AudioPayload) {
-        guard failure == nil else { return }
+    @discardableResult
+    func enqueue(_ payload: AudioPayload) -> Bool {
+        guard failure == nil else { return false }
+        let previousDrops = droppedCount
         pending.append(payload)
         while pending.count > maxPending, let oldest = pending.first, !oldest.isFinal {
             pending.removeFirst()
             droppedCount += 1
         }
-        guard !draining else { return }
-        draining = true
-        Task { await self.drain() }
+        if !draining {
+            draining = true
+            Task { await self.drain() }
+        }
+        return droppedCount != previousDrops
     }
 
     func waitUntilIdle() async {
@@ -230,7 +234,12 @@ actor AmbientCaptureBacklog {
 
     /// Returns how many of the oldest buffers were dropped to stay within the limit.
     func push(_ buffer: AudioCaptureBuffer) -> Int {
-        if let waiter {
+        #if os(macOS)
+        let needsHold = buffer.echoSelection != nil
+        #else
+        let needsHold = false
+        #endif
+        if let waiter, !needsHold {
             self.waiter = nil
             waiter.resume(returning: buffer)
             return 0
@@ -239,11 +248,27 @@ actor AmbientCaptureBacklog {
         seconds += Self.duration(buffer)
         var dropped = 0
         while seconds > limit, buffers.count > 1 {
-            seconds -= Self.duration(buffers.removeFirst())
+            let oldest = buffers.removeFirst()
+            seconds -= Self.duration(oldest)
+            #if os(macOS)
+            oldest.echoSelection?.invalidate()
+            buffer.echoSelection?.invalidate()
+            #endif
             dropped += 1
         }
+        #if os(macOS)
+        if dropped > 0 { retireSelections() }
+        #endif
+        waiter?.resume(returning: nil)
+        waiter = nil
         return dropped
     }
+
+    #if os(macOS)
+    func retireSelections() {
+        buffers.forEach { $0.echoSelection?.invalidate() }
+    }
+    #endif
 
     func finish() {
         finished = true
@@ -252,13 +277,25 @@ actor AmbientCaptureBacklog {
     }
 
     func next() async -> AudioCaptureBuffer? {
-        if !buffers.isEmpty {
-            let buffer = buffers.removeFirst()
-            seconds -= Self.duration(buffer)
-            return buffer
+        while true {
+            if let first = buffers.first {
+                #if os(macOS)
+                if !finished, let selection = first.echoSelection, ContinuousClock.now < selection.deadline {
+                    let hold = await selection.owner.holding(selection)
+                    guard buffers.first?.echoSelection?.id == selection.id else { continue }
+                    if hold, !finished {
+                        try? await Task.sleep(until: min(selection.deadline, .now.advanced(by: .milliseconds(5))))
+                        continue
+                    }
+                }
+                #endif
+                let buffer = buffers.removeFirst()
+                seconds -= Self.duration(buffer)
+                return buffer
+            }
+            guard !finished else { return nil }
+            if let direct = await withCheckedContinuation({ waiter = $0 }) { return direct }
         }
-        guard !finished else { return nil }
-        return await withCheckedContinuation { waiter = $0 }
     }
 
     private static func duration(_ buffer: AudioCaptureBuffer) -> Double {
@@ -304,6 +341,7 @@ public final class AmbientAudioStreamer {
     public private(set) var streamID: UUID?
 
     @ObservationIgnored let beforeEncode: (@Sendable () async -> Void)?
+    @ObservationIgnored let afterEncode: (@Sendable () async -> Void)?
 
     public convenience init(
         capture: any AudioCapturing,
@@ -320,12 +358,14 @@ public final class AmbientAudioStreamer {
     /// `beforeEncode` lets tests model a converter slower than real time.
     init(
         capture: any AudioCapturing, maxBacklogChunks: Int, makeStreamID: @escaping StreamIdentity,
-        beforeEncode: (@Sendable () async -> Void)?, send: @escaping Send
+        beforeEncode: (@Sendable () async -> Void)?, afterEncode: (@Sendable () async -> Void)? = nil,
+        send: @escaping Send
     ) {
         self.capture = capture
         self.maxBacklogChunks = maxBacklogChunks
         self.makeStreamID = makeStreamID
         self.beforeEncode = beforeEncode
+        self.afterEncode = afterEncode
         self.send = send
     }
 
@@ -361,8 +401,8 @@ public final class AmbientAudioStreamer {
         streamID = identity
         isStreaming = true
         let bounded = Self.bound(buffers, queue: queue)
-        let beforeEncode = beforeEncode
-        let preparation = AmbientCapturePreparation(beforeEncode: beforeEncode, admission: admission)
+        let preparation = AmbientCapturePreparation(beforeEncode: beforeEncode, afterEncode: afterEncode,
+                                                    admission: admission)
         pump = Task.detached { [weak self] in
             await Self.pump(bounded, encoder: encoder, queue: queue, preparation: preparation) { [weak self] in
                 await self?.renew($0, failure: $1, run: current)
@@ -416,7 +456,9 @@ public final class AmbientAudioStreamer {
         capture.stop()
         if finished { pump = nil; run = nil; isStreaming = false }
     }
+}
 
+extension AmbientAudioStreamer {
     /// The capture seam's stream is unbounded and fed from the audio tap without blocking. A forwarder drains it
     /// promptly into a backlog bounded by audio duration, so a slow converter cannot accumulate stale audio.
     private nonisolated static func bound(
@@ -446,23 +488,52 @@ public final class AmbientAudioStreamer {
             // A drop between admission and the queue check can report notReady before recovery is armed.
             // That ordering fails closed by stopping capture; it cannot admit gap PCM or authorize a resume.
             if let failure = await queue.failure {
+                #if os(macOS)
+                buffer.echoSelection?.invalidate()
+                await buffers.retireSelections()
+                #endif
                 guard let renewed = await renew(queue, failure) else {
                     converted = false
                     break
                 }
                 (encoder, queue) = renewed
+                #if os(macOS)
+                await buffers.retireSelections()
+                #endif
                 // Taken before the backoff, so it may be seconds old: the new stream starts with fresh audio.
                 continue
             }
+            #if os(macOS)
+            if let selection = buffer.echoSelection, !(await preparation.substitute(selection, in: buffer)) {
+                continue
+            }
+            #endif
             guard let segments = try? encoder.encode(buffer.pcmBuffer) else {
                 converted = false
                 break
             }
-            for segment in segments { await queue.enqueue(segment) }
+            await enqueue(segments, from: buffer, on: queue, backlog: buffers)
+            await preparation.afterEncode?()
         }
         let tail = converted ? ((try? encoder.finish()) ?? encoder.abandon()) : encoder.abandon()
         for segment in tail { await queue.enqueue(segment) }
         await queue.waitUntilIdle()
+    }
+
+    private nonisolated static func enqueue(
+        _ segments: [AudioPayload], from buffer: AudioCaptureBuffer, on queue: AmbientAudioSendQueue,
+        backlog: AmbientCaptureBacklog
+    ) async {
+        for segment in segments {
+            #if os(macOS)
+            if await queue.enqueue(segment) {
+                buffer.echoSelection?.invalidate()
+                await backlog.retireSelections()
+            }
+            #else
+            await queue.enqueue(segment)
+            #endif
+        }
     }
 }
 
@@ -513,11 +584,27 @@ extension AmbientAudioStreamer {
 /// The converter hook may suspend; check the capture epoch after it, before touching PCM.
 private struct AmbientCapturePreparation: Sendable {
     let beforeEncode: (@Sendable () async -> Void)?
+    let afterEncode: (@Sendable () async -> Void)?
     let admission: AudioCaptureAdmission
     func accepts(_ buffer: AudioCaptureBuffer) async -> Bool {
         await beforeEncode?()
-        return admission.accepts(buffer.admissionEpoch)
+        let accepted = admission.accepts(buffer.admissionEpoch)
+        #if os(macOS)
+        if !accepted { buffer.echoSelection?.invalidate() }
+        #endif
+        return accepted
     }
+
+    #if os(macOS)
+    func substitute(_ selection: AmbientLiveEchoCapture.Selection, in buffer: AudioCaptureBuffer) async -> Bool {
+        let samples = await selection.owner.replacement(for: selection)
+        guard admission.accepts(buffer.admissionEpoch) else { selection.invalidate(); return false }
+        if let samples, selection.accepts() {
+            AmbientFrameEchoCapture.LiveSpan.apply(samples, to: buffer.pcmBuffer)
+        }
+        return true
+    }
+    #endif
 }
 
 /// An immutable capture-epoch predicate accompanies queued and in-flight sends through executor hops.

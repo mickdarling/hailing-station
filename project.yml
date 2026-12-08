@@ -23,7 +23,7 @@ settings:
     SWIFT_STRICT_CONCURRENCY: complete
     SWIFT_UPCOMING_FEATURE_EXISTENTIAL_ANY: YES
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.1.199"
+    MARKETING_VERSION: "0.1.200"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGN_STYLE: Automatic
     # 10-character Apple Team ID for device builds. Empty = simulator and CI only (#32).
@@ -94,7 +94,7 @@ targets:
         NSSpeechRecognitionUsageDescription: Hailing Station transcribes speech on this Mac.
     dependencies:
       - package: Hail
-        products: [HailCore, HailProtocol]
+        products: [HailCore, HailProtocol, HailAEC3Canceller]
   Hail-iOSUITests:
     type: bundle.ui-testing
     platform: iOS

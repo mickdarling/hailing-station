@@ -38,6 +38,7 @@ final class AmbientFrameEchoCapture: Sendable {
         let replyEngine: ObjectIdentifier
         let mixerToPlayoutNanoseconds: Int64
         let uncertaintyNanoseconds: UInt64
+        var renderAnchor: AmbientEchoTapRing.Timing?
     }
 
     struct Options {
@@ -646,15 +647,16 @@ extension AmbientFrameEchoCapture {
         }
     }
 
-    private enum Discontinuity: Error { case broken }
+    fileprivate enum Discontinuity: Error { case broken }
 
-    private struct Normalized {
+    fileprivate struct Normalized {
         let frame: EchoPCMFrame
         let stamp: AmbientEchoReferenceFeed.Stamp
         let time: UInt64
         let lastTime: UInt64
         let footprint: ClosedRange<UInt64>
         let silent: Bool
+        var uncertainty: UInt64 = 0
     }
 
     private struct Normalizer {
@@ -666,6 +668,9 @@ extension AmbientFrameEchoCapture {
         private var firstTime: UInt64 = 0
         private var firstFootprint: UInt64 = 0
         private var silent = true
+        private var pendingEdge = false
+        private var uncertainty: UInt64 = 0
+        private(set) var origin: Int64?
 
         var hasAnchor: Bool { previous != nil }
 
@@ -677,55 +682,84 @@ extension AmbientFrameEchoCapture {
             defer { previous = pcm }
             guard let previous else { return [] }
             guard pcm.format == previous.format, pcm.position == previous.end else { throw Discontinuity.broken }
-            return interpolate(previous, next: pcm, stamp: stamp)
+            return interpolate(previous, next: pcm, stamp: stamp, causal: false)
+        }
+
+        mutating func pushAvailable(_ pcm: NativePCM, stamp: AmbientEchoReferenceFeed.Stamp) throws -> [Normalized] {
+            if let previous {
+                guard previous.format == pcm.format, previous.end == pcm.position else { throw Discontinuity.broken }
+            } else {
+                origin = pcm.position
+                clock = EchoClockAlignment(sampleRate: pcm.format.rate)
+            }
+            try clock?.observe(.capture, sample: pcm.position, time: pcm.time)
+            var frames: [Normalized] = []
+            if pendingEdge, let previous {
+                frames = interpolate(previous, next: pcm, stamp: stamp, causal: true)
+            }
+            previous = pcm
+            frames += interpolate(pcm, next: nil, stamp: stamp, causal: true)
+            return frames
         }
 
         /// Rational phase on the native sample grid. One following sample closes any footprint at the boundary.
         /// The following anchor also gives a measured period for every interpolated sample in this callback.
         private mutating func interpolate(
-            _ previous: NativePCM, next: NativePCM, stamp: AmbientEchoReferenceFeed.Stamp
+            _ previous: NativePCM, next: NativePCM?, stamp: AmbientEchoReferenceFeed.Stamp, causal: Bool
         ) -> [Normalized] {
             let scale = AmbientFrameEchoCapture.format.sampleRate
             let limit = previous.samples.count * scale
             let width = AmbientFrameEchoCapture.frameSamples
-            let elapsed = next.time - previous.time
+            let count = UInt64(previous.samples.count)
+            let nominal = count * 1_000_000_000 / UInt64(previous.format.rate)
+            let elapsed = causal ? nominal : (next?.time ?? previous.time) - previous.time
             var frames: [Normalized] = []
+            pendingEdge = false
             while phase < limit {
                 let index = phase / scale
                 let fraction = phase % scale
                 let crossesCallback = index + 1 == previous.samples.count && fraction != 0
+                if crossesCallback, next == nil {
+                    pendingEdge = true
+                    return frames
+                }
                 let left = previous.samples[index]
                 let following = min(index + 1, previous.samples.count - 1)
-                let right = crossesCallback ? next.samples[0] : previous.samples[following]
+                let right = crossesCallback ? (next?.samples[0] ?? left) : previous.samples[following]
                 let time = previous.time + elapsed * UInt64(phase) / UInt64(limit)
                 if samples.isEmpty {
                     firstTime = time
                     firstFootprint = previous.time + elapsed * UInt64(index) / UInt64(previous.samples.count)
                 }
                 let value = (left * Double(scale - fraction) + right * Double(fraction)) / Double(scale)
+                let end = index + (fraction == 0 ? 0 : 1)
+                let lastElapsed = (elapsed * UInt64(end) + count - 1) / count
+                if causal { uncertainty = max(uncertainty, (lastElapsed + 998) / 999 + 2) }
                 samples.append(Int16(clamping: Int(value.rounded())))
-                silent = silent && previous.silent && (!crossesCallback || next.silent)
+                silent = silent && previous.silent && (!crossesCallback || next?.silent == true)
                 if samples.count == width {
-                    let end = index + (fraction == 0 ? 0 : 1)
-                    let edge = elapsed * UInt64(end)
-                    let count = UInt64(previous.samples.count)
-                    let last = previous.time + (edge + count - 1) / count
-                    let frame = EchoPCMFrame(format: AmbientFrameEchoCapture.format, startSample: position,
-                                             samples: samples)
-                    frames.append(Normalized(frame: frame, stamp: stamp, time: firstTime, lastTime: time,
-                                             footprint: firstFootprint...last, silent: silent))
-                    position += Int64(width)
-                    samples.removeAll(keepingCapacity: true)
-                    silent = true
+                    frames.append(finish(stamp: stamp, at: time, through: previous.time + lastElapsed))
                 }
                 phase += previous.format.rate
             }
             phase -= limit
             return frames
         }
+
+        private mutating func finish(stamp: AmbientEchoReferenceFeed.Stamp, at time: UInt64, through last: UInt64)
+            -> Normalized {
+            let frame = EchoPCMFrame(format: AmbientFrameEchoCapture.format, startSample: position, samples: samples)
+            let result = Normalized(frame: frame, stamp: stamp, time: firstTime, lastTime: time,
+                                    footprint: firstFootprint...last, silent: silent, uncertainty: uncertainty)
+            position += Int64(samples.count)
+            samples.removeAll(keepingCapacity: true)
+            silent = true
+            uncertainty = 0
+            return result
+        }
     }
 
-    private struct NativeFormat: Equatable {
+    fileprivate struct NativeFormat: Equatable {
         let rate: Int
         let channels: Int
         let flags: UInt32
@@ -792,7 +826,7 @@ extension AmbientFrameEchoCapture {
         }
     }
 
-    private struct NativePCM {
+    fileprivate struct NativePCM {
         let format: NativeFormat
         let samples: [Double]
         let silent: Bool
@@ -816,3 +850,557 @@ extension AmbientFrameEchoCapture {
         }
     }
 }
+
+#if os(macOS)
+/// A single preference supplies the default to capture and Settings on first launch.
+public final class MacAmbientEchoPreference: Sendable {
+    public static let shared = MacAmbientEchoPreference(
+        enabled: (UserDefaults.standard.object(forKey: key) as? Bool) ?? true,
+        persist: { UserDefaults.standard.set($0, forKey: key) }
+    )
+    private static let key = "ambient.macEchoCancellationEnabled"
+
+    private struct State {
+        var enabled: Bool
+        var revision: UInt64 = 0
+    }
+
+    private let state: Mutex<State>
+    private let persist: @Sendable (Bool) -> Void
+
+    init(enabled: Bool, persist: @escaping @Sendable (Bool) -> Void = { _ in }) {
+        state = Mutex(State(enabled: enabled))
+        self.persist = persist
+    }
+
+    public var isEnabled: Bool { enabledRevision != nil }
+    var enabledRevision: UInt64? { state.withLock { $0.enabled ? $0.revision : nil } }
+
+    @MainActor public func setEnabled(_ enabled: Bool) {
+        state.withLock {
+            if $0.enabled != enabled { $0.revision &+= 1 }
+            $0.enabled = enabled
+        }
+        persist(enabled)
+    }
+}
+
+@MainActor
+final class AmbientLiveEchoCapture {
+    struct TimingProvider {
+        let isCurrent: @MainActor () -> Bool
+        let measure: @MainActor (MacAmbientEchoRoute.Qualification) -> AmbientFrameEchoCapture.TimingProof?
+    }
+
+    @MainActor struct Options {
+        let preference: MacAmbientEchoPreference
+        var capture: AudioEngineOperations = .live
+        var install: AmbientEchoReferenceCapture.LiveRender.Install = AmbientEchoReferenceCapture.LiveRender.install
+        var qualify: @MainActor (AVAudioEngine) -> MacAmbientEchoRoute = MacAmbientEchoRoute.live
+        var timing: @MainActor (AVAudioEngine) -> TimingProvider? = MacAmbientEchoOutputUnit.timingProvider
+        var storage: AmbientEchoTapRing.Storage = .live
+        var clock: AmbientFrameEchoCapture.Clock = .host()
+        let makeCanceller: @MainActor () -> (any LiveFrameEchoCanceller)?
+
+        static func live(registry: EchoCancellerRegistry) -> Self {
+            Self(preference: .shared) {
+                guard case .implementation(.frames(let frames)) = registry.resolve(platform: .mac, route: .roomSpeaker)
+                else { return nil }
+                return frames as? any LiveFrameEchoCanceller
+            }
+        }
+    }
+
+    final class Revocation: Sendable {
+        private let revoked = Atomic(false)
+        var isCurrent: Bool { !revoked.load(ordering: .sequentiallyConsistent) }
+        func revoke() { revoked.store(true, ordering: .sequentiallyConsistent) }
+    }
+
+    struct Selection: Sendable {
+        let owner: AmbientLiveEchoCapture
+        let id = UUID()
+        let deadline: ContinuousClock.Instant
+        let span: AmbientFrameEchoCapture.LiveSpan
+        let permit: Revocation
+        let accepts: @Sendable () -> Bool
+
+        func invalidate() { permit.revoke() }
+    }
+
+    private struct Binding: Sendable {
+        let run: UUID
+        let installation: UUID
+        let admission: AudioCaptureAdmission
+        let ending: AudioCaptureAdmission
+    }
+
+    private let engine: AVAudioEngine
+    private let routing: CaptureReplyRouting
+    private let echoGuard: AmbientReplyEchoGuard
+    private let options: Options
+    nonisolated let preference: MacAmbientEchoPreference
+    private var binding: Binding?
+    private var render: AmbientEchoReferenceCapture.LiveRender?
+    private var attemptedTap = false
+    private var rejectedReply: UInt64?
+    private var episode: Episode?
+
+    init(engine: AVAudioEngine, routing: CaptureReplyRouting, guard echoGuard: AmbientReplyEchoGuard,
+         options: Options) {
+        self.engine = engine
+        self.routing = routing
+        self.echoGuard = echoGuard
+        self.options = options
+        preference = options.preference
+    }
+
+    isolated deinit { unbind() }
+
+    func bind(run: UUID, installation: UUID, admission: AudioCaptureAdmission, ending: AudioCaptureAdmission) {
+        binding = Binding(run: run, installation: installation, admission: admission, ending: ending)
+        if options.preference.isEnabled { installRender() }
+    }
+
+    func unbind() {
+        if binding != nil { rejectedReply = echoGuard.echoPolicy.reply }
+        retireEpisode()
+        render?.close()
+        render = nil
+        attemptedTap = false
+        binding = nil
+    }
+
+    func stage(_ buffer: AudioCaptureBuffer, decision: AmbientReplyEchoGuard.MaskDecision) -> Selection? {
+        if let episode, episode.policy.reply != decision.policy.reply { retireEpisode() }
+        guard decision.current, decision.reason == .plainCapture else {
+            if !decision.current || decision.reason != nil { failEpisode() }
+            if episode == nil { render?.drain { _ in } }
+            return nil
+        }
+        guard let binding, let source = buffer.echoSource, binding.run == source.run,
+              binding.installation == source.installation,
+              !binding.ending.isPaused, binding.admission.accepts(buffer.admissionEpoch),
+              let revision = decision.policy.enablement, revision == options.preference.enabledRevision,
+              decision.policy == echoGuard.echoPolicy, rejectedReply != decision.policy.reply else {
+            failEpisode()
+            return nil
+        }
+        return stageEligible(buffer, source: source, binding: binding, policy: decision.policy)
+    }
+
+    func holding(_ selection: Selection) -> Bool {
+        guard selection.accepts(), let episode, episode.permit === selection.permit,
+              let timeline = episode.timeline, let render else { return false }
+        do {
+            // Render can arrive during this hold even when capture has no subsequent callback.
+            try timeline.read(render, clock: options.clock)
+            try timeline.submit(dueThrough: nil)
+            return true
+        } catch {
+            failEpisode()
+            return false
+        }
+    }
+
+    func replacement(for selection: Selection) -> [Int16]? {
+        guard let episode, episode.permit === selection.permit else { return nil }
+        guard selection.accepts(), graphIsCurrent(episode), let timeline = episode.timeline, let render else {
+            failEpisode()
+            return nil
+        }
+        do {
+            try timeline.read(render, clock: options.clock)
+            try timeline.submit(dueThrough: selection.span.normalized.upperBound)
+            let samples = try timeline.take(selection.span)
+            guard selection.accepts(), graphIsCurrent(episode), timeline.renderIsContinuous(render) else {
+                failEpisode()
+                return nil
+            }
+            return samples
+        } catch {
+            failEpisode()
+            return nil
+        }
+    }
+}
+
+extension AmbientLiveEchoCapture {
+    private func installRender() {
+        guard !attemptedTap, routing.hasSameEnginePlayer, options.capture.isRunning(engine) else { return }
+        attemptedTap = true
+        render = AmbientEchoReferenceCapture.LiveRender.make(engine: engine, install: options.install,
+                                                             storage: options.storage)
+    }
+
+    private func stageEligible(
+        _ buffer: AudioCaptureBuffer, source: AudioCaptureBuffer.Source, binding: Binding,
+        policy: AmbientReplyEchoGuard.EchoPolicy
+    ) -> Selection? {
+        installRender()
+        guard let render, let episode = qualify(policy) else { return nil }
+        guard graphIsCurrent(episode), episode.permit.isCurrent else { failEpisode(); return nil }
+        let prepared = prepareTimeline(episode, render: render)
+        guard let timeline = prepared else { render.drain { _ in }; return nil }
+        do {
+            try timeline.read(render, clock: options.clock)
+            // A tap installation only becomes usable when a qualified callback supplies PCM.
+            guard timeline.hasReference else { return nil }
+            guard let span = try timeline.addCapture(buffer.pcmBuffer, timing: source.timing, clock: options.clock)
+            else { return nil }
+            try timeline.submit(dueThrough: nil)
+            return selection(span, buffer: buffer, binding: binding, episode: episode)
+        } catch {
+            failEpisode()
+            return nil
+        }
+    }
+
+    private func selection(_ span: AmbientFrameEchoCapture.LiveSpan, buffer: AudioCaptureBuffer,
+                           binding: Binding, episode: Episode) -> Selection {
+        let epoch = buffer.admissionEpoch
+        let permit = episode.permit
+        let policy = episode.policy
+        let qualification = episode.qualification
+        let preference = options.preference
+        let accepts: @Sendable () -> Bool = { [echoGuard] in
+            permit.isCurrent && qualification.isValid && echoGuard.echoPolicy == policy
+                && binding.admission.accepts(epoch) && !binding.ending.isPaused
+                && preference.enabledRevision == policy.enablement
+        }
+        return Selection(owner: self, deadline: buffer.capturedAt.advanced(by: .milliseconds(100)),
+                         span: span, permit: permit, accepts: accepts)
+    }
+
+    private func qualify(_ policy: AmbientReplyEchoGuard.EchoPolicy) -> Episode? {
+        if let episode { return episode }
+        guard routing.hasSameEnginePlayer, options.capture.isRunning(engine),
+              let timing = options.timing(engine), timing.isCurrent() else { return nil }
+        let route = options.qualify(engine)
+        guard routing.hasSameEnginePlayer, let qualification = route.takeSpeakerQualification(), timing.isCurrent()
+        else {
+            route.stopObserving()
+            rejectedReply = policy.reply
+            return nil
+        }
+        let episode = Episode(policy: policy, route: route, qualification: qualification, timing: timing)
+        self.episode = episode
+        return episode
+    }
+
+    private func prepareTimeline(_ episode: Episode, render: AmbientEchoReferenceCapture.LiveRender)
+        -> AmbientFrameEchoCapture.LiveTimeline? {
+        if let timeline = episode.timeline { return timeline }
+        guard let proof = episode.timing.measure(episode.qualification), graphIsCurrent(episode),
+              proof.route === episode.qualification, proof.replyEngine == ObjectIdentifier(engine),
+              proof.uncertaintyNanoseconds <= 925_000 else { return nil }
+        render.drain { _ in }
+        let boundary = render.beginProof(clock: options.clock)
+        let timeline = AmbientFrameEchoCapture.LiveTimeline(proof: proof, boundary: boundary,
+                                                            makeCanceller: options.makeCanceller)
+        episode.timeline = timeline
+        return timeline
+    }
+
+    private func graphIsCurrent(_ episode: Episode) -> Bool {
+        options.capture.isRunning(engine) && routing.hasSameEnginePlayer
+            && episode.qualification.isValid && episode.timing.isCurrent()
+    }
+
+    private func failEpisode() {
+        if let episode { rejectedReply = episode.policy.reply }
+        retireEpisode()
+    }
+
+    private func retireEpisode() {
+        episode?.permit.revoke()
+        episode?.timeline?.reset()
+        episode?.route.stopObserving()
+        episode = nil
+    }
+
+    private final class Episode {
+        let policy: AmbientReplyEchoGuard.EchoPolicy
+        let route: MacAmbientEchoRoute
+        let qualification: MacAmbientEchoRoute.Qualification
+        let timing: TimingProvider
+        let permit = Revocation()
+        var timeline: AmbientFrameEchoCapture.LiveTimeline?
+
+        init(policy: AmbientReplyEchoGuard.EchoPolicy, route: MacAmbientEchoRoute,
+             qualification: MacAmbientEchoRoute.Qualification, timing: TimingProvider) {
+            self.policy = policy
+            self.route = route
+            self.qualification = qualification
+            self.timing = timing
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+extension AmbientFrameEchoCapture {
+    static func renderTapFrames(_ format: AVAudioFormat) -> AVAudioFrameCount? {
+        guard let native = NativeFormat(format.streamDescription.pointee) else { return nil }
+        let frames = (native.rate + 9) / 10
+        return frames <= AmbientEchoTapRing.maximumFrames ? AVAudioFrameCount(frames) : nil
+    }
+
+    struct LiveSpan: Sendable {
+        let normalized: Range<Int64>
+        let native: Range<Int64>
+        let origin: Int64
+        let nativeRate: Int64
+
+        init?(_ native: Range<Int64>, origin: Int64, rate: Int) {
+            let (distance, overflow) = native.upperBound.subtractingReportingOverflow(origin)
+            guard !overflow, distance > 0, distance < Int64.max / 16_000, native.lowerBound >= origin else {
+                return nil
+            }
+            self.native = native
+            self.origin = origin
+            nativeRate = Int64(rate)
+            let first = (native.lowerBound - origin) * 16_000 / nativeRate
+            let last = (native.upperBound - 1 - origin) * 16_000
+            normalized = first..<(last / nativeRate + (last % nativeRate == 0 ? 1 : 2))
+        }
+
+        func expand(_ samples: [Int64: Int16]) -> [Int16] {
+            native.map { position in
+                let phase = (position - origin) * 16_000
+                let index = phase / nativeRate
+                let remainder = phase % nativeRate
+                guard let left = samples[index] else { return 0 }
+                guard remainder != 0 else { return left }
+                guard let right = samples[index + 1] else { return 0 }
+                let value = Int64(left) * (nativeRate - remainder) + Int64(right) * remainder
+                return Int16(value / nativeRate)
+            }
+        }
+
+        static func apply(_ samples: [Int16], to buffer: AVAudioPCMBuffer) {
+            guard samples.count == Int(buffer.frameLength),
+                  let format = NativeFormat(buffer.format.streamDescription.pointee) else { return }
+            let channels = format.interleaved ? format.channels : 1
+            for plane in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
+                guard let data = plane.mData else { continue }
+                if format.floating {
+                    let output = data.assumingMemoryBound(to: Float.self)
+                    for (index, sample) in samples.enumerated() {
+                        for channel in 0..<channels { output[index * channels + channel] = Float(sample) / 32_768 }
+                    }
+                } else {
+                    let output = data.assumingMemoryBound(to: Int16.self)
+                    for (index, sample) in samples.enumerated() {
+                        for channel in 0..<channels { output[index * channels + channel] = sample }
+                    }
+                }
+            }
+        }
+    }
+
+    fileprivate struct Playout {
+        let frame: Normalized
+        let time: ClosedRange<UInt64>
+
+        func nearest(to target: UInt64) -> (Int16, UInt64) {
+            let clamped = min(max(target, time.lowerBound), time.upperBound)
+            let step = Double(time.upperBound - time.lowerBound) / Double(frame.frame.samples.count - 1)
+            let index = Int((Double(clamped - time.lowerBound) / step).rounded())
+            let estimated = time.lowerBound + UInt64((Double(index) * step).rounded())
+            let difference = target >= estimated ? target - estimated : estimated - target
+            return (frame.frame.samples[index], difference)
+        }
+    }
+
+    @MainActor
+    final class LiveTimeline {
+        private static let capacity = 64
+        private let proof: TimingProof
+        private let boundary: UInt64
+        private let makeCanceller: @MainActor () -> (any LiveFrameEchoCanceller)?
+        private var microphone = Normalizer()
+        private var render = Normalizer()
+        private var played: [Playout] = []
+        private var pending: [Normalized] = []
+        private var submitted: Range<Int64>?
+        private var worker: (any LiveFrameEchoCanceller)?
+        private var lastSample: (Int64, Int16)?
+        private var checkedFaults: UInt64?
+
+        init(proof: TimingProof, boundary: UInt64, makeCanceller: @escaping @MainActor () -> (
+            any LiveFrameEchoCanceller
+        )?) {
+            self.proof = proof
+            self.boundary = boundary
+            self.makeCanceller = makeCanceller
+        }
+
+        var hasReference: Bool { !played.isEmpty }
+
+        func read(_ input: AmbientEchoReferenceCapture.LiveRender, clock: Clock) throws {
+            var events: [AmbientEchoTapRing.Event] = []
+            let stamp = input.stamp
+            let faults = input.publication.faults
+            if let checkedFaults, checkedFaults != faults { throw Discontinuity.broken }
+            input.drain { events.append($0) }
+            for event in events {
+                guard case .block(let block) = event else { throw Discontinuity.broken }
+                guard block.stamp == stamp else { continue }
+                guard let host = block.timing.hostTime else { throw Discontinuity.broken }
+                guard host >= boundary else { continue }
+                guard let time = clock.nanoseconds(host), let pcm = NativePCM(block, time: time)
+                else { throw Discontinuity.broken }
+                if !render.hasAnchor { try checkAnchor(pcm, clock: clock) }
+                for frame in try render.pushAvailable(pcm, stamp: stamp) { try record(frame) }
+            }
+            checkedFaults = faults
+        }
+
+        func renderIsContinuous(_ input: AmbientEchoReferenceCapture.LiveRender) -> Bool {
+            checkedFaults == input.publication.faults
+        }
+
+        func addCapture(_ buffer: AVAudioPCMBuffer, timing: AmbientEchoTapRing.Timing, clock: Clock) throws
+            -> LiveSpan? {
+            guard let host = timing.hostTime, let time = clock.nanoseconds(host) else { throw Discontinuity.broken }
+            guard host >= boundary else { return nil }
+            guard (1...AmbientEchoTapRing.maximumFrames).contains(Int(buffer.frameLength)),
+                  NativeFormat(buffer.format.streamDescription.pointee) != nil else { throw Discontinuity.broken }
+            let buffers = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            let planes = buffers.compactMap { plane in
+                plane.mData.map { Array(UnsafeRawBufferPointer(start: $0, count: Int(plane.mDataByteSize))) }
+            }
+            guard planes.count == buffers.count else { throw Discontinuity.broken }
+            let format = buffer.format.streamDescription.pointee
+            let stamp = AmbientEchoReferenceFeed.Stamp(feed: captureID, admission: nil, route: 0)
+            let block = AmbientEchoTapRing.Block(timing: timing, format: format, frameCount: buffer.frameLength,
+                                               pcm: planes, stamp: nil)
+            guard let pcm = NativePCM(block, time: time) else { throw Discontinuity.broken }
+            let frames = try microphone.pushAvailable(pcm, stamp: stamp)
+            guard frames.count <= Self.capacity - pending.count, let origin = microphone.origin,
+                  let span = LiveSpan(pcm.position..<pcm.end, origin: origin, rate: pcm.format.rate)
+            else { throw Discontinuity.broken }
+            pending.append(contentsOf: frames)
+            return span
+        }
+
+        func submit(dueThrough: Int64?) throws {
+            if case .failed = worker?.diagnostics.state { throw EchoCancellerError.processingFailed }
+            while let first = pending.first {
+                if let reference = try reference(for: first) {
+                    try send(first.frame, reference: reference)
+                } else {
+                    let due = dueThrough.map { first.frame.startSample < $0 } ?? false
+                    guard due || isBeforeHistory(first) else { break }
+                    if submitted != nil { throw Discontinuity.broken }
+                }
+                pending.removeFirst()
+            }
+        }
+
+        func take(_ span: LiveSpan) throws -> [Int16]? {
+            guard let worker, let submitted else { return nil }
+            var samples: [Int64: Int16] = [:]
+            if let lastSample, span.normalized.contains(lastSample.0) { samples[lastSample.0] = lastSample.1 }
+            for frame in try worker.takeReady(in: span.normalized) {
+                guard frame.format == AmbientFrameEchoCapture.format, frame.endSample != nil
+                else { throw EchoCancellerError.invalidFrame }
+                for (index, sample) in frame.samples.enumerated() {
+                    let position = frame.startSample + Int64(index)
+                    if span.normalized.contains(position), submitted.contains(position),
+                       position - submitted.lowerBound >= worker.outputSpreadSamples,
+                       submitted.upperBound - position > worker.outputLookbehindSamples {
+                        samples[position] = sample
+                    }
+                }
+            }
+            let edge = span.normalized.upperBound - 1
+            lastSample = samples[edge].map { (edge, $0) }
+            return samples.isEmpty ? nil : span.expand(samples)
+        }
+
+        func reset() { worker?.reset() }
+
+        private let captureID = UUID()
+    }
+}
+
+extension AmbientFrameEchoCapture.LiveTimeline {
+    private func send(_ capture: EchoPCMFrame, reference: EchoPCMFrame) throws {
+        if worker == nil {
+            guard let instance = makeCanceller() else { throw EchoCancellerError.unregisteredImplementation }
+            try instance.configureForLive(format: AmbientFrameEchoCapture.format)
+            worker = instance
+        }
+        guard let worker, let end = capture.endSample,
+              submitted == nil || submitted?.upperBound == capture.startSample
+        else { throw AmbientFrameEchoCapture.Discontinuity.broken }
+        try worker.render(reference: reference)
+        try worker.submit(capture: capture)
+        submitted = (submitted?.lowerBound ?? capture.startSample)..<end
+    }
+
+    private func checkAnchor(_ pcm: AmbientFrameEchoCapture.NativePCM, clock: AmbientFrameEchoCapture.Clock) throws {
+        guard let anchor = proof.renderAnchor else { return }
+        guard let sample = anchor.sampleTime, let host = anchor.hostTime, let time = clock.nanoseconds(host),
+              anchor.sampleRate == Double(pcm.format.rate) else { throw AmbientFrameEchoCapture.Discontinuity.broken }
+        let expected = (Double(pcm.position) - Double(sample)) * 1_000_000_000 / anchor.sampleRate
+        let observed = Double(pcm.time) - Double(time)
+        guard abs(expected) < 1_000_000_000, abs(observed - expected) <= abs(expected) * 0.001002 + 2
+        else { throw AmbientFrameEchoCapture.Discontinuity.broken }
+    }
+
+    private func record(_ frame: AmbientFrameEchoCapture.Normalized) throws {
+        let offset = proof.mixerToPlayoutNanoseconds
+        guard let start = Self.offset(frame.time, by: offset),
+              let end = Self.offset(frame.lastTime, by: offset), start < end,
+              played.last.map({ $0.time.lowerBound < start && $0.time.upperBound < end }) ?? true
+        else { throw AmbientFrameEchoCapture.Discontinuity.broken }
+        if played.count == Self.capacity { played.removeFirst() }
+        played.append(AmbientFrameEchoCapture.Playout(frame: frame, time: start...end))
+    }
+
+    private func isBeforeHistory(_ mic: AmbientFrameEchoCapture.Normalized) -> Bool {
+        guard let start = played.first?.time.lowerBound else { return false }
+        return mic.footprint.lowerBound < start + margin(for: mic)
+    }
+
+    private func reference(for mic: AmbientFrameEchoCapture.Normalized) throws -> EchoPCMFrame? {
+        let margin = margin(for: mic)
+        guard let start = played.first?.time.lowerBound, let end = played.last?.time.upperBound,
+              mic.footprint.lowerBound >= start, mic.footprint.lowerBound - start >= margin,
+              mic.footprint.upperBound <= end, end - mic.footprint.upperBound >= margin else { return nil }
+        let width = mic.frame.samples.count
+        var samples: [Int16] = []
+        var index = 0
+        for offset in 0..<width {
+            let target = mic.time + (mic.lastTime - mic.time) * UInt64(offset) / UInt64(width - 1)
+            while index + 1 < played.count, played[index + 1].time.lowerBound <= target { index += 1 }
+            let (sample, difference) = nearest(to: target, index: index)
+            guard difference <= 75_000, margin - 1_000_001 + difference <= 1_000_000
+            else { throw AmbientFrameEchoCapture.Discontinuity.broken }
+            samples.append(sample)
+        }
+        return EchoPCMFrame(format: mic.frame.format, startSample: mic.frame.startSample, samples: samples)
+    }
+
+    private func nearest(to target: UInt64, index: Int) -> (Int16, UInt64) {
+        let left = played[index].nearest(to: target)
+        guard index + 1 < played.count else { return left }
+        let right = played[index + 1].nearest(to: target)
+        return left.1 <= right.1 ? left : right
+    }
+
+    private func margin(for mic: AmbientFrameEchoCapture.Normalized) -> UInt64 {
+        let renderUncertainty = played.map(\.frame.uncertainty).max() ?? 0
+        return 1_000_001 + proof.uncertaintyNanoseconds + mic.uncertainty + renderUncertainty
+    }
+
+    private static func offset(_ time: UInt64, by delta: Int64) -> UInt64? {
+        let result = delta < 0 ? time.subtractingReportingOverflow(delta.magnitude)
+            : time.addingReportingOverflow(delta.magnitude)
+        return result.overflow ? nil : result.partialValue
+    }
+}
+#endif
