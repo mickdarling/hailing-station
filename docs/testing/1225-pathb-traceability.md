@@ -5,6 +5,11 @@ default. The microphone still goes through the normal reply mask. A qualified
 same-engine speaker reference and ready echo-cancelled samples allow replacement
 just before the existing encoder. All fixtures inject audio buffers and timestamps.
 
+The serial timing lane runs `PathBTests.AmbientWiringPathBDeadline`,
+`PathBTests.AmbientWiringPathBFraming`, `PathBTests.AmbientWiringPathBGuard`,
+and `AmbientWiringPathBPrivacyGateTests`. `PathBTests.Signal` runs in the
+parallel lane for targets outside `HailCoreTests`.
+
 | Invariant | Named test | Observable result |
 | --- | --- | --- |
 | F-1 | `testMacAEC3SuppressesEchoAndPreservesNearEnd` | Real AEC3 runs between the ordinary mic callback and packet encoder. Each callback reaches encoding before the fixture issues the next mic callback. Fixed wire intervals measure the echo and near-end components against uncancelled, clean near-end, and masked controls. |

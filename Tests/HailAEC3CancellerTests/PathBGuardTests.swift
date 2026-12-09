@@ -4,7 +4,7 @@ import HailProtocol
 import Testing
 @testable import HailCore
 
-extension PathBTests.Guard {
+extension PathBTests.AmbientWiringPathBGuard {
     enum Loss: CaseIterable { case render, worker, device, route }
 
     @Test(arguments: Loss.allCases)
@@ -91,7 +91,7 @@ extension PathBTests.Guard {
     }
 }
 
-extension PathBTests.Guard {
+extension PathBTests.AmbientWiringPathBGuard {
     @Test func testMacAEC3OffMatchesMainAndOnWaitsForNextReply() async throws {
         let probe = PathBProbe()
         let primary = PathBFixture { probe }

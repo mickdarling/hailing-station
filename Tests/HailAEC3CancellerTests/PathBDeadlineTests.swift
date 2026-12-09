@@ -6,7 +6,7 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-extension PathBTests.Deadline {
+extension PathBTests.AmbientWiringPathBDeadline {
     @Test func aBlockedRenderDrainCannotDelayTheEncoderOrWire() async throws {
         let probe = PathBProbe()
         let fixture = PathBFixture { probe }

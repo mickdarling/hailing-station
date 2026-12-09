@@ -3,7 +3,7 @@ import AVFAudio
 import Testing
 @testable import HailCore
 
-extension PathBTests.Framing {
+extension PathBTests.AmbientWiringPathBFraming {
     @Test func healthyShortCallbacksFitInsideTheHold() async throws {
         let probe = PathBProbe()
         let fixture = PathBFixture { probe }

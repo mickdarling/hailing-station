@@ -7,7 +7,7 @@ import Testing
 @testable import HailCore
 
 @MainActor
-@Suite(.serialized) struct PathBPrivacyGateTests {
+@Suite(.serialized) struct AmbientWiringPathBPrivacyGateTests {
     @Test func privatePathBResumeWithholdsPCMUntilDuckConfirmation() async throws {
         let rig = try AmbientReconnectRig()
         let mac = PrivatePathBCapture()

@@ -7,7 +7,7 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-extension PathBPrivacyGateTests {
+extension AmbientWiringPathBPrivacyGateTests {
     @Test func blockedRenderDrainDoesNotDelayProductionBindingOrWire() async throws {
         let rig = try AmbientReconnectRig()
         let mac = PrivatePathBCapture()

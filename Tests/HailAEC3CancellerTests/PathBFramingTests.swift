@@ -7,7 +7,7 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-extension PathBTests.Framing {
+extension PathBTests.AmbientWiringPathBFraming {
     @Test func testMobileAndIPadOnMacKeepBaselineAmbientPath() async throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()

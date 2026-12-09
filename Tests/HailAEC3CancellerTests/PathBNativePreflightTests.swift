@@ -4,7 +4,7 @@ import Foundation
 import Testing
 @testable import HailCore
 
-extension PathBTests.Guard {
+extension PathBTests.AmbientWiringPathBGuard {
     @Test(arguments: PathBFixture.Preflight.allCases.filter { $0 != .qualified })
     func nativePreflightVetoesUnsafeGraphs(_ preflight: PathBFixture.Preflight) async throws {
         let fixture = PathBFixture()

@@ -6,7 +6,7 @@ import Synchronization
 import Testing
 @testable import HailCore
 
-extension PathBTests.Framing {
+extension PathBTests.AmbientWiringPathBFraming {
     @Test func ordinaryTapReturnsWhileOptionalAllocatorIsBlocked() async throws {
         let fixture = PathBFixture()
         let tap = Mutex<AudioEngineOperations.Tap?>(nil)

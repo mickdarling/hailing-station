@@ -4,7 +4,7 @@ import HailProtocol
 import Testing
 @testable import HailCore
 
-extension PathBPrivacyGateTests {
+extension AmbientWiringPathBPrivacyGateTests {
     @Test func duckOffWithholdsReadyPathBPCMAndReportsFailedPrivacy() async throws {
         let rig = try AmbientReconnectRig()
         let mac = PrivatePathBCapture()

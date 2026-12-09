@@ -10,9 +10,9 @@ import Testing
 // Keep the timing-sensitive synthetic capture fixtures serial.
 @Suite(.serialized)
 enum PathBTests {
-    @MainActor @Suite struct Deadline {}
-    @MainActor @Suite struct Framing {}
-    @MainActor @Suite struct Guard {}
+    @MainActor @Suite struct AmbientWiringPathBDeadline {}
+    @MainActor @Suite struct AmbientWiringPathBFraming {}
+    @MainActor @Suite struct AmbientWiringPathBGuard {}
     @MainActor @Suite struct Signal {}
 }
 
