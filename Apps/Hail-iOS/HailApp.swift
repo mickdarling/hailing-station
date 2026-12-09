@@ -1,5 +1,10 @@
+// swiftlint:disable file_length
 import HailCore
 import SwiftUI
+#if os(macOS)
+import HailAEC3Canceller
+import Synchronization
+#endif
 #if os(macOS) && DEBUG
 import AppKit
 import Combine
@@ -11,6 +16,18 @@ struct HailApp: App {
     #if os(macOS)
     /// Shared by the station window and the menu-bar extra (#266).
     @State private var menuStatus = StationMenuStatus()
+    static let makeEchoCanceller: @Sendable () -> (any LiveFrameEchoCanceller)? = {
+        var registry = EchoCancellerRegistry()
+        AEC3EchoCanceller.register(in: &registry)
+        let factories = Mutex(registry)
+        return {
+            factories.withLock { registry in
+                guard case .implementation(.frames(let frames)) = registry.resolve(platform: .mac, route: .roomSpeaker)
+                else { return nil }
+                return frames as? any LiveFrameEchoCanceller
+            }
+        }
+    }()
     #endif
 
     init() {
@@ -45,9 +62,15 @@ struct HailApp: App {
             MacMenuBarContent(status: menuStatus)
         }
         Settings {
-            AppearanceSettingsView()
-                .environment(appearance)
-                .frame(minWidth: 560, minHeight: 520)
+            TabView {
+                Tab("Appearance", systemImage: "paintbrush") {
+                    AppearanceSettingsView().environment(appearance)
+                }
+                Tab("Listening", systemImage: "ear") {
+                    MacListeningSettings()
+                }
+            }
+            .frame(minWidth: 560, minHeight: 520)
         }
         #else
         WindowGroup {
@@ -138,6 +161,28 @@ struct HailApp: App {
         return ConversationAppearancePreferences()
     }
 }
+
+#if os(macOS)
+private struct MacListeningSettings: View {
+    @State private var echoCancellation = MacAmbientEchoPreference.shared.isEnabled
+
+    var body: some View {
+        Form {
+            Toggle("Echo cancellation during replies", isOn: Binding(
+                get: { echoCancellation },
+                set: {
+                    MacAmbientEchoPreference.shared.setEnabled($0)
+                    echoCancellation = $0
+                }
+            ))
+            .accessibilityIdentifier("settings.listening.echoCancellation")
+            Text("Lets you speak while a reply plays through your Mac’s built-in speakers.")
+                .foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+    }
+}
+#endif
 
 #if os(macOS) && DEBUG
 private struct ShellTestWindowPlacement: NSViewRepresentable {

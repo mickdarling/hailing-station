@@ -24,6 +24,38 @@ public struct AudioCaptureBuffer: @unchecked Sendable {
     let capturedAt: ContinuousClock.Instant
     let admissionEpoch: UInt64
     let delivery: AmbientFrameEchoCapture.Delivery?
+    #if os(macOS)
+    struct Source: Sendable {
+        let run: UUID
+        let installation: UUID
+        let timing: AmbientEchoTapRing.Timing
+    }
+
+    private(set) var echoSource: Source?
+    private(set) var echoSelection: AmbientLiveEchoCapture.Selection?
+
+    func stamped(run: UUID, installation: UUID, time: AVAudioTime) -> Self {
+        var owned = self
+        owned.echoSource = Source(run: run, installation: installation, timing: .init(time))
+        return owned
+    }
+
+    func echoStagingCopy() -> Self? {
+        guard (1...AmbientEchoTapRing.maximumFrames).contains(Int(pcmBuffer.frameLength)),
+              pcmBuffer.format.channelCount <= 8,
+              let copy = Self(copying: pcmBuffer, admissionEpoch: admissionEpoch, capturedAt: capturedAt)
+        else { return nil }
+        var staged = copy
+        staged.echoSource = echoSource
+        return staged
+    }
+
+    func selecting(_ selection: AmbientLiveEchoCapture.Selection?) -> Self {
+        var owned = self
+        owned.echoSelection = selection
+        return owned
+    }
+    #endif
 
     public init?(copying buffer: AVAudioPCMBuffer) {
         self.init(copying: buffer, admissionEpoch: 0)
@@ -118,6 +150,10 @@ public final class AVAudioEngineCapture: AudioCapturing {
     /// Buffers delivered this run, counted on the audio thread; the watchdog only compares it with its last read.
     private let delivered = DeliveredBuffers()
     var frameDelivery: AmbientEchoReferenceCapture.FrameDelivery?
+    #if os(macOS)
+    var liveEcho: AmbientLiveEchoCapture?
+    private var liveEchoInstallation: UUID?
+    #endif
     private var watchdog: Task<Void, Never>?
     private var routeEnd: Task<Void, Never>?
     private let routeInterruptionWindow: Duration
@@ -202,6 +238,10 @@ public final class AVAudioEngineCapture: AudioCapturing {
     public func stop() {
         runID = nil // Retire before finishing the stream can enqueue its termination callback.
         frameDelivery?.end()
+        #if os(macOS)
+        liveEcho?.unbind()
+        liveEchoInstallation = nil
+        #endif
         routeEnd?.cancel()
         routeEnd = nil
         watchdog?.cancel()
@@ -252,15 +292,33 @@ public final class AVAudioEngineCapture: AudioCapturing {
 }
 
 extension AVAudioEngineCapture {
+    #if os(macOS)
+    func bindLiveEcho() {
+        guard let liveEcho, let runID, let liveEchoInstallation, let admission, let endingAdmission else { return }
+        liveEcho.bind(run: runID, installation: liveEchoInstallation, admission: admission, ending: endingAdmission)
+    }
+    #endif
+
     private func installTap(_ continuation: AsyncStream<AudioCaptureBuffer>.Continuation) {
         guard frameDelivery == nil else { return }
         let delivered = delivered
         let admission = admission
         let endingAdmission = endingAdmission
-        operations.installTap(engine) { @Sendable buffer, _ in
+        #if os(macOS)
+        let installation = liveEcho.map { _ in UUID() }
+        let runID = runID
+        liveEchoInstallation = installation
+        #endif
+        operations.installTap(engine) { @Sendable buffer, time in
             delivered.increment()
             guard endingAdmission?.isPaused != true,
                   let ownedBuffer = AudioCaptureAdmission.copy(buffer, through: admission) else { return }
+            #if os(macOS)
+            if let runID, let installation {
+                continuation.yield(ownedBuffer.stamped(run: runID, installation: installation, time: time))
+                return
+            }
+            #endif
             continuation.yield(ownedBuffer)
         }
         tap.installed = true
@@ -309,6 +367,9 @@ extension AVAudioEngineCapture {
             endBySystem()
             return false
         }
+        #if os(macOS)
+        liveEcho?.unbind()
+        #endif
         if tap.installed {
             operations.removeTap(engine)
             tap.installed = false
@@ -327,6 +388,9 @@ extension AVAudioEngineCapture {
             Self.stalledMillisecondsKey: UInt(clamping: milliseconds), Self.restartAttemptKey: UInt(clamping: attempt)
         ])
         onEngineRestarted?()
+        #if os(macOS)
+        bindLiveEcho()
+        #endif
         return true
     }
 }

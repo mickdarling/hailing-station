@@ -241,11 +241,14 @@ extension AmbientEchoTapRing {
     private func copy(_ planes: UnsafeMutableAudioBufferListPointer, span: Span, slot: Int) -> Bool {
         let storage = pcm.advanced(by: slot * slotBytes)
         let channelsPerPlane = span.format.mChannelsPerFrame / UInt32(span.planeCount)
-        for index in 0..<span.planeCount {
+        // A Range iterator can allocate in unoptimized Swift builds.
+        var index = 0
+        while index < span.planeCount {
             let plane = planes[index]
             guard let source = plane.mData, plane.mNumberChannels == channelsPerPlane,
                   plane.mDataByteSize >= span.planeBytes else { return false }
             storage.advanced(by: index * span.planeBytes).copyMemory(from: source, byteCount: span.planeBytes)
+            index += 1
         }
         return true
     }

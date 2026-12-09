@@ -94,7 +94,7 @@ targets:
         NSSpeechRecognitionUsageDescription: Hailing Station transcribes speech on this Mac.
     dependencies:
       - package: Hail
-        products: [HailCore, HailProtocol]
+        products: [HailCore, HailProtocol, HailAEC3Canceller]
   Hail-iOSUITests:
     type: bundle.ui-testing
     platform: iOS

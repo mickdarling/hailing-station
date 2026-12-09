@@ -251,8 +251,12 @@ struct AmbientListeningCardContent: View {
             requestPermission: requestMicrophonePermission,
             makeStreamer: { send in
                 try await audioSession.activate()
+                #if os(macOS) && !SWIFT_PACKAGE
+                let capture = echoGuard.macAmbientCapture(makeCanceller: HailApp.makeEchoCanceller)
+                #else
                 // Headphones keep their A2DP route only without voice processing (#343).
                 let capture = try echoGuard.ambientCapture(mode: StationPlatform.ambientCaptureMode)
+                #endif
                 return AmbientAudioStreamer(capture: capture, send: send)
             },
             releaseSession: { await audioSession.deactivate() },

@@ -94,6 +94,118 @@ final class AmbientEchoReferenceFeed: Sendable {
     }
 }
 
+#if os(macOS)
+extension AmbientEchoReferenceCapture {
+    @MainActor
+    final class LiveRender {
+        private let ingress: AmbientEchoReferenceFeed.Ingress
+        private let drainer: AmbientEchoTapRing.Drainer
+        private let port: AmbientEchoTapPort
+        private let remove: @MainActor () -> Void
+
+        nonisolated var publication: AmbientEchoTapRing.Publication { drainer.ring.publication }
+        nonisolated var stamp: AmbientEchoReferenceFeed.Stamp { ingress.stamp() }
+
+        private init(ingress: AmbientEchoReferenceFeed.Ingress, drainer: AmbientEchoTapRing.Drainer,
+                     port: AmbientEchoTapPort, remove: @escaping @MainActor () -> Void) {
+            self.ingress = ingress
+            self.drainer = drainer
+            self.port = port
+            self.remove = remove
+        }
+
+        struct Prepared: Sendable {
+            let ingress = AmbientEchoReferenceFeed.Ingress()
+            let drainer: AmbientEchoTapRing.Drainer
+
+            init(storage: AmbientEchoTapRing.Storage) {
+                drainer = AmbientEchoTapRing.makeFeedRing(storage: storage, ingress: ingress)
+            }
+        }
+
+        static func make(engine: AVAudioEngine, native: NativeTap, prepared: Prepared) -> LiveRender? {
+            let (ingress, drainer) = (prepared.ingress, prepared.drainer)
+            guard let port = try? AmbientEchoTapPort(drainer.ring) else { return nil }
+            if let remove = try? install(engine, tap: AmbientEchoReferenceCapture.callback(port), native: native) {
+                return LiveRender(ingress: ingress, drainer: drainer, port: port, remove: remove)
+            }
+            port.close()
+            port.retire(schedule: AmbientEchoTapPort.scheduleOnMain)
+            return nil
+        }
+
+        nonisolated func beginProof(clock: AmbientFrameEchoCapture.Clock) -> UInt64 {
+            let epoch = ingress.route.load(ordering: .relaxed)
+            ingress.route.store(epoch &+ 1, ordering: .sequentiallyConsistent)
+            return clock.ticks()
+        }
+
+        nonisolated func drain(_ receive: (AmbientEchoTapRing.Event) -> Void) { _ = drainer.drain(receive) }
+
+        func close() {
+            port.close()
+            remove()
+            port.retire(schedule: AmbientEchoTapPort.scheduleOnMain)
+        }
+
+        struct Graph {
+            let running: Bool
+            let manual: Bool
+            let ownsMixer: Bool
+            let outputBuses: Int
+            let directOutput: Bool
+            let format: AVAudioFormat?
+        }
+
+        struct NativeTap {
+            let inspect: @MainActor (AVAudioEngine) -> Graph
+            let attach: @MainActor (AVAudioEngine, AVAudioFrameCount, AVAudioFormat?,
+                                    @escaping AudioEngineOperations.Tap) throws -> (@MainActor () -> Void)
+
+            static let live = Self(inspect: { engine in
+                let mixer = engine.mainMixerNode
+                let buses = mixer.numberOfOutputs
+                let connections = buses > 0 ? engine.outputConnectionPoints(for: mixer, outputBus: 0) : []
+                return Graph(running: engine.isRunning, manual: engine.isInManualRenderingMode,
+                             ownsMixer: mixer.engine === engine, outputBuses: buses,
+                             directOutput: connections.count == 1 && connections.first?.node === engine.outputNode,
+                             format: buses > 0 ? mixer.outputFormat(forBus: 0) : nil)
+            }, attach: { engine, frames, format, tap in
+                let mixer = engine.mainMixerNode
+                mixer.installTap(onBus: 0, bufferSize: frames, format: format, block: tap)
+                return { mixer.removeTap(onBus: 0) }
+            })
+        }
+
+        // This is the sole installer for bus zero on the app-owned ambient graph.
+        private static var occupied: [ObjectIdentifier: UUID] = [:]
+
+        static func install(
+            _ engine: AVAudioEngine, tap: @escaping AudioEngineOperations.Tap, native: NativeTap = .live
+        ) throws -> (@MainActor () -> Void)? {
+            let key = ObjectIdentifier(engine)
+            let graph = native.inspect(engine)
+            guard graph.running, !graph.manual, graph.ownsMixer, graph.outputBuses > 0, graph.directOutput,
+                  let format = graph.format, let frames = AmbientFrameEchoCapture.renderTapFrames(format),
+                  occupied[key] == nil else { return nil }
+            let installation = UUID()
+            occupied[key] = installation
+            do {
+                let remove = try native.attach(engine, frames, nil, tap)
+                return {
+                    guard occupied[key] == installation else { return }
+                    remove()
+                    occupied.removeValue(forKey: key)
+                }
+            } catch {
+                occupied.removeValue(forKey: key)
+                throw error
+            }
+        }
+    }
+}
+#endif
+
 extension AmbientEchoReferenceCapture {
     @MainActor
     final class FrameDelivery {
