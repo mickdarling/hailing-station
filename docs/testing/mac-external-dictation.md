@@ -1,0 +1,48 @@
+# Mac dictation and session input
+
+The Mac station has a native plain-text editor below the window content. Select a connected session
+and click the editor or press ⌘L. Type or dictate into the focused field. Inserting text creates a
+draft only. Return or Send submits it to the displayed Mac and session. Shift-Return inserts a line
+break. Changing the selection or reconnecting requires explicitly addressing an existing draft again.
+
+Short messages use the bound final-text path. Multiline or long messages require a paste-capable
+session and use a single paste frame, subject to the existing untrusted-content and size rules.
+An unsupported draft stays editable. A successful socket write clears an unchanged draft. It does
+not prove that the host accepted the message or that the target acted on it.
+
+## Ambient listening
+
+**Pause ambient listening during Superwhisper input** defaults on in the Mac ambient listening
+card. The preference is local to the Mac. The detector watches the Core Audio process list and the
+input-running flag of processes with bundle ID `com.superduper.superwhisper`. The app does not
+request Accessibility or Screen Recording access, read Superwhisper history or monitor the clipboard.
+The detector cannot distinguish dictation from another Superwhisper feature that also runs audio input.
+A missing process, unavailable listener or failed read leaves ordinary listening available.
+
+An input-on notification applies the mask immediately. After input stops, the mask remains for
+200 ms. A new start cancels that release. During the pause the microphone engine and stream stay
+live. The Mac substitutes silence before local activity checks and echo replacement. Audio already
+forwarded before the first notification cannot be recalled. The indicator reports that pause, not
+microphone shutdown or host-confirmed Privacy.
+
+Privacy stays under the existing host controls, including private in-memory exit recognition.
+Dictation and Send never request a privacy change. Deliberately submitted text still travels while
+private, as specified in [#1430](https://github.com/mickdarling/hailing-station/issues/1430).
+Do not use dictation detection as a privacy boundary.
+
+## Physical qualification still required
+
+Use an isolated test Mac and a disposable session. Use synthetic phrases and retain only counts and
+monotonic timings. Do not use a running personal session for this check.
+
+1. Leave Superwhisper idle in the menu bar. Check that ambient listening remains available, including
+   when another app uses input. Open and quit Superwhisper and repeat with the switch off.
+2. With the switch on, compare recording start and end against the pause indicator and synthetic
+   receiver. Measure onset against a 100–250 ms target and verify the 200 ms settle. Try a rapid
+   restart, cancellation, a long take and a take during a spoken reply. Check for any ambient request,
+   acknowledgement or retained text from the dictated span, including the first and last syllables.
+3. Focus with ⌘L. Dictate, edit, use Shift-Return, then Return. Check a single submission, correct
+   session, focus, VoiceOver labels, and stale-draft protection after a session change or reconnect.
+4. Repeat while Privacy is confirmed. Verify it remains confirmed during and after dictation and
+   explicit Send. Check that there is no ambient dispatch or retained private speech. Verify normal
+   listening only after the owner explicitly leaves Privacy.

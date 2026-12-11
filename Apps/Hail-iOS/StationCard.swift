@@ -6,6 +6,9 @@ import SwiftUI
 import UserNotifications
 #if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+import HailProtocol
 #endif
 
 // SwiftPM's native lifecycle adapter compiles the real card, with peripheral panels supplied by its fixture.
@@ -235,6 +238,9 @@ struct AmbientListeningCardContent: View {
     let connections: HostConnectionStore
     @State private var controller: AmbientListeningController
     @AppStorage("ambient.masksDuringReplies") private var masksDuringReplies = false
+    #if os(macOS)
+    @AppStorage("ambient.pauseForSuperwhisper") private var pauseForSuperwhisper = true
+    #endif
     @Environment(\.scenePhase) private var scenePhase
 
     init(
@@ -288,12 +294,25 @@ struct AmbientListeningCardContent: View {
                 .font(.subheadline)
                 .accessibilityHint("Sends silence while a reply plays, instead of relying on echo cancellation")
                 .accessibilityIdentifier("station.ambient-mask-toggle")
+            #if os(macOS)
+            Toggle("Pause ambient listening during Superwhisper input", isOn: $pauseForSuperwhisper)
+                .font(.subheadline)
+                .accessibilityIdentifier("station.ambient.superwhisper")
+                .onChange(of: pauseForSuperwhisper, initial: true) { _, enabled in
+                    echoGuard.dictation.setEnabled(enabled)
+                }
+            #endif
             OverheardSettingsView(connections: connections)
             if let status = controller.reconnect.status {
                 Label(status, systemImage: "arrow.trianglehead.2.clockwise")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("station.ambient-reconnecting")
+            } else if controller.isListening, dictationPaused {
+                Label("Paused for dictation", systemImage: "pause.circle.fill")
+                    .font(.subheadline.bold())
+                    .accessibilityHint("The microphone stays on. Ambient audio is replaced with silence.")
+                    .accessibilityIdentifier("station.ambient.dictation-paused")
             } else if controller.isListening, playback.isReplyAudioOutputBusy {
                 Label("Speaking", systemImage: "speaker.wave.2.fill")
                     .font(.subheadline.bold())
@@ -336,28 +355,7 @@ struct AmbientListeningCardContent: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            if controller.isListening, connections.ownerVoiceUnrecognized.contains(binding.hostID) {
-                OwnerVoiceUnrecognizedView()
-            }
-            if controller.isListening, let media = connections.mediaMode[binding.hostID] {
-                MediaModeStatusView(status: media)
-            }
-            // The privacy switch (#735 S-6): while listening on a host that takes it, and while privacy is confirmed
-            // on but the host stopped listening, so it can be turned off.
-            if connections.showsPrivacySwitch(binding.hostID, listening: controller.isListening) {
-                PrivacySwitchView(connections: connections, hostID: binding.hostID,
-                                  listening: controller.isListening)
-            }
-            if controller.isListening, let handoff = controller.handoff, case .movedHere = handoff {
-                // This device took listening over (#366): a brief, calm confirmation.
-                Label(handoff.status, systemImage: "checkmark.circle.fill")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .symbolRenderingMode(.multicolor)
-                    .transition(.opacity)
-                    .accessibilityLabel(handoff.accessibilityLabel)
-                    .accessibilityIdentifier("station.ambient-moved-here")
-            }
+            listeningNotices
         }
         .animation(.easeInOut(duration: 0.25), value: controller.handoff)
         .padding(16)
@@ -377,6 +375,41 @@ struct AmbientListeningCardContent: View {
         .onAppear { echoGuard.masksDuringReplies = masksDuringReplies }
         .onChange(of: masksDuringReplies) { _, masks in echoGuard.masksDuringReplies = masks }
         .modifier(StationMenuListeningPublisher(controller: controller, binding: binding))
+    }
+}
+
+extension AmbientListeningCardContent {
+    @ViewBuilder private var listeningNotices: some View {
+        if controller.isListening, connections.ownerVoiceUnrecognized.contains(binding.hostID) {
+            OwnerVoiceUnrecognizedView()
+        }
+        if controller.isListening, let media = connections.mediaMode[binding.hostID] {
+            MediaModeStatusView(status: media)
+        }
+        // The privacy switch (#735 S-6): while listening on a host that takes it, and while privacy is confirmed
+        // on but the host stopped listening, so it can be turned off.
+        if connections.showsPrivacySwitch(binding.hostID, listening: controller.isListening) {
+            PrivacySwitchView(connections: connections, hostID: binding.hostID,
+                              listening: controller.isListening)
+        }
+        if controller.isListening, let handoff = controller.handoff, case .movedHere = handoff {
+            // This device took listening over (#366): a brief, calm confirmation.
+            Label(handoff.status, systemImage: "checkmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .symbolRenderingMode(.multicolor)
+                .transition(.opacity)
+                .accessibilityLabel(handoff.accessibilityLabel)
+                .accessibilityIdentifier("station.ambient-moved-here")
+        }
+    }
+
+    private var dictationPaused: Bool {
+        #if os(macOS)
+        echoGuard.dictation.isPaused
+        #else
+        false
+        #endif
     }
 
     private var scene: AmbientScene {
@@ -644,4 +677,191 @@ enum StationUITestReset {
     static var didRun = false
 }
 
+#endif
+
+#if os(macOS)
+extension StationRootView {
+    var sessionComposer: some View {
+        MacSessionComposer(destination: destination, store: connections, dictation: echoGuard.dictation)
+    }
+}
+
+/// A draft belongs to the confirmed socket and selection on which editing began. Reconnection or
+/// A → B → A needs an explicit readdress, even when the label looks the same.
+@MainActor @Observable
+final class MacSessionDraft {
+    private(set) var text = ""
+    private(set) var recipient: TalkDestinationBinding?
+    private(set) var sending = false
+    private(set) var problem: String?
+    @ObservationIgnored weak var editor: NSTextView?
+
+    func edit(_ text: String, to binding: TalkDestinationBinding?) {
+        if self.text.isEmpty || text.isEmpty { recipient = text.isEmpty ? nil : binding }
+        self.text = text
+        problem = nil
+    }
+
+    func readdress(to binding: TalkDestinationBinding) {
+        guard !sending else { return }
+        recipient = binding
+        problem = nil
+    }
+
+    func canSend(to binding: TalkDestinationBinding?) -> Bool {
+        !sending && binding != nil && binding == recipient && text.contains { !$0.isWhitespace }
+    }
+
+    @discardableResult
+    func submit(to binding: TalkDestinationBinding?, via store: HostConnectionStore) -> Task<Void, Never>? {
+        guard let binding, canSend(to: binding) else { return nil }
+        sending = true
+        problem = nil
+        let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Task { @MainActor [text] in
+            defer { sending = false }
+            do {
+                // Plain frames reject line breaks. Preserve them in a single negotiated paste,
+                // never by splitting a draft into multiple commands.
+                let paste = message.contains(where: \.isNewline) || message.count > 2_000
+                    || message.utf8.count > PayloadLimits.maxTextBytes
+                let target = binding.destination
+                if paste && !store.acceptsPaste(host: target.endpointID, targetID: target.targetID) {
+                    problem = "This session needs a shorter, single-line message."
+                    return
+                }
+                try await store.sendFinalText(paste ? "" : message, pasted: paste ? PastedDraft(message) : nil,
+                                              to: binding)
+                if self.text == text { edit("", to: nil) }
+            } catch let error as PastedDraft.Problem {
+                problem = error.message
+            } catch {
+                problem = "Send failed. Check the session before trying again."
+            }
+        }
+    }
+}
+
+/// Outside both navigation layouts so moving between Station, Sessions and Settings preserves focus and draft.
+struct MacSessionComposer: View {
+    let destination: Destination?
+    let store: HostConnectionStore
+    let dictation: ExternalDictationMonitor
+    @State private var draft = MacSessionDraft()
+
+    private var binding: TalkDestinationBinding? {
+        guard let destination, store.snapshots[destination.hostID]?.capabilities.contains("send_text") == true
+        else { return nil }
+        return store.talkBinding(for: .init(endpointID: destination.hostID, targetID: destination.target.id))
+    }
+
+    var body: some View {
+        let target = binding
+        let label = target == nil ? "Choose a connected session" : destination?.label ?? "Session"
+        VStack(alignment: .leading, spacing: 5) {
+            Divider()
+            HStack {
+                Button {
+                    if let editor = draft.editor { editor.window?.makeFirstResponder(editor) }
+                } label: {
+                    Label(label, systemImage: "text.cursor").lineLimit(1).truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .help("Focus message field (⌘L)")
+                .keyboardShortcut("l", modifiers: .command)
+                .accessibilityLabel("Write to \(label)")
+                .accessibilityIdentifier("station.message.target")
+                .disabled(target == nil)
+                Spacer()
+                if store.ambientStreaming, dictation.isPaused {
+                    Label("Paused for dictation", systemImage: "pause.circle.fill")
+                }
+                if let host = destination?.hostID, store.privacySwitch(host).isPrivate {
+                    Label("Privacy on · Text will be sent", systemImage: "hand.raised")
+                }
+            }
+            .font(.callout)
+            HStack {
+                MacMessageEditor(draft: draft, binding: target, store: store, label: label)
+                    .frame(height: 48)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+                    .accessibilityIdentifier("station.message.editor")
+                Button("Send", systemImage: "arrow.up.circle.fill") { draft.submit(to: target, via: store) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!draft.canSend(to: target))
+                    .accessibilityIdentifier("station.message.send")
+            }
+            if let target, !draft.text.isEmpty, draft.recipient != target {
+                Button("Session changed. Address draft to \(label)") { draft.readdress(to: target) }
+                    .disabled(draft.sending)
+            } else if let problem = draft.problem {
+                Text(problem).foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 14).padding(.bottom, 8)
+        .background(.bar)
+    }
+}
+
+struct MacMessageEditor: NSViewRepresentable {
+    let draft: MacSessionDraft
+    let binding: TalkDestinationBinding?
+    let store: HostConnectionStore
+    let label: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        let editor = Editor(frame: NSRect(x: 0, y: 0, width: 240, height: 48))
+        editor.isRichText = false
+        editor.allowsUndo = true
+        editor.font = .preferredFont(forTextStyle: .body)
+        editor.textContainerInset = NSSize(width: 4, height: 5)
+        editor.autoresizingMask = [.width]
+        editor.isVerticallyResizable = true
+        editor.minSize = NSSize(width: 0, height: 48)
+        editor.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        editor.textContainer?.widthTracksTextView = true
+        editor.focusRingType = .exterior
+        editor.setAccessibilityHelp("Type or dictate. Return sends. Shift-Return inserts a new line.")
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.documentView = editor
+        draft.editor = editor
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let editor = scroll.documentView as? Editor else { return }
+        editor.setAccessibilityLabel("Message to \(label)")
+        editor.isEditable = binding != nil
+        editor.change = { draft.edit($0, to: binding) }
+        editor.submit = { draft.submit(to: binding, via: store) }
+        if editor.string != draft.text {
+            editor.string = draft.text
+            editor.undoManager?.removeAllActions(withTarget: editor)
+        }
+    }
+
+    final class Editor: NSTextView {
+        var change: ((String) -> Void)?
+        var submit: (() -> Void)?
+
+        override func didChangeText() {
+            super.didChangeText()
+            change?(string)
+        }
+
+        override func insertNewline(_ sender: Any?) {
+            handleReturn(shift: NSApp?.currentEvent?.modifierFlags.contains(.shift) == true)
+        }
+
+        func handleReturn(shift: Bool) {
+            if shift || hasMarkedText() {
+                super.insertNewline(nil)
+            } else {
+                submit?()
+            }
+        }
+    }
+}
 #endif
