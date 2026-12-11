@@ -54,6 +54,9 @@ struct StationRootView: View, AmbientDestinationOwner {
     }
     var body: some View {
         stationRoot.sharingTalkSession(talkSession)
+        #if os(macOS)
+        .safeAreaInset(edge: .bottom, spacing: 0) { sessionComposer }
+        #endif
         .environment(connections).observingPower(connections, selectedHost: $selectedHostID)
         .modifier(StationMenuStatusPublisher(connections: connections, destination: destination?.label))
         .modifier(ReplySegmentNotices(connections: connections, banners: $station.value.announcementBanners))
@@ -119,12 +122,8 @@ struct StationRootView: View, AmbientDestinationOwner {
             audioRoutes.onDeactivate = { keepalive.sessionWasReleased() }
             keepalive.follow(connections)
         }
-        .task {
-            await audioRoutes.observe()
-        }
-        .task {
-            await playback.follow(audioSession) // interruption holds end on the session's actual resume (#469)
-        }
+        .task { await audioRoutes.observe() }
+        .task { await playback.follow(audioSession) } // Interruption holds end on actual resume (#469).
         .task {
             connections.diagnostics = diagnostics
             echoGuard.diagnostics = diagnostics

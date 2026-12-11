@@ -34,6 +34,8 @@ public final class AmbientReplyEchoGuard: Sendable {
         var pendingGeneration: UInt64?
         var maskingWake: AsyncStream<Void>.Continuation?
         #if os(macOS)
+        var dictating = false
+        var discardThrough: ContinuousClock.Instant?
         var liveEchoPreference: MacAmbientEchoPreference?
         var reply: UInt64 = 0
         var replyEnablement: UInt64?
@@ -50,6 +52,10 @@ public final class AmbientReplyEchoGuard: Sendable {
     private let tail: Duration
     private let now: Now
     private let reportTask: MaskingReportTaskFactory
+    #if os(macOS)
+    /// The station owns this observer across route changes, reconnects and card replacements.
+    @MainActor private var dictationMonitor: ExternalDictationMonitor?
+    #endif
     @MainActor fileprivate weak var ambientInput: AVAudioEngineCapture?
 
     /// Only the native input started through this window's guard can confirm ambient capture.
@@ -214,6 +220,29 @@ extension AmbientReplyEchoGuard {
     }
 
     #if os(macOS)
+    @MainActor
+    public var dictation: ExternalDictationMonitor {
+        if let dictationMonitor { return dictationMonitor }
+        let monitor = ExternalDictationMonitor(probe: MacDictationProbe()) { [weak self] in self?.setDictating($0) }
+        dictationMonitor = monitor
+        return monitor
+    }
+
+    func setDictating(_ active: Bool) {
+        let instant = now()
+        state.withLock { state in
+            guard state.dictating != active else { return }
+            state.dictating = active
+            // Retire any prepared echo replacement. A delayed input from this span stays suppressed
+            // even if the capture forwarder first sees it after the settle timer fired.
+            if active { state.hardMaskRevision &+= 1 } else { state.discardThrough = instant }
+        }
+    }
+
+    fileprivate func withholdForDictation(_ capturedAt: ContinuousClock.Instant) -> Bool {
+        state.withLock { $0.dictating || ($0.discardThrough.map { capturedAt <= $0 } ?? false) }
+    }
+
     struct EchoPolicy: Equatable, Sendable {
         let reply: UInt64
         let enablement: UInt64?
@@ -393,7 +422,12 @@ extension AmbientReplyEchoGuard {
     /// True while either masking reason or its tail holds.
     public var isMasking: Bool {
         let instant = now()
-        return state.withLock { Self.maskingReason($0, at: instant) != nil }
+        return state.withLock { state in
+            #if os(macOS)
+            if state.dictating { return true }
+            #endif
+            return Self.maskingReason(state, at: instant) != nil
+        }
     }
 
     /// Zeroes the buffer's samples in place while masking, whatever its sample format. Returns whether it did.
@@ -816,8 +850,7 @@ final class EchoMaskedCapture: AudioCapturing {
         captureToken: UUID
     ) -> Task<Void, Never> {
         #if os(macOS)
-        let liveEcho = (capture as? AVAudioEngineCapture)?.liveEcho
-        let staging = liveEcho.map(Self.echoStaging)
+        let staging = (capture as? AVAudioEngineCapture)?.liveEcho.map(Self.echoStaging)
         #endif
         let routing = routing
         let echoGuard = echoGuard
@@ -826,6 +859,14 @@ final class EchoMaskedCapture: AudioCapturing {
             var ingress = staging
             #endif
             for await buffer in source {
+                #if os(macOS)
+                // Preserve stream cadence without exposing these samples to activity, onset or AEC.
+                if echoGuard.withholdForDictation(buffer.capturedAt) {
+                    AmbientReplyEchoGuard.silence(buffer.pcmBuffer)
+                    continuation.yield(buffer)
+                    continue
+                }
+                #endif
                 echoGuard.proactiveActivity.observe(buffer.pcmBuffer, capturedAt: buffer.capturedAt,
                                                     capture: captureToken)
                 echoGuard.observeSegmentOnset(buffer.pcmBuffer)
