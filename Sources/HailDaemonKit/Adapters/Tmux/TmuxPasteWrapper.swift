@@ -90,19 +90,53 @@ struct TmuxPasteWrapper: Equatable, Sendable {
         }
     }
 
-    /// Require exactly the -c invocation form, excluding interactive shells even with job control disabled.
-    /// KERN_PROCARGS2 starts with argc, executable path, padding, then NUL-separated argv.
-    private static func commandShell(_ pid: pid_t, shell: String, agent: String) -> Bool {
+    /// A short KERN_PROCARGS2 read can succeed with only the tail of the argument/environment region.
+    /// Leave headroom and retry a full buffer rather than treating it as a complete argument list.
+    static func commandShell(_ pid: pid_t, shell: String, agent: String) -> Bool {
         var query = [CTL_KERN, KERN_PROCARGS2, pid]
-        var bytes = [UInt8](repeating: 0, count: 4096)
-        var count = bytes.count
-        guard sysctl(&query, 3, &bytes, &count, nil, 0) == 0, count <= bytes.count else { return false }
-        let fields = bytes.prefix(count).dropFirst(MemoryLayout<Int32>.size)
-            .split(separator: 0, maxSplits: 3)
-        guard fields.count == 4, fields[2].elementsEqual("-c".utf8),
-              let end = fields[3].firstIndex(of: 0) else { return false }
-        guard let script = String(bytes: fields[3][..<end], encoding: .utf8) else { return false }
-        return directLaunch(script, shell: shell, agent: agent)
+        let maxSize = 1_048_576
+        var needed = 0
+        guard sysctl(&query, 3, nil, &needed, nil, 0) == 0, (1...maxSize).contains(needed) else { return false }
+
+        var capacity = min(needed + 256, maxSize)
+        for _ in 0..<3 {
+            var bytes = [UInt8](repeating: 0, count: capacity)
+            var count = capacity
+            if sysctl(&query, 3, &bytes, &count, nil, 0) == 0 {
+                guard (1...capacity).contains(count) else { return false }
+                if count < capacity {
+                    return matchesProcArgs(bytes.prefix(count), shell: shell, agent: agent)
+                }
+            } else if errno != ENOMEM {
+                return false
+            }
+            guard capacity < maxSize else { return false }
+            capacity = min(capacity * 2, maxSize)
+        }
+        return false
+    }
+
+    /// Skip alignment padding only after exec_path. Empty arguments occupy a slot and envp follows argv.
+    static func matchesProcArgs(_ bytes: ArraySlice<UInt8>, shell: String, agent: String) -> Bool {
+        let header = MemoryLayout<Int32>.size
+        guard bytes.count >= header else { return false }
+        let argc = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard argc == 3 else { return false }
+
+        let path = bytes.dropFirst(header)
+        guard let end = path.firstIndex(of: 0), end != path.startIndex else { return false }
+        var remaining = path[end...].drop(while: { $0 == 0 })
+        var argv: [String] = []
+        for _ in 0..<Int(argc) {
+            guard let nul = remaining.firstIndex(of: 0),
+                  let argument = String(bytes: remaining[..<nul], encoding: .utf8) else { return false }
+            argv.append(argument)
+            remaining = remaining[(nul + 1)...]
+        }
+        guard argv.count == 3, !argv[0].isEmpty, argv[1] == "-c" else { return false }
+        let invocation = argv[0].dropFirst(argv[0].hasPrefix("-") ? 1 : 0)
+        let basename = invocation.split(separator: "/", omittingEmptySubsequences: false).last
+        return basename?.lowercased() == shell && directLaunch(argv[2], shell: shell, agent: agent)
     }
 
     /// The shell and a background job can both read the same tty. Accept only a literal invocation of

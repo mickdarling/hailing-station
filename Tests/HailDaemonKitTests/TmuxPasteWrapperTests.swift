@@ -143,3 +143,58 @@ struct TmuxPasteWrapperTests {
         if let failure { throw failure }
     }
 }
+
+struct TmuxPasteProcArgsTests {
+    private func buffer(_ argc: Int32, _ fields: String, path: String = "/bin/zsh") -> [UInt8] {
+        withUnsafeBytes(of: argc) { Array($0) } + Array("\(path)\0\0\0\0\(fields)".utf8)
+    }
+    private func matches(_ bytes: [UInt8]) -> Bool {
+        TmuxPasteWrapper.matchesProcArgs(bytes[...], shell: "zsh", agent: "agy")
+    }
+
+    @Test func paddedArgumentsEndBeforeEnvironment() {
+        #expect(matches(buffer(3, "/opt/homebrew/bin/zsh\0-c\0agy; exec zsh\0KEY=value\0")))
+        #expect(matches(buffer(3, "-zsh\0-c\0agy\0KEY=\(String(repeating: "x", count: 9000))\0")))
+        #expect(!matches(buffer(4, "\0/tmp/other.sh\0-c\0agy\0")))
+        #expect(!matches(buffer(1, "/opt/homebrew/bin/zsh\0-c\0agy\0")))
+        #expect(!matches(buffer(3, "/bin/bash\0-c\0agy\0")))
+        #expect(!matches(buffer(3, "zsh\0\0-c\0agy\0")))
+        #expect(!matches(buffer(3, "zsh\0-c\0\0agy\0")))
+    }
+
+    @Test func malformedOrTruncatedArgumentsFailClosed() {
+        let valid = "zsh\0-c\0agy\0"
+        #expect(!matches(buffer(.max, valid)))
+        #expect(!matches(buffer(3, valid, path: "")))
+        #expect(!matches(buffer(3, "zsh\0-c\0agy") + [0xff, 0]))
+        for length in 0..<buffer(3, valid).count {
+            #expect(!matches(Array(buffer(3, valid).prefix(length))))
+        }
+    }
+
+    @Test func liveShellArguments() async throws {
+        let fixture = try PasteAgentDirectory()
+        defer { fixture.remove() }
+        let helper = try await TmuxPasteEchoFixture.compile("zsh", in: fixture.policy.directory, runner: .init())
+        #expect(try inspect("/bin/zsh", ["/bin/zsh", "-c", "agy"]))
+        #expect(try !inspect("/bin/zsh", ["", "/tmp/other.sh", "-c", "agy"]))
+        #expect(try inspect(helper, [helper, "-c", "agy"], padding: 9000))
+    }
+
+    // Suspend at exec so argv is stable and none of the synthetic commands can run.
+    private func inspect(_ path: String, _ arguments: [String], padding: Int = 0) throws -> Bool {
+        var attributes: posix_spawnattr_t?
+        try #require(posix_spawnattr_init(&attributes) == 0)
+        defer { posix_spawnattr_destroy(&attributes) }
+        try #require(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_START_SUSPENDED)) == 0)
+        var argv = arguments.map { strdup($0) } + [nil]
+        var envp = [strdup("PAD=" + String(repeating: "x", count: padding)), nil]
+        defer { argv.forEach { free($0) }; free(envp[0]) }
+        var pid: pid_t = 0
+        try #require(posix_spawn(&pid, path, nil, &attributes, &argv, &envp) == 0)
+        defer { kill(pid, SIGKILL); waitpid(pid, nil, 0) }
+        var query = [CTL_KERN, KERN_PROCARGS2, pid], needed = 0
+        try #require(sysctl(&query, 3, nil, &needed, nil, 0) == 0 && needed > padding)
+        return TmuxPasteWrapper.commandShell(pid, shell: "zsh", agent: "agy")
+    }
+}
