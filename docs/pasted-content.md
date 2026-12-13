@@ -66,7 +66,9 @@ for the next wrapped paste and rechecks before each write. No rebuild or restart
 
 Raw shells including `zsh`, `bash`, `sh`, `fish`, `dash`, `ksh`, `mksh`, `csh`, `tcsh` and their login forms
 remain ineligible. The wrapper exception requires a noninteractive `-c` shell and one direct, live agent child
-reading the pane's terminal in the same foreground process group. The host pins the child's PID and start time.
+reading the pane's terminal in the same foreground process group. Use the literal agent name or absolute path
+with simple unquoted arguments, optionally followed by `; exec zsh`. Shell expansion, indirection
+through `eval` or a sourced script, and background commands are refused. The host pins the child's PID and start time.
 A session title, a command mentioned in arguments, a background process or a grandchild cannot qualify.
 Before both paste and each Enter, the server checks the pinned process and uses `if-shell -F` to check the
 pane PID and foreground command with the write. No pasted text enters a shell command. If the agent exits

@@ -29,7 +29,8 @@ struct TmuxPasteAgents {
               name.wholeMatch(of: /[A-Za-z0-9_][A-Za-z0-9._-]*/) != nil else { return false }
         let lower = name.lowercased()
         let stem = lower.hasSuffix(".exe") ? String(lower.dropLast(4)) : lower
-        return !shells.contains(stem) && !["node", "python", "python3", "env", "sudo", "su"].contains(stem)
+        let launchers = ["node", "python", "python3", "env", "sudo", "su", "eval", "source", "exec", "command"]
+        return !shells.contains(stem) && !launchers.contains(stem)
     }
 
     /// Same private directory and descriptor checks as policy.json. Never retain a previous grant on error.

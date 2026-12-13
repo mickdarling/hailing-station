@@ -51,6 +51,20 @@ import Testing
         }
     }
 
+    @Test func onlySimpleForegroundInvocationsMatchTheObservedReader() {
+        func matches(_ script: String) -> Bool {
+            TmuxPasteWrapper.directLaunch(script, shell: "zsh", agent: "agy")
+        }
+        #expect(matches("agy --resume synthetic-id; exec zsh"))
+        #expect(matches("/usr/local/bin/agy --flag=value; exec /bin/zsh"))
+        #expect(matches("agy"))
+        for script in [#"eval "$1""#, "source launch", ". launch", "other agy", "not-agy", "agy & read line",
+                       "agy; read line", "agy; exec bash", "agy; exec zsh; read line", "agy $(read line)",
+                       "agy | cat", "agy < /dev/tty", "agy\nread line", "agy;"] {
+            #expect(!matches(script), "\(script)")
+        }
+    }
+
     @Test func insecureFilesAndDirectoriesNeverContributeNames() throws {
         let fixture = try PasteAgentDirectory()
         defer { fixture.remove() }

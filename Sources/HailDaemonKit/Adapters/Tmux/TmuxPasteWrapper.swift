@@ -21,10 +21,11 @@ struct TmuxPasteWrapper: Equatable, Sendable {
         guard let pid = pid_t(panePID), pid > 1,
               let wrapper = Self.foreground(pid, group: pid),
               let shell = Self.executable(wrapper), ["zsh", "bash", "sh", "fish", "dash", "ksh"].contains(shell),
-              Self.commandShell(pid), let child = Self.onlyChild(pid),
+              let child = Self.onlyChild(pid),
               let agent = Self.foreground(child, group: pid),
               agent.pbi_ppid == pid, agent.e_tdev == wrapper.e_tdev, Self.readsTerminal(child, device: agent.e_tdev),
-              let name = Self.executable(agent), TmuxPasteAgents(policy: policy).contains(name) else { return nil }
+              let name = Self.executable(agent), TmuxPasteAgents(policy: policy).contains(name),
+              Self.commandShell(pid, shell: shell, agent: name) else { return nil }
         directory = policy.directory
         parent = pid
         self.shell = shell
@@ -91,7 +92,7 @@ struct TmuxPasteWrapper: Equatable, Sendable {
 
     /// Require exactly the -c invocation form, excluding interactive shells even with job control disabled.
     /// KERN_PROCARGS2 starts with argc, executable path, padding, then NUL-separated argv.
-    private static func commandShell(_ pid: pid_t) -> Bool {
+    private static func commandShell(_ pid: pid_t, shell: String, agent: String) -> Bool {
         var query = [CTL_KERN, KERN_PROCARGS2, pid]
         var bytes = [UInt8](repeating: 0, count: 4096)
         var count = bytes.count
@@ -100,9 +101,21 @@ struct TmuxPasteWrapper: Equatable, Sendable {
             .split(separator: 0, maxSplits: 3)
         guard fields.count == 4, fields[2].elementsEqual("-c".utf8),
               let end = fields[3].firstIndex(of: 0) else { return false }
-        // A background job can inherit the same group and even an explicit tty stdin with job control off.
-        // Decline ambiguous command lists, including a quoted ampersand, without interpreting shell syntax.
-        let script = fields[3][..<end]
-        return !script.isEmpty && !script.contains(0x26)
+        guard let script = String(bytes: fields[3][..<end], encoding: .utf8) else { return false }
+        return directLaunch(script, shell: shell, agent: agent)
+    }
+
+    /// The shell and a background job can both read the same tty. Accept only a literal invocation of
+    /// the verified executable with simple arguments, optionally followed by a return to the same shell.
+    /// No expansion, evaluation, sourcing, redirects, pipelines or other commands.
+    static func directLaunch(_ script: String, shell: String, agent: String) -> Bool {
+        guard script.utf8.allSatisfy({ $0 < 128 }) else { return false }
+        let parts = script.split(separator: ";", omittingEmptySubsequences: false)
+        let returns = [" exec \(shell)", " exec /bin/\(shell)"]
+        guard parts.count == 1 || (parts.count == 2 && returns.contains(String(parts[1]))) else { return false }
+        let words = parts[0].split(separator: " ", omittingEmptySubsequences: false)
+        guard let command = words.first,
+              command == agent || (command.hasPrefix("/") && command.hasSuffix("/\(agent)")) else { return false }
+        return words.allSatisfy { $0.wholeMatch(of: #/[A-Za-z0-9_./=:+-]+/#) != nil }
     }
 }

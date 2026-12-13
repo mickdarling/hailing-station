@@ -53,9 +53,12 @@ struct TmuxPasteWrapperTests {
         }
     }
 
-    @Test func backgroundAgentCannotQualifyTheShellReadingInput() async throws {
-        let script = #""$1" <&0 & read line; wait"#
-        try await withWrapper("agy", script: script) { adapter, pane, _ in
+    @Test(arguments: [false, true])
+    func backgroundAgentCannotQualifyTheShellReadingInput(indirect: Bool) async throws {
+        // Preserve the tty before zsh assigns /dev/null to stdin for an asynchronous command.
+        let background = "exec 3<&0; agy <&3 & read line; wait"
+        let launch = indirect ? [#"eval "$1""#, "zsh", background] : [background]
+        try await withWrapper("agy", launch: launch) { adapter, pane, _ in
             #expect(TmuxPasteWrapper(panePID: pane.panePID) == nil)
             let before = await adapter.observePane(pane.paneID)
             let authority = try TmuxPasteEchoFixture.framedAuthority(for: pane)
@@ -89,7 +92,8 @@ struct TmuxPasteWrapperTests {
             // Send EOF to the synthetic reader on this socket. The same pane PID then execs an interactive zsh.
             try await adapter.tmux(["send-keys", "-t", pane.paneID, "C-d", "C-d"], failure: AdapterError.deliveryFailed)
             try #require(try await TmuxPasteAgentTests().eventually {
-                try await adapter.capture(pane.name).contains("returned-to-shell")
+                let shell = try await adapter.runner.run("/bin/ps", ["-p", pane.panePID, "-o", "command="])
+                return ["zsh", "/bin/zsh"].contains(shell.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
             })
             let before = await adapter.observePane(pane.paneID)
             await #expect(throws: AdapterError.deliveryFailed(PastedContent.agentOnlyRefusal)) {
@@ -105,18 +109,20 @@ struct TmuxPasteWrapperTests {
     }
 
     private func withWrapper(
-        _ name: String, script: String = #""$1"; echo returned-to-shell; exec /bin/zsh -f"#,
+        _ name: String, launch: [String]? = nil,
         exercise: (TmuxAdapter, TmuxAdapter.Session, PasteAgentDirectory) async throws -> Void
     ) async throws {
         let fixture = try PasteAgentDirectory()
         defer { fixture.remove() }
         let socket = "hail-wrapper-\(UUID())"
         let runner = ProcessCommandRunner()
-        let path = try await TmuxPasteEchoFixture.compile(name, in: fixture.policy.directory, runner: runner)
+        _ = try await TmuxPasteEchoFixture.compile(name, in: fixture.policy.directory, runner: runner)
+        let directory = fixture.policy.directory.path
+        let command = launch ?? ["\(name) --resume synthetic-id; exec /bin/zsh"]
         let created = try await runner.run("tmux", [
             "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "target", "-x", "200", "-y", "50",
-            "/usr/bin/env", "ZDOTDIR=\(fixture.policy.directory.path)", "/bin/zsh", "-c", script, "zsh", path
-        ])
+            "/usr/bin/env", "ZDOTDIR=\(directory)", "PATH=\(directory):/usr/bin:/bin", "/bin/zsh", "-c"
+        ] + command)
         try #require(created.exitCode == 0, "\(created.errorText)")
         var failure: (any Error)?
         do {
