@@ -38,12 +38,42 @@ byte-identical to before.
 `HostSession` frames it with `PastedContent.frame(spoken:pasted:limit:)` before anything else sees the text, so the
 authorized input is exactly the line the host sanitises and delivers.
 
-The Codex app-server (`codex-owned`) and tmux adapters support framed paste. For #1535, tmux checks the pane's
-foreground command in the same server-side command as each paste and submitting Enter. It refuses `zsh`, `bash`,
-`sh`, `fish`, `dash`, `ksh`, `mksh`, `csh`, and `tcsh`, including their leading-dash login forms. An authorized
-tmux target with another foreground command can receive the paste and Enter. A REPL or TUI may evaluate the
-submitted text. The host checks the selected or routed target, the binding, lockdown and the target's tier.
-Adapter kinds such as `tmux-reply` and `diagnostic-reply` remain ineligible for paste.
+The Codex app-server (`codex-owned`) and tmux adapters support framed paste. The host checks the selected or
+routed target, its binding, lockdown and tier. Adapter kinds such as `tmux-reply` and `diagnostic-reply` remain
+ineligible. For #1535 an authorized tmux target with a non-shell foreground command can receive the paste and
+Enter. A REPL or TUI may evaluate submitted text.
+
+### Agents behind a shell wrapper
+
+On macOS, tmux can report `zsh` while `zsh -c 'agy; exec zsh'` waits for Antigravity. For this case the built-in
+command names are `claude`, `claude.exe`, `codex`, `agy`, `antigravity`, `antigravity-cli` and `opencode`.
+These names apply only to the wrapper check. They grant no target access or permission to flush a prompt.
+
+To register another agent, create or edit `~/.config/hail/paste-agents.json` beside `policy.json`.
+If `HAIL_CONFIG_DIR` is set, use that directory. Keep the directory owner-only (0700) and the regular file
+owner-only (0600). Use a JSON array of additional, case-sensitive executable names, for example
+
+```json
+["my-agent", "agent.v2"]
+```
+
+Use the short process name, without a path or arguments. Use 1–15 ASCII letters, digits, underscores, dots or
+hyphens, starting with a letter, digit or underscore. The limit avoids truncated process names. Shell and login
+names, including case variants and `.exe` forms, and generic launchers such as `node` are refused. A missing,
+insecure, malformed or oversized file (over 8 KiB), a symlink, or any invalid entry leaves only the built-ins.
+Save changes by replacing the file atomically. Remove a name to revoke it. The daemon reads the file on demand
+for the next wrapped paste and rechecks before each write. No rebuild or restart is needed for edits.
+
+Raw shells including `zsh`, `bash`, `sh`, `fish`, `dash`, `ksh`, `mksh`, `csh`, `tcsh` and their login forms
+remain ineligible. The wrapper exception requires a noninteractive `-c` shell and one direct, live agent child
+reading the pane's terminal in the same foreground process group. The host pins the child's PID and start time.
+A session title, a command mentioned in arguments, a background process or a grandchild cannot qualify.
+Before both paste and each Enter, the server checks the pinned process and uses `if-shell -F` to check the
+pane PID and foreground command with the write. No pasted text enters a shell command. If the agent exits
+between paste and Enter, the shell receives no Enter. As with any terminal write, tmux cannot lock the lifetime
+of a process across the final check and delivery.
+
+### Framing
 
 Every adapter takes one line per Enter, so the paste becomes a single line, block first, spoken request last:
 

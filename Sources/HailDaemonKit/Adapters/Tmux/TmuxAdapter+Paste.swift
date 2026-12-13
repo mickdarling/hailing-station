@@ -206,7 +206,8 @@ final class DeliveryAbandonment: Sendable {
 /// A fixed command pair and a bounded completion budget for one delivery and one buffer.
 final class TmuxSubmissionTicket: Sendable {
     // A login shell can be reported with a leading dash. Commas delimit tmux format arguments.
-    static let isRawShellFormat = "#{m/r:^[-]?(zsh|bash|sh|fish|dash|ksh|mksh|csh|tcsh)$,#{pane_current_command}}"
+    static let isRawShellFormat = "#{m/ri:^([-]?(" + TmuxPasteAgents.shells.joined(separator: "|")
+        + ")([.]exe)?)?$,#{pane_current_command}}"
     static let shellRefusalMarker = "hail-framed-shell-refused"
 
     let delivery: UUID
@@ -219,6 +220,7 @@ final class TmuxSubmissionTicket: Sendable {
     let paste: [String]
     let enter: [String]
     let classification: DeliveryClassification
+    private let wrapper: TmuxPasteWrapper?
     private struct State { var admitted = false; var enters = 0 }
     private let state = Mutex(State())
 
@@ -234,12 +236,14 @@ final class TmuxSubmissionTicket: Sendable {
         self.buffer = buffer
         self.payload = payload
         classification = control.classification
+        wrapper = classification == .framedPaste ? TmuxPasteWrapper(panePID: session.panePID) : nil
         if classification == .framedPaste {
-            // The tmux server checks the foreground command in the same command as each write.
-            let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat,
-                         "display-message -p \(Self.shellRefusalMarker)"]
-            paste = probe + ["paste-buffer -p -d -b \(buffer) -t \(pane)"]
-            enter = probe + ["send-keys -t \(pane) Enter"]
+            let refused = "display-message -p \(Self.shellRefusalMarker)"
+            let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat, refused]
+            let insert = "paste-buffer -p -d -b \(buffer) -t \(pane)"
+            let submit = "send-keys -t \(pane) Enter"
+            paste = wrapper?.guarded(insert, pane: pane, refusal: refused) ?? probe + [insert]
+            enter = wrapper?.guarded(submit, pane: pane, refusal: refused) ?? probe + [submit]
         } else {
             paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
             enter = ["send-keys", "-t", pane, "Enter"]
@@ -249,6 +253,7 @@ final class TmuxSubmissionTicket: Sendable {
     func admit(_ operation: () throws -> Void) throws {
         try state.withLock {
             guard !$0.admitted else { throw DeliveryAdmissionError.invalidGate }
+            try wrapper?.recheck()
             $0.admitted = true
             try operation()
         }
@@ -258,6 +263,7 @@ final class TmuxSubmissionTicket: Sendable {
         try state.withLock {
             guard $0.admitted, $0.enters < 2, self.executable == executable,
                   self.base == base, self.pane == pane else { throw DeliveryAdmissionError.invalidGate }
+            try wrapper?.recheck()
             $0.enters += 1
             try operation()
         }
