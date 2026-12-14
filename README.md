@@ -9,13 +9,16 @@ and licensed under [AGPLv3 or later](LICENSE). You’ll need a Mac, Xcode and a
 target you control. Expect to configure the host, speech tools and network
 yourself. There’s no turnkey App Store setup.
 
-<p align="center">
-  <img src="docs/images/station-iphone.png" width="28%" alt="iPhone Station in dark mode with speaker-labelled turns and listening and privacy controls">
-  &nbsp;
-  <img src="docs/images/station-ipad.png" width="58%" alt="Detail of the iPad Station in light mode with a session sidebar and a formatted release checklist with a link">
-</p>
+| iPhone | iPad |
+| :---: | :---: |
+| <img src="docs/images/station-iphone.png" width="253" alt="iPhone Station in dark mode with speaker-labelled turns and listening and privacy controls"> | <img src="docs/images/station-ipad.png" width="522" alt="Detail of the iPad Station in light mode with a session sidebar and a formatted release checklist with a link"> |
 
-*iPhone Station and a detail of the iPad conversation. Both use simulator fixtures.
+| macOS |
+| :---: |
+| ![macOS Station window with the Workbench release checklist, session sidebar and voice controls](docs/images/station-macos.png) |
+
+*The iPhone and iPad simulator captures and the macOS window show synthetic data.
+The iPad view is cropped to highlight the conversation.
 No microphone, connected host or live conversation was used.*
 
 ## One conversation, two ways to answer
