@@ -22,7 +22,8 @@ No microphone, connected host or live conversation was used.*
 
 1. **Choose a destination.** Pick a Mac and an allowed target. Open Sessions to
    return to the current conversation or confirm a switch to another session.
-   Ambient listening follows the selected session by default.
+   New ambient streams use the selected session by default. Switching stops
+   active listening. Start it again to listen in the new session.
 2. **Speak or paste.** Tap to talk uses on-device speech recognition on iPhone
    and iPad. You can attach text for the target to read. For hands-free use,
    open listening controls on the Station. The red bar shows which device is
