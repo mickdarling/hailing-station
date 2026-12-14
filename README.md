@@ -1,76 +1,129 @@
 # Hailing Station
 
-Hailing Station is an audio-first interface between personal Apple devices and applications running on one or more Macs.
+**Talk to a session on your Mac from an iPhone, iPad or Mac.** Ask for a release
+checklist while you’re away from the keyboard. Hear the two things that still
+need work, then open the links and read the details when you have a screen handy.
 
-The iPhone or iPad owns capture, playback, routing, replay, and attention management. Mac hosts own application-specific processing. Speech is the primary path; transcripts, text, images, and other media can travel beside it.
+Hailing Station is a personal, audio-first engineering project built with SwiftUI
+and licensed under [AGPLv3 or later](LICENSE). You’ll need a Mac, Xcode and a
+target you control. Expect to configure the host, speech tools and network
+yourself. There’s no turnkey App Store setup.
 
-## Why it exists
+<p align="center">
+  <img src="docs/images/station-iphone.png" width="28%" alt="iPhone Station in dark mode with speaker-labelled turns and listening and privacy controls">
+  &nbsp;
+  <img src="docs/images/station-ipad.png" width="58%" alt="Detail of the iPad Station in light mode with a session sidebar and a formatted release checklist with a link">
+</p>
 
-Remote tools normally bring their own mobile client, audio behavior, and interaction model. Hailing Station provides a small, application-independent boundary instead:
+*iPhone Station and a detail of the iPad conversation. Both use simulator fixtures.
+No microphone, connected host or live conversation was used.*
 
-- connect an iPhone or iPad to one or more Mac hosts;
-- select any target exposed by a host adapter;
-- capture from the active or selected microphone;
-- receive and manage concurrent spoken responses without sources talking over one another;
-- pause, mute, replay, and inspect the transcript of each response; and
-- survive ordinary audio-route and network changes.
+## One conversation, two ways to answer
 
-AI tools are useful targets, but they are not the definition of the project. The transport and interface are intended to work with any application or service that can implement an adapter.
+1. **Choose a destination.** Pick a Mac and an allowed target. Open Sessions to
+   return to the current conversation or confirm a switch to another session.
+   New ambient streams use the selected session by default. Switching stops
+   active listening. Start it again to listen in the new session.
+2. **Speak or paste.** Tap to talk uses on-device speech recognition on iPhone
+   and iPad. You can attach text for the target to read. For hands-free use,
+   open listening controls on the Station. The red bar shows which device is
+   listening, with a privacy control beside it.
+3. **Hear the short answer.** An ambient request can get a quick acknowledgement
+   clip while the target works. The spoken answer follows in audio chunks.
+   You can mute or replay it. With dismissal enabled, you can also interrupt
+   playback by voice.
+4. **Read the rest.** The conversation shows who spoke and which session replied.
+   Reply cards break Markdown into paragraphs, lists, code and tables. Tap web
+   links or copy the details without having them read aloud.
 
-## Status
+### What the target sends back
 
-Hailing Station is experimental and under active development. The current code establishes the shared protocol, host-daemon boundaries, security controls, audio routing probes, and an iOS/iPadOS transcription surface. It is not ready for unattended or security-sensitive deployment.
-
-The first supported environment is:
-
-- iOS and iPadOS terminals;
-- macOS hosts;
-- direct connections over a private network for personal testing (the current listener does not authenticate terminals or provide TLS; both are required before broader use); and
-- tmux as the first host adapter.
-
-Windows, Linux, Android, and browser terminals are outside the initial scope.
-
-## How work is managed
-
-[GitHub Issues](https://github.com/mickdarling/hailing-station/issues) are the project's source of truth for feature and process management. They serve the same role as tickets, stories, bugs, spikes, and decision records in systems such as Jira, without requiring ritualized wording such as “As a user…” or “As a developer…”.
-
-A useful issue states the intent and boundaries of the work, adds testable acceptance criteria, and records dependencies or evidence when those matter. Pull requests link the issue they advance and say accurately whether they close the whole issue or only deliver one part of it. Small implementation details may stay in a pull request, but planned behavior and follow-up work belong in issues so they remain visible after the pull request is merged.
-
-## Build and verify
-
-Requirements include a current Xcode toolchain, Swift 6, and XcodeGen for generating the application project.
+For an ambient request in an authorized tmux session without a reply bridge,
+the Mac appends a [reply block](docs/rightyo-input.md#the-reply-block) to the
+prompt. Set `reply_uuid` to the UUID that `haild` supplies after `--request`
+in that block. RightyO’s `request_id` serves a different purpose. With a
+renderer configured, the demo session can send both outputs in one call.
 
 ```sh
-swift test
-scripts/verify.sh all
-xcodegen generate
+haild reply tmux:demo --request "$reply_uuid" \
+  --say 'Two checks are left before release.' \
+  --metadata 'Check speaker routing and reconnect after a call. [Release notes](https://example.com/notes)'
 ```
 
-Generated Xcode projects, signing material, local configuration, recordings, captures, and build products are intentionally excluded from version control.
+`--say` feeds the speech renderer. With local Voicebox and a version of
+`vbsay` that supports `VBSAY_STDOUT`, the Mac streams audio as it is synthesized.
+With a file-only renderer, it sends audio after rendering finishes.
+`--metadata` carries screen-only Markdown. `--request` binds the answer to the
+device that asked.
 
-Physical-device signing, installation, audio-route checks, and privacy-safe diagnostics are covered by the [iPhone and iPad device-testing runbook](docs/device-testing.md).
-Remote beta installation and guarded App Store Connect upload are covered by the [TestFlight delivery runbook](docs/testflight.md).
-The first one-Mac physical proof is summarized in the [single-device vertical-slice test record](docs/vertical-slice-test-record.md).
-The current adaptive layout and sanitized interaction record are documented in the [mobile interface notes](docs/mobile-interface.md).
-The proposed Mac-owned tool configuration and client capability flow are described in the [host bootstrap design](docs/host-bootstrap.md).
-The proposed provider-neutral capture, session-event, and speech pipeline is described in the [host-owned session I/O design](docs/host-owned-session-pipeline.md); it distinguishes current behavior from the target architecture.
+[Reply routing](docs/correlated-reply-cli.md) · [Speech renderer](docs/owned-reply-renderer.md)
 
-## Naming
+## What runs on the Mac
 
-**Hailing Station** is the project and application. **Haili** is the default persona presented by the interface; persona names and behavior are intended to be configurable and are not part of the transport protocol.
+The `haild` daemon lists permitted targets and routes input through adapters.
+**tmux** is the default. **Herdr** is opt-in with `HAIL_HERDR=1`. Ordinary
+terminal output doesn’t automatically become a spoken reply. A target needs
+to publish one, directly or through a configured reply bridge.
 
-The Swift package and module names currently retain the shorter `Hail` prefix. They are implementation identifiers, not a separate product.
+For ambient listening, the Mac streams incoming audio to
+[RightyO](https://github.com/mickdarling/rightyo). It transcribes speech,
+separates speakers and decides which turns address the assistant. The host
+routes accepted requests to the selected session. With local speech backends,
+audio processing stays on the Mac after capture. Hosted Jev decisions use
+bounded transcript context and require opt-in. Check the speech backend
+configuration too, since hosted speech services receive audio.
+[Ambient input and controls](docs/rightyo-input.md)
 
-## Security and privacy
+**Still in development.** The [Codex app-server adapter](docs/codex-app-server-adapter.md)
+has no live registration. Meeting Mode and
+[turn-aware reply start](docs/design/1457-turn-aware-reply-start.md) are work
+in progress. The current client does not promise to wait for a speaker to
+finish before every reply.
 
-Hailing Station can deliver text to applications on a Mac, so a compromised terminal or connection can have the same impact as typing into those applications locally. Treat every remote-delivery path as privileged.
+## Privacy and trust
 
-The public repository intentionally contains no device identifiers, private network addresses, signing identities, captured audio, transcripts, credentials, or deployment configuration. See [SECURITY.md](SECURITY.md) for reporting instructions and [docs/security.md](docs/security.md) for the public security boundary.
+**Use an isolated, trusted test network.** The personal-terminal WebSocket has
+no TLS or peer authentication. Anyone who can reach it can attempt to send
+input to your Mac. Keep it off the public internet. For remote testing, put
+the listener behind an authenticated, encrypted private connection and
+[bind it to loopback](docs/host-operations.md).
+The local reply socket relies on filesystem ownership and a private directory.
+See the [security boundary](docs/security.md).
 
-## License
+- **Privacy Mode** cuts off ambient transcript and request delivery. Wait for
+  confirmation from the Mac. Local processing can still check for a voice
+  exit. Stop listening to end ambient capture. Muting a reply only changes
+  playback.
+- **Target policy** limits where input can go. The tmux adapter keeps
+  [pasted text](docs/pasted-content.md) separate from the spoken instruction
+  and refuses framed pastes into raw shells. Treat input to any allowed
+  application as privileged.
+- **Audit history** uses [`AuditChain`](Sources/HailDaemonKit/Audit/AuditChain.swift)
+  to link records with SHA-256 under the `hail/audit/1` tag.
+  `haild audit verify` checks the sequence and hashes for tampering.
+  `haild audit tail` shows recent events.
 
-Copyright (C) 2026 Mick Darling. The public project is licensed under the [GNU Affero General Public License](LICENSE), version 3 or (at your option) any later version (`AGPL-3.0-or-later`). There is no warranty.
+## Build from source
 
-Alternative commercial licensing may be made available by the copyright holder. The commercial option permits distributions that cannot or do not wish to comply with the AGPL; it does not change the availability of this public source tree.
+Use a Mac with full Xcode, Swift 6 and XcodeGen. The deployment targets are
+iOS and iPadOS 18+ and macOS 15+. The [Brewfile](Brewfile) lists development
+tools. SwiftPM fetches a [pinned audio framework](docs/aec3-package.md).
 
-External code contributions are not yet being accepted because the contributor agreement needed to preserve dual licensing has not been finalized. Bug reports, design discussion, and reproducible test reports are welcome.
+```sh
+swift build --product haild
+xcodegen generate
+open HailingStation.xcodeproj
+```
+
+Choose the `Hail-iOS` scheme for iPhone or iPad, or `Hail-macOS` for the native
+Mac app. Configure a test target on the host before trying a round trip.
+Run `scripts/verify.sh all` for the package and tooling checks.
+
+[Host setup](docs/host-operations.md) · [Testing on devices](docs/device-testing.md) ·
+[Voice routing](docs/voice-routing.md) · [Reporting security issues](SECURITY.md)
+
+## License and contributions
+
+[AGPL-3.0-or-later](LICENSE), without warranty. Separate commercial licensing
+may be available. [Bug reports and design discussion](CONTRIBUTING.md) are
+welcome. External code contributions are currently closed.
