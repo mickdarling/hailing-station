@@ -28,7 +28,7 @@ No microphone, connected host or live conversation was used.*
    open listening controls on the Station. The red bar shows which device is
    listening, with a privacy control beside it.
 3. **Hear the short answer.** An ambient request can get a quick acknowledgement
-   clip while the target works. The spoken answer follows as streaming audio.
+   clip while the target works. The spoken answer follows in audio chunks.
    You can mute or replay it. With dismissal enabled, you can also interrupt
    playback by voice.
 4. **Read the rest.** The conversation shows who spoke and which session replied.
@@ -49,9 +49,11 @@ haild reply tmux:demo --request "$reply_uuid" \
   --metadata 'Check speaker routing and reconnect after a call. [Release notes](https://example.com/notes)'
 ```
 
-`--say` feeds the speech renderer. With local Voicebox configured through
-`vbsay`, the Mac streams audio as it is synthesized. `--metadata` carries
-screen-only Markdown. `--request` binds the answer to the device that asked.
+`--say` feeds the speech renderer. With local Voicebox and a version of
+`vbsay` that supports `VBSAY_STDOUT`, the Mac streams audio as it is synthesized.
+With a file-only renderer, it sends audio after rendering finishes.
+`--metadata` carries screen-only Markdown. `--request` binds the answer to the
+device that asked.
 
 [Reply routing](docs/correlated-reply-cli.md) · [Speech renderer](docs/owned-reply-renderer.md)
 
