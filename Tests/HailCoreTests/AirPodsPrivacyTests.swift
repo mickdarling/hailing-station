@@ -46,19 +46,18 @@ import Testing
         #expect(try await commands(rig.socket) == [true])
     }
 
-    private func useSession(_ session: ManagedAudioSession, in rig: AmbientReconnectRig) {
+    private func installController(in rig: AmbientReconnectRig, session: ManagedAudioSession? = nil,
+                                   beforeEncode: (@Sendable () async -> Void)? = nil) {
         rig.controller = AmbientListeningController(
             notificationCenter: rig.center, requestPermission: { true },
             makeStreamer: { [capture = rig.capture] send in
-                try await session.activate()
-                return AmbientAudioStreamer(capture: capture, send: send)
+                try await session?.activate()
+                return AmbientAudioStreamer(capture: capture, maxBacklogChunks: 10, makeStreamID: { UUID() },
+                                            beforeEncode: beforeEncode, send: send)
             }, releaseSession: { [weak rig] in
-                await session.deactivate()
+                await session?.deactivate()
                 rig?.released += 1
-            }, send: { [weak store = rig.store] audio, binding in
-                guard let store else { throw HostConnectionFailure.notReady }
-                try await store.sendAudio(audio, to: binding)
-            })
+            }, send: { [weak store = rig.store] in try await store?.sendAudio($0, to: $1) })
     }
 
     @Test func stationOffDoesNotRequireAnInputAndListeningRetriesSeparately() async throws {
@@ -66,7 +65,7 @@ import Testing
         let backend = FakeAudioSessionBackend(inputs: [.builtIn])
         let session = ManagedAudioSession(backend: backend, preferences: .init(allowsBluetoothHFP: false),
                                           preferenceStore: VolatileAudioInputPreferenceStore())
-        useSession(session, in: rig)
+        installController(in: rig, session: session)
         try await rig.start()
         let binding = try rig.currentBinding()
         try await rig.confirmInitialPrivacy()
@@ -164,6 +163,36 @@ import Testing
         #expect(try await commands(rig.socket).isEmpty)
         try await rig.store.setPrivacy(on: false, host: binding.hostID)
         #expect(try await commands(rig.socket) == [false])
+        await rig.close()
+    }
+}
+
+extension AirPodsPrivacyTests {
+    @Test(arguments: [false, true])
+    func lateVoiceEntryRevokesOnlyPrivateDrains(voiceEntry: Bool) async throws {
+        let rig = try AmbientReconnectRig()
+        let encoder = SleepGate()
+        installController(in: rig, beforeEncode: { try? await encoder.sleep(.zero) })
+        try await rig.start()
+        let host = rig.endpoint.id
+        try rig.capture.yield(sineBuffer(frames: 14_400))
+        try await waitUntil { await encoder.isWaiting() }
+        rig.center.post(name: AVAudioEngineCapture.endedBySystem, object: nil,
+                        userInfo: [AVAudioEngineCapture.endedReasonKey: "capture_ended"])
+        try await waitUntil { @MainActor in !rig.controller.isOn && rig.capture.stopCount > 0 }
+        #expect(!rig.store.showsPrivacySwitch(host, listening: false))
+        if voiceEntry {
+            try await rig.socket.push(.duckMode(on: true, reason: "voice"))
+            try await waitUntil { @MainActor in rig.store.showsPrivacySwitch(host, listening: false) }
+            try await rig.store.setPrivacy(on: false, host: host)
+            try await rig.socket.push(.duckMode(on: false, reason: "device"))
+            try await waitUntil { @MainActor in rig.store.privacySwitch(host).shown == .confirmedNotPrivate }
+        }
+        #expect(rig.released == 0)
+        await encoder.fire()
+        try await waitUntil { @MainActor in rig.released == 1 }
+        #expect(try await audioFrames(rig.socket).isEmpty == voiceEntry)
+        #expect(try await commands(rig.socket) == (voiceEntry ? [false] : []))
         await rig.close()
     }
 }
