@@ -33,8 +33,8 @@ public struct PrivacySwitchStatus: Equatable, Sendable {
     public enum Shown: Equatable, Sendable {
         /// The host confirmed privacy on, on this live connection.
         case confirmedPrivate
-        /// The host confirmed privacy on, then stopped listening on this connection because no child can keep privacy
-        /// (Jarvis). Not recording is the host's confirmed fact; the switch stays usable to turn privacy off.
+        /// Privacy is confirmed on this connection, but the host or local capture stopped listening.
+        /// The switch stays usable to turn privacy off without starting the microphone.
         case privateListeningUnavailable
         /// The host confirmed privacy off, on this live connection.
         case confirmedNotPrivate
@@ -50,8 +50,8 @@ public struct PrivacySwitchStatus: Equatable, Sendable {
     public var isPrivate: Bool { shown == .confirmedPrivate || shown == .privateListeningUnavailable }
 
     /// `ready`: the host's connection is ready now. `duck`: the host's last `duck_mode` on this connection, if any.
-    /// `requested`: a tap still waiting for its notice, if any. `listeningStopped`: the host ended the stream after
-    /// that notice and this device is no longer listening.
+    /// `requested`: a tap still waiting for its notice, if any. `listeningStopped`: the stream ended on this
+    /// connection and this device is no longer listening.
     public init(ready: Bool, duck: DuckModeStatus?, requested: PrivacyRequest?, listeningStopped: Bool = false,
                 now: Date = Date()) {
         pending = ready && requested.map { now < $0.at.addingTimeInterval(Self.pendingTimeout) } == true
@@ -81,8 +81,8 @@ public struct PrivacySwitchStatus: Equatable, Sendable {
         switch shown {
         case .confirmedPrivate: return "The Mac confirmed privacy. It is only listening for its name."
         case .privateListeningUnavailable:
-            return "The Mac confirmed privacy and stopped listening: it can't listen privately right now. "
-                + "Nothing is recorded from this device. Turn privacy off to listen again."
+            return "The Mac confirmed privacy. Ambient listening has stopped on this device. "
+                + "Turn privacy off, then start listening when you’re ready."
         case .confirmedNotPrivate: return "The Mac is recording and sending requests."
         case .unconfirmed: return "The Mac has not confirmed privacy."
         }

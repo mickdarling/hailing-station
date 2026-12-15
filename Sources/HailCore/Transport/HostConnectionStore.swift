@@ -96,6 +96,9 @@ public final class HostConnectionStore {
     /// Each host's privacy switch state on this side (#735 S-6): a tap waiting for its notice, and whether the host
     /// stopped listening after confirming privacy. Reset when a notice settles privacy; dropped with `duckMode`.
     public private(set) var privacyLocal: [HostEndpoint.Identifier: PrivacySwitchLocal] = [:]
+    /// A terminal local stop can precede the host's privacy confirmation (#1596). Keep it separate from
+    /// switch requests and host refusals, which a notice or the last draining audio send can clear.
+    private var stoppedCaptureGenerations: [HostEndpoint.Identifier: UUID] = [:]
     /// This device's current input route kind for `ambient_input` (rightyo#164); replaceable in tests.
     @ObservationIgnored var inputRoute: @MainActor () async -> String? = { HostConnectionStore.currentInputRoute() }
 
@@ -742,6 +745,7 @@ extension HostConnectionStore {
         snapshotMediaDeadlines[id] = nil
         mediaDeadlines[id] = nil
         (reportedMediaMode[id], reportedDuckMode[id], privacyLocal[id]) = (nil, nil, nil)
+        stoppedCaptureGenerations[id] = nil
         snapshotPrivacyHosts.remove(id)
         snapshotPrivacyAwaitingNotice.remove(id)
     }
@@ -774,6 +778,24 @@ extension HostConnectionStore {
         privacyLocal[binding.hostID, default: PrivacySwitchLocal()].listeningStopped = true
     }
 
+    fileprivate func noteCapture(_ binding: AmbientAudioBinding, stopped: Bool) {
+        guard let snapshot = snapshots[binding.hostID], snapshot.state == .ready,
+              snapshot.connectionGeneration == binding.connectionGeneration else { return }
+        stoppedCaptureGenerations[binding.hostID] = stopped ? binding.connectionGeneration : nil
+    }
+
+    private func localCaptureStopped(_ host: HostEndpoint.Identifier) -> Bool {
+        guard let generation = stoppedCaptureGenerations[host], !snapshotPrivacyHosts.contains(host) else {
+            return false
+        }
+        return snapshots[host]?.connectionGeneration == generation
+    }
+
+    /// A listening retry isn't consent to leave privacy. The last live on still applies during an off request.
+    fileprivate func requiresPrivacyExit(_ host: HostEndpoint.Identifier) -> Bool {
+        localCaptureStopped(host) && (duckMode[host]?.isOn() == true || privacySwitch(host).pending)
+    }
+
     /// Whether the station offers the switch for `id`: a ready host that advertised `set_privacy`. An older host never.
     public func canSetPrivacy(_ id: HostEndpoint.Identifier) -> Bool {
         guard let snapshot = snapshots[id], snapshot.state == .ready else { return false }
@@ -781,10 +803,12 @@ extension HostConnectionStore {
     }
 
     /// Whether the station card shows the switch: while this device is listening, on a host that takes it; and, the
-    /// one exception (Jarvis), while privacy is confirmed on but the host stopped listening, so it can be turned off.
+    /// one exception (Jarvis), after either end stopped listening with privacy on. Keep the disabled switch
+    /// mounted during an off request so the timeout can offer a retry without needing a route change.
     public func showsPrivacySwitch(_ id: HostEndpoint.Identifier, listening: Bool, now: Date = Date()) -> Bool {
         guard canSetPrivacy(id) else { return false }
-        return listening || privacySwitch(id, listening: false, now: now).shown == .privateListeningUnavailable
+        let stopped = privacyLocal[id]?.listeningStopped == true || localCaptureStopped(id)
+        return listening || (stopped && duckMode[id]?.isOn(now: now) == true)
     }
 
     /// What the switch shows for `id` at `now`: private only once the host's notice confirmed it on a live connection.
@@ -792,8 +816,9 @@ extension HostConnectionStore {
                               now: Date = Date()) -> PrivacySwitchStatus {
         let local = privacyLocal[id]
         let duck = snapshotPrivacyAwaitingNotice.contains(id) ? nil : duckMode[id]
+        let stopped = local?.listeningStopped == true || localCaptureStopped(id)
         return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duck, requested: local?.request,
-                                   listeningStopped: !listening && local?.listeningStopped == true, now: now)
+                                   listeningStopped: !listening && stopped, now: now)
     }
 
     /// Asks host `id` to turn privacy on or off for this device's stream. The switch waits (not private) until the
@@ -1173,7 +1198,7 @@ public final class AmbientListeningController {
     }
 
     public func turnOn(for binding: AmbientAudioBinding) async {
-        guard !isOn, scene == .active else { return }
+        guard !isOn, scene == .active, reconnect.store?.requiresPrivacyExit(binding.hostID) != true else { return }
         reconnect.ownerStarted()
         let current = UUID()
         session = current
@@ -1231,7 +1256,10 @@ extension AmbientListeningController {
                           stop: .legacy(.leftForeground))
                 return false
             }
+            // Permission and session activation suspend. A late private notice must still win before the tap opens.
+            if reconnect.store?.requiresPrivacyExit(binding.hostID) == true { throw PrivacyExitRequired() }
             try streamer.start()
+            reconnect.store?.noteCapture(binding, stopped: false)
             didStartStreaming(streamer, session: current)
             return true
         } catch {
@@ -1242,6 +1270,10 @@ extension AmbientListeningController {
             }
             return false
         }
+    }
+
+    private struct PrivacyExitRequired: LocalizedError {
+        var errorDescription: String? { "Turn privacy off before starting ambient listening." }
     }
 
     private func didStartStreaming(_ streamer: AmbientAudioStreamer, session current: UUID) {
@@ -1275,6 +1307,11 @@ extension AmbientListeningController {
         pendingStart = false
         awaitingPermission = false
         stopReason = reason
+        if let binding, let store = reconnect.store {
+            store.noteCapture(binding, stopped: true)
+            // Normal teardown drains the encoder. Never let private tail audio follow the owner's off.
+            if store.requiresPrivacyExit(binding.hostID) { streamer?.discardCapture() }
+        }
         binding = nil
         recoveryWait?.cancel()
         recoveryWait = nil
