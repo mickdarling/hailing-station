@@ -96,6 +96,11 @@ public final class HostConnectionStore {
     /// Each host's privacy switch state on this side (#735 S-6): a tap waiting for its notice, and whether the host
     /// stopped listening after confirming privacy. Reset when a notice settles privacy; dropped with `duckMode`.
     public private(set) var privacyLocal: [HostEndpoint.Identifier: PrivacySwitchLocal] = [:]
+    /// A terminal local stop can precede the host's privacy confirmation (#1596). Keep it separate from
+    /// switch requests and host refusals, which a notice or the last draining audio send can clear.
+    private var stoppedCaptureGenerations: [HostEndpoint.Identifier: UUID] = [:]
+    @ObservationIgnored
+    private var drainingCaptures: [ObjectIdentifier: (AmbientAudioBinding, AmbientAudioStreamer)] = [:]
     /// This device's current input route kind for `ambient_input` (rightyo#164); replaceable in tests.
     @ObservationIgnored var inputRoute: @MainActor () async -> String? = { HostConnectionStore.currentInputRoute() }
 
@@ -612,7 +617,10 @@ extension HostConnectionStore {
             if privacyLocal[host]?.request?.on == false { privacyLocal[host]?.request = nil }
             return
         }
-        if status.on { revokeProactiveSpeech(host) }
+        if status.on {
+            revokeProactiveSpeech(host)
+            discardDrainingAudio(on: host)
+        }
         snapshotPrivacyHosts.remove(host)
         snapshotPrivacyAwaitingNotice.remove(host)
         reportedDuckMode[host] = status
@@ -742,6 +750,7 @@ extension HostConnectionStore {
         snapshotMediaDeadlines[id] = nil
         mediaDeadlines[id] = nil
         (reportedMediaMode[id], reportedDuckMode[id], privacyLocal[id]) = (nil, nil, nil)
+        stoppedCaptureGenerations[id] = nil
         snapshotPrivacyHosts.remove(id)
         snapshotPrivacyAwaitingNotice.remove(id)
     }
@@ -774,6 +783,42 @@ extension HostConnectionStore {
         privacyLocal[binding.hostID, default: PrivacySwitchLocal()].listeningStopped = true
     }
 
+    /// A voice entry can arrive while a retired stream is still flushing. Revoke every such stream on
+    /// this connection before offering Off, without stopping a newer run on the same microphone.
+    private func discardDrainingAudio(on host: HostEndpoint.Identifier) {
+        let generation = snapshots[host]?.connectionGeneration
+        for (binding, streamer) in drainingCaptures.values
+        where binding.hostID == host && binding.connectionGeneration == generation {
+            streamer.suspendTransport()
+        }
+    }
+
+    fileprivate func drain(_ streamer: AmbientAudioStreamer, on binding: AmbientAudioBinding) async {
+        let key = ObjectIdentifier(streamer)
+        drainingCaptures[key] = (binding, streamer)
+        defer { drainingCaptures[key] = nil }
+        if requiresPrivacyExit(binding.hostID) { streamer.suspendTransport() }
+        await streamer.stop()
+    }
+
+    fileprivate func noteCapture(_ binding: AmbientAudioBinding, stopped: Bool) {
+        guard let snapshot = snapshots[binding.hostID], snapshot.state == .ready,
+              snapshot.connectionGeneration == binding.connectionGeneration else { return }
+        stoppedCaptureGenerations[binding.hostID] = stopped ? binding.connectionGeneration : nil
+    }
+
+    private func localCaptureStopped(_ host: HostEndpoint.Identifier) -> Bool {
+        guard let generation = stoppedCaptureGenerations[host], !snapshotPrivacyHosts.contains(host) else {
+            return false
+        }
+        return snapshots[host]?.connectionGeneration == generation
+    }
+
+    /// A listening retry isn't consent to leave privacy. The last live on still applies during an off request.
+    fileprivate func requiresPrivacyExit(_ host: HostEndpoint.Identifier) -> Bool {
+        localCaptureStopped(host) && (duckMode[host]?.isOn() == true || privacySwitch(host).pending)
+    }
+
     /// Whether the station offers the switch for `id`: a ready host that advertised `set_privacy`. An older host never.
     public func canSetPrivacy(_ id: HostEndpoint.Identifier) -> Bool {
         guard let snapshot = snapshots[id], snapshot.state == .ready else { return false }
@@ -781,10 +826,12 @@ extension HostConnectionStore {
     }
 
     /// Whether the station card shows the switch: while this device is listening, on a host that takes it; and, the
-    /// one exception (Jarvis), while privacy is confirmed on but the host stopped listening, so it can be turned off.
+    /// one exception (Jarvis), after either end stopped listening with privacy on. Keep the disabled switch
+    /// mounted during an off request so the timeout can offer a retry without needing a route change.
     public func showsPrivacySwitch(_ id: HostEndpoint.Identifier, listening: Bool, now: Date = Date()) -> Bool {
         guard canSetPrivacy(id) else { return false }
-        return listening || privacySwitch(id, listening: false, now: now).shown == .privateListeningUnavailable
+        let stopped = privacyLocal[id]?.listeningStopped == true || localCaptureStopped(id)
+        return listening || (stopped && duckMode[id]?.isOn(now: now) == true)
     }
 
     /// What the switch shows for `id` at `now`: private only once the host's notice confirmed it on a live connection.
@@ -792,14 +839,18 @@ extension HostConnectionStore {
                               now: Date = Date()) -> PrivacySwitchStatus {
         let local = privacyLocal[id]
         let duck = snapshotPrivacyAwaitingNotice.contains(id) ? nil : duckMode[id]
+        let stopped = local?.listeningStopped == true || localCaptureStopped(id)
         return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duck, requested: local?.request,
-                                   listeningStopped: !listening && local?.listeningStopped == true, now: now)
+                                   listeningStopped: !listening && stopped, now: now)
     }
 
     /// Asks host `id` to turn privacy on or off for this device's stream. The switch waits (not private) until the
     /// host's `duck_mode` notice arrives; the tap itself never changes the state shown.
     public func setPrivacy(on: Bool, host id: HostEndpoint.Identifier) async throws {
-        if on { revokeProactiveSpeech(id) }
+        if on {
+            revokeProactiveSpeech(id)
+            discardDrainingAudio(on: id)
+        }
         // A healthy switch request becomes pre-drop state only when THIS host confirms it. It is not a veto
         // yet; drop() blocks an unsettled request. Gap taps and failed sends latch until an owner start.
         if snapshots[id]?.state != .ready || ambientController?.reconnect.isPending == true
@@ -1173,7 +1224,7 @@ public final class AmbientListeningController {
     }
 
     public func turnOn(for binding: AmbientAudioBinding) async {
-        guard !isOn, scene == .active else { return }
+        guard !isOn, scene == .active, reconnect.store?.requiresPrivacyExit(binding.hostID) != true else { return }
         reconnect.ownerStarted()
         let current = UUID()
         session = current
@@ -1231,7 +1282,10 @@ extension AmbientListeningController {
                           stop: .legacy(.leftForeground))
                 return false
             }
+            // Permission and session activation suspend. A late private notice must still win before the tap opens.
+            if reconnect.store?.requiresPrivacyExit(binding.hostID) == true { throw PrivacyExitRequired() }
             try streamer.start()
+            reconnect.store?.noteCapture(binding, stopped: false)
             didStartStreaming(streamer, session: current)
             return true
         } catch {
@@ -1242,6 +1296,10 @@ extension AmbientListeningController {
             }
             return false
         }
+    }
+
+    private struct PrivacyExitRequired: LocalizedError {
+        var errorDescription: String? { "Turn privacy off before starting ambient listening." }
     }
 
     private func didStartStreaming(_ streamer: AmbientAudioStreamer, session current: UUID) {
@@ -1255,8 +1313,13 @@ extension AmbientListeningController {
     }
 
     private func end(_ current: UUID, reason: String?, cause: String, code: String? = nil, stop: StopReason) async {
+        let retiringBinding = binding
         guard let streamer = retire(current, reason: reason, cause: cause, code: code, stop: stop) else { return }
-        await streamer.stop()
+        if let retiringBinding, let store = reconnect.store {
+            await store.drain(streamer, on: retiringBinding)
+        } else {
+            await streamer.stop()
+        }
         await release(current)
     }
 
@@ -1275,6 +1338,7 @@ extension AmbientListeningController {
         pendingStart = false
         awaitingPermission = false
         stopReason = reason
+        if let binding { reconnect.store?.noteCapture(binding, stopped: true) }
         binding = nil
         recoveryWait?.cancel()
         recoveryWait = nil
