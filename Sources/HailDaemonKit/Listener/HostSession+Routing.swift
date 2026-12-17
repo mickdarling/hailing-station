@@ -111,7 +111,7 @@ extension HostSession {
         }
         switch await gate.admission(
             audio, frameTarget: target, selection: selection, connection: connectionID, device: peerDeviceKind,
-            policyGeneration: policyGeneration, binding: binding
+            policyGeneration: policyGeneration, binding: binding, deviceID: peerDeviceID
         ) {
         case .admitted:
             if opening { ambientPolicyStream = audio.streamID }

@@ -305,6 +305,14 @@ The wire carries two things for this, and each names a device only by its class 
   means the start was asked for. A host never lets a resume start take listening over: while another device holds
   the stream, the start is refused with that device's `ambient moved to <class>`. The restarting device then shows
   the move, as if it had been taken over directly. With nobody listening, a resume start opens normally.
+- A resume from another connection with the same non-nil install UUID, device class and target gets
+  `not_allowed` with `ambient stopped: reconnect overlap` (#1600). Both connections may still be live.
+  The claim only changes the refusal. The current speaker keeps the stream until it ends. The retry
+  still opens a fresh stream and must pass every admission check. Another installation or an unknown
+  one still gets the final moved notice.
+- After the 30-second idle timeout, a continuation of that stream from its original connection gets
+  `not_allowed` with `ambient stopped: stream idle` while the gate remembers the ended ID. Sequence
+  zero cannot reopen an ended stream. Both hints use the existing transient refusal vocabulary.
 
 ### The host's launch (#735 S-7a0)
 

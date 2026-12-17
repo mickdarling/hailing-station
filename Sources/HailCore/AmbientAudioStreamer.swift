@@ -144,7 +144,8 @@ struct AmbientAudioEncoder {
 }
 
 /// Serial sender with a bounded backlog. When more than `maxPending` segments wait behind a slow socket, the
-/// oldest is dropped so latency stays bounded; sequence numbers keep the gap visible to the host.
+/// oldest interior audio is dropped. The opener carries the stream identity and sole resume flag. Losing
+/// it would turn a harmless sequence gap into a terminal local sequence error before the host saw the start.
 actor AmbientAudioSendQueue {
     typealias Send = @Sendable (AudioPayload) async throws -> Void
     typealias FailureHandler = @Sendable (AmbientAudioSendQueue, any Error) async -> Void
@@ -180,12 +181,21 @@ actor AmbientAudioSendQueue {
 
     @discardableResult
     func enqueue(_ payload: AudioPayload) -> Bool {
-        guard failure == nil else { return false }
+        enqueue([payload])
+    }
+
+    /// One conversion can produce several chunks. Admit the batch in order on one actor hop.
+    @discardableResult
+    func enqueue(_ payloads: [AudioPayload]) -> Bool {
+        guard !payloads.isEmpty, failure == nil else { return false }
         let previousDrops = droppedCount
-        pending.append(payload)
-        while pending.count > maxPending, let oldest = pending.first, !oldest.isFinal {
-            pending.removeFirst()
-            droppedCount += 1
+        for payload in payloads {
+            pending.append(payload)
+            if pending.count > maxPending,
+               let index = pending.firstIndex(where: { $0.sequence != 0 && !$0.isFinal }) {
+                pending.remove(at: index)
+                droppedCount += 1
+            }
         }
         if !draining {
             draining = true
@@ -403,7 +413,7 @@ public final class AmbientAudioStreamer {
                                                     admission: admission)
         pump = Task.detached { [weak self] in
             await Self.pump(bounded, encoder: encoder, queue: queue, preparation: preparation) { [weak self] in
-                await self?.renew($0, failure: $1, run: current)
+                await self?.renew($0, failure: $1, epoch: $2, run: current)
             }
             await self?.stopCapture(ifRun: current, finished: true)
         }
@@ -421,10 +431,14 @@ public final class AmbientAudioStreamer {
 
     /// A fresh encoder and queue under a new stream identity, or nil (capture stopped) when recovery declines.
     private func renew(
-        _ failed: AmbientAudioSendQueue, failure: any Error, run current: UUID
+        _ failed: AmbientAudioSendQueue, failure: any Error, epoch: UInt64, run current: UUID
     ) async -> sending (AmbientAudioEncoder, AmbientAudioSendQueue)? {
-        guard run == current, let task = decide(failed, failure: failure), await task.value,
-              run == current, pump != nil, failed === queue else {
+        guard run == current, admission.accepts(epoch) else { return nil }
+        let retry = await decide(failed, failure: failure)?.value
+        // The transport can retire this buffer during the decision. Only a new, admitted buffer can
+        // consume the next resume, and an obsolete failure must not stop the retained microphone.
+        guard admission.accepts(epoch) else { return nil }
+        guard retry == true, run == current, pump != nil, failed === queue else {
             stopCapture(ifRun: current)
             return nil
         }
@@ -475,7 +489,7 @@ extension AmbientAudioStreamer {
     private nonisolated static func pump(
         _ buffers: AmbientCaptureBacklog, encoder initial: AmbientAudioEncoder,
         queue initialQueue: AmbientAudioSendQueue, preparation: AmbientCapturePreparation,
-        renew: @Sendable (AmbientAudioSendQueue, any Error) async -> sending
+        renew: @Sendable (AmbientAudioSendQueue, any Error, UInt64) async -> sending
             (AmbientAudioEncoder, AmbientAudioSendQueue)?
     ) async {
         var encoder = initial
@@ -486,14 +500,13 @@ extension AmbientAudioStreamer {
         #endif
         while let buffer = await buffers.next() {
             guard await preparation.accepts(buffer) else { continue }
-            // A drop between admission and the queue check can report notReady before recovery is armed.
-            // That ordering fails closed by stopping capture; it cannot admit gap PCM or authorize a resume.
             if let failure = await queue.failure {
                 #if os(macOS)
                 buffer.echoSelection?.invalidate()
                 await buffers.retireSelections()
                 #endif
-                guard let renewed = await renew(queue, failure) else {
+                guard let renewed = await renew(queue, failure, buffer.admissionEpoch) else {
+                    if !preparation.admission.accepts(buffer.admissionEpoch) { continue }
                     converted = false
                     break
                 }
@@ -516,7 +529,7 @@ extension AmbientAudioStreamer {
             await preparation.afterEncode?()
         }
         let tail = converted ? ((try? encoder.finish()) ?? encoder.abandon()) : encoder.abandon()
-        for segment in tail { await queue.enqueue(segment) }
+        await queue.enqueue(tail)
         await queue.waitUntilIdle()
     }
 
@@ -524,16 +537,14 @@ extension AmbientAudioStreamer {
         _ segments: [AudioPayload], from buffer: AudioCaptureBuffer, on queue: AmbientAudioSendQueue,
         backlog: AmbientCaptureBacklog
     ) async {
-        for segment in segments {
-            #if os(macOS)
-            if await queue.enqueue(segment) {
-                buffer.echoSelection?.invalidate()
-                await backlog.retireSelections()
-            }
-            #else
-            await queue.enqueue(segment)
-            #endif
+        #if os(macOS)
+        if await queue.enqueue(segments) {
+            buffer.echoSelection?.invalidate()
+            await backlog.retireSelections()
         }
+        #else
+        await queue.enqueue(segments)
+        #endif
     }
 }
 
@@ -546,8 +557,10 @@ extension AmbientAudioStreamer {
     private func sendFailed(_ failed: AmbientAudioSendQueue, failure: any Error, run current: UUID) {
         guard run == current, failed === queue, !admission.isPaused else { return }
         guard let task = decide(failed, failure: failure) else { return stopCapture(ifRun: current) }
+        let epoch = admission.epoch
         Task { @MainActor [weak self] in
-            if !(await task.value) { self?.stopCapture(ifRun: current) }
+            guard !(await task.value), let self, self.admission.accepts(epoch), self.queue === failed else { return }
+            self.stopCapture(ifRun: current)
         }
     }
 

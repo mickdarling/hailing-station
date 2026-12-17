@@ -719,18 +719,6 @@ extension WebSocketListener {
     }
 }
 
-extension AmbientAudioGate {
-    /// Ends `stream` only if it is still the active one and `connection` owns it, and says whether its failure
-    /// is reportable: it was active, or `latest` says no newer stream has started on `connection`. One actor
-    /// hop, and starts are announced from this actor, so a newer stream can neither be ended by a stale failure
-    /// nor start between the two checks.
-    func endForFailure(stream: UUID, connection: UUID, latest: @Sendable (UUID, UUID) -> Bool) -> Bool {
-        guard activeStream == stream else { return latest(stream, connection) }
-        end(connection: connection)
-        return true
-    }
-}
-
 extension HostSession {
     /// A non-closing error on this negotiated session; nil before negotiation or after close.
     func ambientFailureFrame(_ message: String) -> Frame? {
