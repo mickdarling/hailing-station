@@ -40,10 +40,27 @@ authorized input is exactly the line the host sanitises and delivers.
 
 The Codex app-server (`codex-owned`) and tmux adapters support framed paste. For #1535, tmux checks the pane's
 foreground command in the same server-side command as each paste and submitting Enter. It refuses `zsh`, `bash`,
-`sh`, `fish`, `dash`, `ksh`, `mksh`, `csh`, and `tcsh`, including their leading-dash login forms. An authorized
+`sh`, `fish`, `dash`, `ksh`, `mksh`, `csh`, and `tcsh`, including their leading-dash login forms,
+except for the verified wrappers below. An authorized
 tmux target with another foreground command can receive the paste and Enter. A REPL or TUI may evaluate the
 submitted text. The host checks the selected or routed target, the binding, lockdown and the target's tier.
 Adapter kinds such as `tmux-reply` and `diagnostic-reply` remain ineligible for paste.
+
+### Agents launched through a shell (#1603)
+
+On macOS a non-interactive shell may keep the foreground process group when running a command like
+`agy --resume example; exec zsh`. For `zsh`, `bash` and `sh`, haild checks the current shell's arguments for
+a simple foreground invocation and pins its sole direct child (`agy`, `claude`, `claude.exe` or `codex`).
+Background jobs, pipelines, redirections and arbitrary shell scripts do not qualify. The command text alone
+cannot grant access. The adapter never sends those arguments to tmux or writes them to logs.
+
+Before the paste, each Enter and each prompt flush key command, tmux checks the pinned processes' names,
+states, parentage and foreground group and then rechecks the pane PID and reported shell. A missing or stopped
+child, an ambiguous probe or a return to the fallback shell refuses the write. A process can still exit between
+the last check and terminal input. To avoid a fallback shell altogether, launch with `exec agy` (or the other
+agent) and use `tmux set-option -w remain-on-exit on` to keep the pane visible after exit.
+
+### Framing
 
 Every adapter takes one line per Enter, so the paste becomes a single line, block first, spoken request last:
 

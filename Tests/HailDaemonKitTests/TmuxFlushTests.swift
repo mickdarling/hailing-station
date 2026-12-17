@@ -12,8 +12,16 @@ import Testing
     }
 
     @Test func theAgentFormatTestsEveryAgentCommand() {
-        #expect(TmuxAdapter.isAgentFormat == "#{||:#{||:#{==:#{pane_current_command},claude},"
-            + "#{==:#{pane_current_command},claude.exe}},#{==:#{pane_current_command},codex}}")
+        #expect(TmuxAdapter.isAgentFormat == "#{||:#{||:#{||:#{==:#{pane_current_command},claude},"
+            + "#{==:#{pane_current_command},claude.exe}},#{==:#{pane_current_command},codex}},"
+            + "#{==:#{pane_current_command},agy}}")
+    }
+
+    @Test func codexSingleAnglePromptClearsOnlyTheDraft() async throws {
+        let harness = FlushHarness(Self.pane("abc") { $0.prompt = "› " })
+        let result = try await flush(harness)
+        #expect(result.isEmpty && result.clearedCharacters == 3)
+        #expect(harness.pane.keys == ["End", "BSpace", "BSpace", "BSpace"])
     }
 
     @Test func theClearIsEndThenExactlyOneBackspacePerCharacterUnderTheAgentGate() async throws {
