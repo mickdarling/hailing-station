@@ -92,6 +92,40 @@ import Testing
 }
 
 extension AmbientContinuityTests {
+    @Test func overlapHintFollowsOnlyTheRefusedPeersInFlightChunks() async {
+        let gate = ambientGate(sink: sink, clock: clock, endedStreamCapacity: 2)
+        let install = UUID(), peer = UUID(), retry = UUID()
+        let overlap = AmbientAdmission.refused(.notAllowed, "ambient stopped: reconnect overlap")
+        let malformed = AmbientAdmission.refused(.malformed, "ambient stream must be new and start at sequence 0")
+        func send(_ id: UUID, _ sequence: Int, from connection: UUID) async -> AmbientAdmission {
+            var audio = ambientSegment(stream: id, sequence: sequence)
+            audio.isResume = sequence == 0 && connection != holder
+            return await gate.admission(audio, frameTarget: "tmux:a", selection: AmbientSelection(target: "tmux:a"),
+                                        connection: connection, device: "phone", deviceID: install)
+        }
+
+        #expect(await send(stream, 0, from: holder) == .admitted)
+        for sequence in 0...2 {
+            #expect(await send(retry, sequence, from: peer) == overlap)
+        }
+        #expect(await send(retry, 1, from: UUID()) == malformed)
+        #expect(await send(UUID(), 1, from: peer) == malformed)
+        #expect(await gate.activeStream == stream)
+        #expect(await send(stream, 1, from: holder) == .admitted)
+        #expect(sink.endings.isEmpty && sink.segments == [0, 1])
+
+        let middle = UUID(), newest = UUID()
+        #expect(await send(middle, 0, from: peer) == overlap)
+        #expect(await send(newest, 0, from: peer) == overlap)
+        #expect(await send(retry, 3, from: peer) == malformed)
+        #expect(await send(middle, 1, from: peer) == overlap)
+        // Free the gate so its retired-peer guard cannot mask a stale overlap entry.
+        await gate.end(connection: holder)
+        #expect(await send(newest, 1, from: peer) == overlap)
+        await gate.end(connection: peer)
+        #expect(await send(newest, 2, from: peer) == malformed)
+    }
+
     @Test func childFailureAllowsResumeAndContinuationOnTheSameConnection() async {
         let gate = ambientGate(sink: sink, clock: clock)
         #expect(await gate.admit(ambientSegment(stream: stream, sequence: 0), connection: holder) == nil)

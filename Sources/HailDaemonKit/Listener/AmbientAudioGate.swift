@@ -103,8 +103,7 @@ extension AmbientAudioSink {
 /// the rate for `overRateGrace`; any other violation ends it at once. The connection stays open. A recently ended
 /// stream id is never reopened: the last `endedStreamCapacity` ended ids are
 /// kept and the oldest is evicted first (FIFO), so reuse is possible only for an id that ended thousands of
-/// streams ago. A start is charged against the bucket before anything is announced or recorded, so a refused
-/// start leaves no trace and cannot burn identities.
+/// streams ago. A start is charged against the bucket before it is announced or consumes a stream ID.
 ///
 /// Take-over (#366): the most recent device to start a stream holds it. A valid first segment of a new stream from
 /// another connection ends the current stream as `superseded` and opens the new one; the previous owner's further
@@ -191,6 +190,10 @@ public actor AmbientAudioGate {
     /// Evicted with the ended-id ring. No audio is retained.
     private var idleOwners: [UUID: UUID] = [:]
     private var evictNext = 0
+    /// Retry hints for chunks already in flight (#1600). Separate from ended IDs so a refused
+    /// opener can retry at sequence zero without evicting an admitted stream's history.
+    private var overlaps: [(stream: UUID, connection: UUID)] = []
+    private static let overlapRefusal = (ErrorCode.notAllowed, "ambient stopped: reconnect overlap")
     /// Streams ended by a take-over (#366), oldest first: the connection that owned each and the new device class.
     private var moved: [Move] = []
     private var tokens: Double
@@ -221,6 +224,7 @@ extension AmbientAudioGate {
     /// Ends `connection`'s stream, if it owns the active one (peer gone, session closed), and forgets its moves.
     public func end(connection: UUID) {
         moved.removeAll { $0.connection == connection }
+        overlaps.removeAll { $0.connection == connection }
         inputRoutes[connection] = nil
         streamed.remove(connection)
         rememberEnded(connection: connection)
@@ -516,13 +520,15 @@ extension AmbientAudioGate {
     }
 
     /// Opens a stream only after its first segment is validated and paid for. Only then is the current stream,
-    /// this connection's or another's (#366), superseded: a refused start (stale or retried id, rate) announces,
-    /// records and disturbs nothing.
+    /// this connection's or another's (#366), superseded. A refusal never changes the holder.
     private func start(
         _ stream: UUID, audio: AudioPayload, connection: UUID, device: Device, scope: AmbientStreamScope
     ) -> (ErrorCode, String)? {
         if audio.sequence > 0, idleOwners[stream] == connection {
             return (.notAllowed, "ambient stopped: stream idle")
+        }
+        if audio.sequence > 0, overlaps.contains(where: { $0.stream == stream && $0.connection == connection }) {
+            return Self.overlapRefusal
         }
         guard audio.sequence == 0, !ended.contains(stream) else {
             return (.malformed, "ambient stream must be new and start at sequence 0")
@@ -532,7 +538,11 @@ extension AmbientAudioGate {
         if audio.isResume, let current = active {
             if current.connection != connection, device.install != nil, device.install == current.device.install,
                device.kind == current.device.kind, scope.target == current.target {
-                return (.notAllowed, "ambient stopped: reconnect overlap")
+                overlaps.removeAll { $0.stream == stream && $0.connection == connection }
+                overlaps.append((stream, connection))
+                let limit = min(endedStreamCapacity, Self.movedStreamCapacity)
+                overlaps.removeFirst(max(0, overlaps.count - limit))
+                return Self.overlapRefusal
             }
             guard current.connection == connection, current.target == scope.target,
                   current.selection == scope.selection else {
@@ -540,6 +550,7 @@ extension AmbientAudioGate {
             }
         }
         guard spend(audio.bytes.count) else { return (.rateLimited, "ambient rate exceeded") }
+        overlaps.removeAll { $0.stream == stream }
         if let previous = active, previous.connection != connection {
             moved.append(Move(stream: previous.id, connection: previous.connection, to: device.kind))
             moved.removeFirst(max(0, moved.count - Self.movedStreamCapacity))
