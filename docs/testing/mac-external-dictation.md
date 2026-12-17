@@ -26,9 +26,34 @@ forwarded before the first notification cannot be recalled. The indicator report
 microphone shutdown or host-confirmed Privacy.
 
 Privacy stays under the existing host controls, including private in-memory exit recognition.
-Dictation and Send never request a privacy change. Deliberately submitted text still travels while
-private, as specified in [#1430](https://github.com/mickdarling/hailing-station/issues/1430).
+Neither the dictation switch nor Send changes Privacy. The local mask can silence a spoken
+command before it reaches the host. Wait for confirmation or use the Privacy switch.
+Deliberately submitted text still travels while private, as specified in
+[#1430](https://github.com/mickdarling/hailing-station/issues/1430).
 Do not use dictation detection as a privacy boundary.
+
+### Isolating the host filter (#559)
+
+The [daemon setting](../host-operations.md#dictation-on-the-host-mac-559) works independently of
+the Mac card. The indicator and 200 ms settle above belong to the local mask. The daemon adds no
+settle delay and does not report a host pause to the card.
+
+A live check on macOS 15.8.3 saw the Core Audio input flag for Superwhisper
+(`com.superduper.superwhisper`) toggle immediately with recording (`0 → 1 → 0`).
+This confirms the signal only. End-to-end delivery timing and Apple Dictation's recording
+process and input transitions remain unverified.
+
+On an isolated test Mac, turn off the local mask and repeat the recording checks below with
+the host defaults. Check both Superwhisper and Apple Dictation. Confirm the process holding input
+during a real take, the idle flag between takes, and timing of both edges. Include a turn that
+straddles stop and a new addressed turn immediately after stop. Check that the new prompt contains
+no dictated context. Repeat with overlapping tools, with Privacy on and with an empty host list.
+Use a local speech backend and a disposable target.
+
+With host defaults and the local mask off, have the verified owner say “privacy mode” just before
+recording starts, then repeat with the command overlapping recording. Start each case
+in public mode. Check for one Privacy confirmation, no heard or overheard text, no request
+acknowledgement and no dispatch. Stopping dictation must leave Privacy on.
 
 ## Physical qualification still required
 

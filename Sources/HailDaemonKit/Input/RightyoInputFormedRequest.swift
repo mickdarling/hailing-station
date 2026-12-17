@@ -101,7 +101,7 @@ extension RightyoInputEvent {
     /// Either body is followed by `replyBlock(target:)`. The host cannot check the formed text against the
     /// admitted turns and roles; it is the producer's unverified claim, and the JSON is the admitted record the
     /// session should trust when the two disagree.
-    func prompt(speakers: String, target: String) throws -> String {
+    func prompt(speakers: String, target: String, excluding withheld: Set<String> = []) throws -> String {
         struct Prompt: Encodable {
             let requestId: String?
             let speakers: String
@@ -112,6 +112,13 @@ extension RightyoInputEvent {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.keyEncodingStrategy = .convertToSnakeCase
+        // Validate the complete producer record first. A formed summary can quote a withheld prior
+        // turn, so use only the admitted JSON when filtering and drop its now-stale retention counts.
+        var context = self.context, formedRequest = self.formedRequest
+        if let prior = context, prior.turns.contains(where: { withheld.contains($0.utteranceId) }) {
+            context = Context(turns: prior.turns.filter { !withheld.contains($0.utteranceId) }, retention: nil)
+            formedRequest = nil
+        }
         let data = try encoder.encode(Prompt(requestId: requestId, speakers: speakers, request: turn,
                                              decision: decision, context: context))
         guard let json = String(data: data, encoding: .utf8) else { throw RightyoInputError.invalidEvent }

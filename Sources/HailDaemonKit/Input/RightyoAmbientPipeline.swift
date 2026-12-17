@@ -30,6 +30,7 @@ extension RightyoAmbientDispatching {
 struct RightyoAmbientDispatchStep: RightyoDispatching {
     let connection: UUID
     let dispatcher: any RightyoAmbientDispatching
+    var dictation: DictationInputMonitor?
     /// Acknowledges the admitted request (rightyo#105) before it is typed, or, for a routed one (#636), once it is
     /// handed off; never awaited, never throws.
     var acknowledge: (@Sendable () -> Void)?
@@ -47,7 +48,9 @@ struct RightyoAmbientDispatchStep: RightyoDispatching {
     ) async throws -> RightyoDispatchReceipt {
         // The daemon's own local-dispatch cap, as for `--reply-to`; in process there is no socket answer deadline.
         guard text.utf8.count <= LocalDispatchRequest.maxTextBytes else { throw RightyoInputError.capacity }
+        guard dictation?.active != true else { throw DictationStarted() }
         if !routed { await announce() }
+        guard dictation?.active != true else { throw DictationStarted() }
         let request = LocalDispatchRequest(connection: connection, target: target, binding: binding, text: text)
         let receipt: RightyoDispatchReceipt
         do {
@@ -55,13 +58,13 @@ struct RightyoAmbientDispatchStep: RightyoDispatching {
         } catch let refusal as LocalDispatchRefusal where refusal.handedOff {
             receipt = RightyoDispatchReceipt(request: nil, caveat: refusal.message)
         }
-        if routed { await announce() }
+        if routed, dictation?.active != true { await announce() }
         return receipt
     }
 
     private func announce() async {
         await heard?()
-        acknowledge?()
+        if dictation?.active != true { acknowledge?() }
     }
 }
 
@@ -160,6 +163,7 @@ public final class RightyoAmbientPipeline: Sendable {
         /// How long a child has to emit `started` while privacy is wished for before it is killed (and, until then, it
         /// hears no audio).
         public var startDeadline: TimeInterval = RightyoAmbientPipeline.defaultStartDeadline
+        var dictation: DictationInputMonitor?
         var privacyClock = AmbientPrivacyClock()
         var privacyRetryClock = PrivacyRetryClock()
         /// Monotonic gap accounting clock; tests advance it without waiting.
@@ -206,6 +210,7 @@ public final class RightyoAmbientPipeline: Sendable {
     private let onVoiceMeeting: (@Sendable (Bool, MeetingProfile?) -> Void)?
     private let onVoiceDuck: (@Sendable (PrivacyCommand) -> Void)?
     private let duck: AmbientDuckControl
+    private let dictation: DictationInputMonitor?
     /// The dedicated meeting control (#735 MM-D), told only to a child whose `started` advertised it.
     private let meeting = AmbientMeetingControl()
     /// The deadline for `started` while privacy is wished for (#735 S-2b), and whether this child was launched
@@ -233,7 +238,8 @@ public final class RightyoAmbientPipeline: Sendable {
                                     onSkip: configuration.onAcknowledgementSkipped)
         let heard = AmbientHeardRelay(onHeard: configuration.onHeard, requests: configuration.heardRequests)
         let step = RightyoAmbientDispatchStep(connection: configuration.connection, dispatcher: dispatcher,
-                                              acknowledge: { relay.fire() }, heard: { await heard.deliver() })
+                                              dictation: configuration.dictation, acknowledge: { relay.fire() },
+                                              heard: { await heard.deliver() })
         let duck = AmbientDuckControl(startPrivate: configuration.startPrivate, clock: configuration.privacyRetryClock,
                                       setPrivate: requestOutcomes.setPrivate)
         let ducking: @Sendable () -> Bool = { duck.active }
@@ -242,8 +248,7 @@ public final class RightyoAmbientPipeline: Sendable {
                                             session: session, allowSynthetic: configuration.allowSynthetic,
                                             dispatcher: step, echoFilter: configuration.isEcho,
                                             mediaCommands: configuration.replyControl,
-                                            destinations: configuration.destinations,
-                                            routing: configuration.routing,
+                                            destinations: configuration.destinations, routing: configuration.routing,
                                             duckActive: duckActive,
                                             taskProgressOwner: configuration.onTaskProgressOwner)
         let child = try RightyoChildProcess(executable: configuration.executable, config: configuration.config,
@@ -251,7 +256,7 @@ public final class RightyoAmbientPipeline: Sendable {
                                             replyControl: configuration.replyControl,
                                             env: configuration.environment, startPrivate: configuration.startPrivate)
         (self.child, self.session) = (child, session)
-        onDismiss = configuration.onDismiss
+        (dictation, onDismiss) = (configuration.dictation, configuration.onDismiss)
         (onVoiceMute, onVoiceMedia) = (configuration.onVoiceMute, configuration.onVoiceMedia)
         onVoiceMeeting = configuration.onVoiceMeeting
         onVoiceDuck = configuration.onVoiceDuck
@@ -311,27 +316,21 @@ extension RightyoAmbientPipeline {
             ackDeadlines.close()
             requestOutcomes.close()
         }
-        var delivered = 0
+        var delivered = 0, gate = DictationDelivery()
         do {
             for try await line in child.lines {
                 let event = try RightyoInputEvent.decode(line)
-                let relayed = observeBeforeConsuming(event)
-                if try await consumeRequestOutcome(event), event.type == "request" { delivered += 1 }
+                let hold = gate.suppress(event, active: dictation?.active == true, spans: child.input.dictation)
+                let relayed = !hold && observeBeforeConsuming(event)
+                let sent = try await consumeRequestOutcome(event, hold: hold, gate: &gate)
+                if sent, event.type == "request" { delivered += 1 }
                 // Only after the consumer admitted the line: an invalid one has already ended the stream.
                 if relayed { await overheard.observe(event) }
                 ownerVoice.observe(event)
                 try await observeStarted(event, line: line)
                 // A newly admitted `dismiss` delivers nothing and leaves its receipt; a replayed one leaves none.
                 if event.type == "dismiss", let receipt = await consumer.lastDismissal { onDismiss?(receipt) }
-                // A newly admitted voice mute (#404) is handed to the host instead of being typed.
-                if event.type == "request", let command = await consumer.lastVoiceMute {
-                    onVoiceMute?(command == .mute)
-                }
-                await observeModes(event)
-                try await observePrivacy()
-                if event.type == "request", let note = await consumer.lastVoiceDestination {
-                    onVoiceDestination?(note.destination, note.target, note.text)
-                }
+                try await observeCommands(event)
                 await observeRefusals(event)
             }
             requestOutcomes.close()
@@ -350,17 +349,41 @@ extension RightyoAmbientPipeline {
 
 /// Privacy mode (#735) in the event loop, beside the type so its body stays within the length limit.
 extension RightyoAmbientPipeline {
-    /// Hands an admitted media (#551) or meeting (#735 meeting mode (rightyo#227)) command to the host, never to the
-    /// agent. A turn is at most one of them.
-    private func consumeRequestOutcome(_ event: RightyoInputEvent) async throws -> Bool {
+    /// A capable child can close its own engagement on a failed outcome. The host also rejects follow-ups
+    /// locally, including with a legacy child or a full control pipe.
+    private func consumeRequestOutcome(
+        _ event: RightyoInputEvent, hold: Bool, gate: inout DictationDelivery
+    ) async throws -> Bool {
         let generation = requestOutcomes.generation
-        let admitted = try await consumer.consume(event)
+        let admitted: Bool
+        do {
+            admitted = try await consumer.consume(event, hold: hold, withheld: gate.withheld)
+        } catch is DictationStarted {
+            gate.interrupted(event)
+            admitted = false
+        }
+        if event.type == "request", !gate.replay, let id = event.turn?.utteranceId, gate.withheld.contains(id),
+           let generation, let producer = event.requestId {
+            _ = requestOutcomes.refuse(producer: producer, generation: generation, write: child.reportRequestOutcome)
+        }
         if admitted, event.type == "request", let generation, let producer = event.requestId,
            let receipt = await consumer.lastReceipt, let reference = receipt.request {
             requestOutcomes.register(host: reference, producer: producer, generation: generation)
         }
-        requestOutcomes.observe(event)
+        if !hold { requestOutcomes.observe(event) }
         return admitted
+    }
+
+    private func observeCommands(_ event: RightyoInputEvent) async throws {
+        // A newly admitted voice mute (#404) is handed to the host instead of being typed.
+        if event.type == "request", let command = await consumer.lastVoiceMute {
+            onVoiceMute?(command == .mute)
+        }
+        await observeModes(event)
+        try await observePrivacy()
+        if event.type == "request", let note = await consumer.lastVoiceDestination {
+            onVoiceDestination?(note.destination, note.target, note.text)
+        }
     }
 
     private func observeModes(_ event: RightyoInputEvent) async {
@@ -389,13 +412,15 @@ extension RightyoAmbientPipeline {
     /// confirms `private` for a start-private child; S-8: a v3 child's ack of every `{"duck":true}`), the chunk is dropped,
     /// never written, and this returns true: the child hears no private audio, and the stream is not ended for it.
     @discardableResult public func send(audio pcm: Data) -> Bool {
-        duck.withAudioAdmission { allowed, _ in !allowed || child.write(pcm) }
+        duck.withAudioAdmission { allowed, _ in
+            !allowed || child.input.write(pcm, dictating: dictation?.active == true)
+        }
     }
 
     /// Sequence-aware ambient input only. Suppressed input advances nothing; a later gap remains bounded.
     /// Confirmed-private input keeps its existing in-memory exit recognition, without synthesizing silence.
-    func send(audio pcm: Data, sequence: Int) -> (accepted: Bool, gap: AmbientGapFill?) {
-        admit(pcm, byteCount: pcm.count, sequence: sequence)
+    func send(audio pcm: Data, sequence: Int, dictating: Bool = false) -> (accepted: Bool, gap: AmbientGapFill?) {
+        admit(pcm, byteCount: pcm.count, sequence: sequence, dictating: dictating)
     }
 
     /// Accounts for a withheld segment, enqueueing only the silence for a preceding gap.
@@ -404,17 +429,18 @@ extension RightyoAmbientPipeline {
         admit(nil, byteCount: byteCount, sequence: sequence)
     }
 
-    private func admit(_ pcm: Data?, byteCount: Int, sequence: Int) -> (accepted: Bool, gap: AmbientGapFill?) {
+    private func admit(_ pcm: Data?, byteCount: Int, sequence: Int, dictating: Bool = false)
+        -> (accepted: Bool, gap: AmbientGapFill?) {
         let (result, detail) = duck.withAudioAdmission { allowed, wanted ->
             ((accepted: Bool, gap: AmbientGapFill?), String?) in
             guard allowed else { return ((true, nil), nil) }
-            return account(pcm, byteCount: byteCount, sequence: sequence, privateAudio: wanted)
+            return account(pcm, byteCount: byteCount, sequence: sequence, privateAudio: wanted, dictating: dictating)
         }
         if let detail { gapLog.emit?(detail) }
         return result
     }
 
-    private func account(_ pcm: Data?, byteCount: Int, sequence: Int, privateAudio: Bool)
+    private func account(_ pcm: Data?, byteCount: Int, sequence: Int, privateAudio: Bool, dictating: Bool)
         -> ((accepted: Bool, gap: AmbientGapFill?), String?) {
         lastForwardedSequence.withLock { progress in
             let now = gapClock()
@@ -425,7 +451,7 @@ extension RightyoAmbientPipeline {
                                                          budget: elapsed - progress.writtenDuration)
             let prefix = gap?.bytes ?? 0
             let accepted = if let pcm {
-                child.input.write(pcm, leadingSilenceBytes: prefix)
+                child.input.write(pcm, leadingSilenceBytes: prefix, dictating: dictating)
             } else {
                 child.input.withhold(byteCount: byteCount, leadingSilenceBytes: prefix)
             }
