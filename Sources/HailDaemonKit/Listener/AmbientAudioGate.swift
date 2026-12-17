@@ -112,7 +112,8 @@ extension AmbientAudioSink {
 /// Only a connection this daemon negotiated, whose authorizer admitted the audio frame and whose selection names
 /// this gate's target, can take over, and only with a start that passes every check here; a refused start disturbs
 /// nothing. A `resume` start (#373), a device's automatic restart, never takes over: it opens a stream only when no
-/// other connection holds one, and is otherwise refused with the moved message. The gate belongs to one daemon
+/// other connection holds one. A possible reconnect overlap gets a retry hint instead of a final move.
+/// The gate belongs to one daemon
 /// and its one target, so nothing is taken over across hosts.
 public actor AmbientAudioGate {
     public static let sampleRate = 16_000
@@ -141,11 +142,17 @@ public actor AmbientAudioGate {
         let to: String?
     }
 
+    struct Device {
+        let kind: String?
+        // A correlation hint only. A matching install never grants admission over another connection.
+        let install: UUID?
+    }
+
     struct Stream {
         let id: UUID
         let connection: UUID
-        /// The owner's device class from its hello (#366), or nil; used only to name it to the next owner.
-        let device: String?
+        /// Hello claims can identify a possible overlap, never grant authority.
+        let device: Device
         /// The target this stream opened on (#327); continuing segments must keep matching it.
         let target: String
         var lastSequence: Int
@@ -180,6 +187,9 @@ public actor AmbientAudioGate {
     private var ended: Set<UUID> = []
     /// Ended ids in end order, as a ring once full; `evictNext` is the oldest slot.
     private var endedOrder: [UUID] = []
+    /// Only the owning connection can distinguish an idle continuation from an invalid stream.
+    /// Evicted with the ended-id ring. No audio is retained.
+    private var idleOwners: [UUID: UUID] = [:]
     private var evictNext = 0
     /// Streams ended by a take-over (#366), oldest first: the connection that owned each and the new device class.
     private var moved: [Move] = []
@@ -284,18 +294,11 @@ public actor AmbientAudioGate {
         // A stream boundary (rightyo#164): the next stream's route is noted and reaches its child again.
         inputRoutes[current.connection] = nil
         (overRateSince, lastOverRate) = (nil, nil)
+        if reason == .idle { idleOwners[current.id] = current.connection }
         remember(current.id)
         sweeper?.cancel()
         sweeper = nil
         emit(.ended(stream: current.id, reason: reason))
-    }
-
-    private func remember(_ id: UUID) {
-        guard ended.insert(id).inserted else { return }
-        guard endedOrder.count == endedStreamCapacity else { return endedOrder.append(id) }
-        ended.remove(endedOrder[evictNext])
-        endedOrder[evictNext] = id
-        evictNext = (evictNext + 1) % endedStreamCapacity
     }
 
     /// Non-empty, at most `maxSegmentBytes`, and whole 16-bit samples: an empty segment would cost no tokens.
@@ -358,8 +361,9 @@ extension AmbientAudioGate {
     /// The same, with the session's selection generation, which a stream this segment opens keeps (#636).
     func admission(
         _ audio: AudioPayload, frameTarget: String?, selection: AmbientSelection, connection: UUID, device: String?,
-        policyGeneration: TargetPolicyGeneration? = nil, binding: String? = nil
+        policyGeneration: TargetPolicyGeneration? = nil, binding: String? = nil, deviceID: UUID? = nil
     ) -> AmbientAdmission {
+        let sender = Device(kind: AmbientTakeOver.deviceKind(device), install: deviceID)
         admissionEvents = []
         // Continue under the stream's original grant, never a replacement obtained after a write (#1028).
         let retained = active.flatMap { $0.id == audio.streamID && $0.connection == connection ? $0 : nil }
@@ -376,12 +380,12 @@ extension AmbientAudioGate {
         if let expected, expected.target == allowedTarget, let admitted = expected.performIfCurrent({
             let scope = AmbientStreamScope(target: selection.target ?? "", selection: selection.generation,
                                            binding: binding, policyGeneration: expected)
-            return admitCurrent(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: device)
+            return admitCurrent(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: sender)
         }) {
             result = admitted
         } else if expected == nil {
             let scope = AmbientStreamScope(target: selection.target ?? "", selection: selection.generation)
-            result = admitCurrent(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: device)
+            result = admitCurrent(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: sender)
         } else {
             let changed = expected?.target == allowedTarget && expected?.wasGranted == true
             let message = changed ? "ambient target_policy_changed"
@@ -427,9 +431,29 @@ extension AmbientAudioGate {
     }
 
     private func admitCurrent(
-        _ audio: AudioPayload, frameTarget: String?, scope: AmbientStreamScope, connection: UUID, device: String?
+        _ audio: AudioPayload, frameTarget: String?, scope: AmbientStreamScope, connection: UUID, device: Device
+    ) -> AmbientAdmission {
+        // A start can be resolving its target while ingress retires or peer teardown runs. Commit only
+        // the gate state under the transport permit. Sink callbacks still run after both locks release.
+        guard let permit = HostSession.deliveryPeer else {
+            return commit(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: device)
+        }
+        return permit.performIfCurrent {
+            commit(audio, frameTarget: frameTarget, scope: scope, connection: connection, device: device)
+        } ?? Self.retired
+    }
+
+    private static let retired = AmbientAdmission.refused(
+        .malformed, "ambient stream must be new and start at sequence 0"
+    )
+
+    private func commit(
+        _ audio: AudioPayload, frameTarget: String?, scope: AmbientStreamScope, connection: UUID, device: Device
     ) -> AmbientAdmission {
         expireIdle()
+        // A late start from an ended peer must not displace a holder. A free gate still accepts
+        // a fresh start (#366). A retired transport was already refused before reaching here.
+        if active != nil, endedConnections.contains(connection) { return Self.retired }
         if let stream = audio.streamID,
            let move = moved.last(where: { $0.stream == stream && $0.connection == connection }) {
             return .refused(.notAllowed, AmbientTakeOver.movedMessage(to: move.to))
@@ -437,13 +461,13 @@ extension AmbientAudioGate {
         let previous = active.flatMap { $0.connection == connection ? nil : $0 }
         guard let refusal = check(audio, frameTarget: frameTarget, scope: scope,
                                   connection: connection, device: device) else {
-            return previous.map { .tookOver(from: $0.device) } ?? .admitted
+            return previous.map { .tookOver(from: $0.device.kind) } ?? .admitted
         }
         return .refused(refusal.0, refusal.1)
     }
 
     private func check(
-        _ audio: AudioPayload, frameTarget: String?, scope: AmbientStreamScope, connection: UUID, device: String?
+        _ audio: AudioPayload, frameTarget: String?, scope: AmbientStreamScope, connection: UUID, device: Device
     ) -> (ErrorCode, String)? {
         let requiredTarget = target ?? (active?.id == audio.streamID && active?.connection == connection
             ? active?.target : scope.target)
@@ -483,20 +507,29 @@ extension AmbientAudioGate {
     /// this connection's or another's (#366), superseded: a refused start (stale or retried id, rate) announces,
     /// records and disturbs nothing.
     private func start(
-        _ stream: UUID, audio: AudioPayload, connection: UUID, device: String?, scope: AmbientStreamScope
+        _ stream: UUID, audio: AudioPayload, connection: UUID, device: Device, scope: AmbientStreamScope
     ) -> (ErrorCode, String)? {
+        if audio.sequence > 0, idleOwners[stream] == connection {
+            return (.notAllowed, "ambient stopped: stream idle")
+        }
         guard audio.sequence == 0, !ended.contains(stream) else {
             return (.malformed, "ambient stream must be new and start at sequence 0")
         }
         // A device's own automatic restart (#373) only resumes when nobody else is listening: it never takes
         // listening back from the device someone moved to. It is told where listening went, as a moved device is.
-        if audio.isResume, let current = active, current.connection != connection {
-            return (.notAllowed, AmbientTakeOver.movedMessage(to: current.device))
+        if audio.isResume, let current = active {
+            if current.connection != connection, device.install != nil, device.install == current.device.install,
+               device.kind == current.device.kind, scope.target == current.target {
+                return (.notAllowed, "ambient stopped: reconnect overlap")
+            }
+            guard current.connection == connection, current.target == scope.target,
+                  current.selection == scope.selection else {
+                return (.notAllowed, AmbientTakeOver.movedMessage(to: current.device.kind))
+            }
         }
         guard spend(audio.bytes.count) else { return (.rateLimited, "ambient rate exceeded") }
-        let device = AmbientTakeOver.deviceKind(device)
         if let previous = active, previous.connection != connection {
-            moved.append(Move(stream: previous.id, connection: previous.connection, to: device))
+            moved.append(Move(stream: previous.id, connection: previous.connection, to: device.kind))
             moved.removeFirst(max(0, moved.count - Self.movedStreamCapacity))
         }
         end(.superseded)
@@ -511,8 +544,17 @@ extension AmbientAudioGate {
     }
 }
 
-/// Ended connections (#904), kept as ended streams are.
+/// Ended connections (#904) and streams have independent bounded rings.
 extension AmbientAudioGate {
+    private func remember(_ id: UUID) {
+        guard ended.insert(id).inserted else { return }
+        guard endedOrder.count == endedStreamCapacity else { return endedOrder.append(id) }
+        idleOwners[endedOrder[evictNext]] = nil
+        ended.remove(endedOrder[evictNext])
+        endedOrder[evictNext] = id
+        evictNext = (evictNext + 1) % endedStreamCapacity
+    }
+
     /// The ring `remember` keeps for ended streams, for ended connections, with the same bound.
     private func rememberEnded(connection: UUID) {
         guard endedConnections.insert(connection).inserted else { return }

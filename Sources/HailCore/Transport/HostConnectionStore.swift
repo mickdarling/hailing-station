@@ -674,10 +674,15 @@ extension HostConnectionStore {
             notePrivateStop(error, binding: binding)
             throw error
         }
-        if audio.isResume, ambientController?.ownsAudio(audio.streamID, binding: binding) == true {
+        if AmbientSendAdmission.isCurrent, audio.isResume,
+           ambientController?.ownsAudio(audio.streamID, binding: binding) == true {
             ambientController?.reconnect.confirmAcceptance(of: audio, binding: binding, on: connection)
         }
-        if audio.sequence > 0 { privacyLocal[binding.hostID]?.listeningStopped = false }
+        // Avoid invalidating observers on every 100 ms chunk while the main actor is also sending audio.
+        if audio.sequence > 0, privacyLocal[binding.hostID]?.listeningStopped == true,
+           snapshots[binding.hostID]?.connectionGeneration == binding.connectionGeneration {
+            privacyLocal[binding.hostID]?.listeningStopped = false
+        }
     }
 
     /// A new ambient stream starts a new RightyO session, so an earlier "not recognised" no longer holds; and a host
@@ -1899,6 +1904,10 @@ extension AmbientListeningController {
             stopForPolicy()
             return
         }
+        if let store = reconnect.store, destination?.binding == binding,
+           store.withLivePrivacy(for: host, {
+               reconnect.waitForStream(error, streamID: streamID, binding: binding, store: store)
+           }) { return }
         guard let streamer, streamer.streamID == streamID, !Self.isTransient(error) else {
             return
         }
@@ -1914,7 +1923,8 @@ extension AmbientListeningController {
     }
 
     private func transportSent(_ audio: AudioPayload, binding: AmbientAudioBinding) {
-        if sendFailure == nil, isOn, self.binding == binding, streamer?.streamID == audio.streamID {
+        if AmbientSendAdmission.isCurrent, sendFailure == nil, isOn, self.binding == binding,
+           streamer?.streamID == audio.streamID {
             reconnect.sent(audio)
         }
     }

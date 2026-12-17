@@ -212,6 +212,7 @@ public final class AmbientListeningReconnect {
     typealias StopReason = AmbientListeningState.StopReason
     private var latchedVeto: (reason: Reason, stop: StopReason)?
     private var renewed = false
+    private var overlapDelay = 1
     private(set) var replacedAppliedNotice = false
     private var selectionGeneration: UUID?
     private struct Pending {
@@ -222,6 +223,7 @@ public final class AmbientListeningReconnect {
         let target: TargetInfo?
         let began: ContinuousClock.Instant
         var privateBeforeDrop: Bool
+        var waitingStream: UUID?
     }
     public init() {}
     public var isPending: Bool { pending != nil }
@@ -229,6 +231,7 @@ public final class AmbientListeningReconnect {
     public var wantsListening: Bool { isPending }
     var isReauthorizing: Bool { isPending && !renewed && selectionGeneration != nil }
     func ownerStarted() {
+        overlapDelay = 1
         latchedVeto = nil; notice = nil; replacedAppliedNotice = false
         captureResumed()
         pacing?.cancel()
@@ -250,8 +253,9 @@ public final class AmbientListeningReconnect {
         guard let controller, controller.isOn, controller.isListening || controller.pausedReason != nil,
               let current = controller.binding,
               current.hostID == snapshot.id else { return }
-        // A send failure and the receive loop may report the SAME drop. Only a different socket is a flap.
-        guard pending?.droppedGeneration != snapshot.connectionGeneration else { return }
+        // Send and receive can report one loss. A real drop during a same-socket stream wait
+        // must retire that timer, including after admission reopened but before fresh PCM.
+        if pending?.droppedGeneration == snapshot.connectionGeneration, pending?.waitingStream == nil { return }
         cancelAcceptance()
         controller.suspendTransport() // Every gap closes admission, including a renewed stream with no PCM yet.
         let interrupted = pending
@@ -459,7 +463,9 @@ extension AmbientListeningReconnect {
     @discardableResult
     func dropAfterSendFailure(_ error: any Error, streamID: UUID?, binding: AmbientAudioBinding,
                               store: HostConnectionStore) -> Bool {
-        guard AmbientSendAdmission.isCurrent, controller?.isListening == true,
+        guard AmbientSendAdmission.isCurrent else { return false }
+        if waitForStream(error, streamID: streamID, binding: binding, store: store) { return true }
+        guard controller?.isListening == true,
               !(error is CancellationError), (error as? URLError)?.code != .cancelled,
               !(error is EncodingError), !(error is AmbientAudioError),
               AmbientListeningController.isTransportError(error),
@@ -470,6 +476,46 @@ extension AmbientListeningReconnect {
         retryTransport(snapshot, store: store)
         return true
     }
+    /// The gate knows its own idle endings and can recognize an overlapping socket (#1600).
+    /// Keep the selected socket and its replies alive. Revoke admission immediately, including
+    /// when the refusal arrives before the sender's continuation.
+    func waitForStream(_ error: any Error, streamID: UUID?, binding: AmbientAudioBinding,
+                       store: HostConnectionStore) -> Bool {
+        guard case HostConnectionFailure.remote(let message) = error,
+              message == "not_allowed: ambient stopped: stream idle"
+                || message == "not_allowed: ambient stopped: reconnect overlap",
+              let streamID, controller?.isListening == true, controller?.pausedReason == nil,
+              controller?.ownsAudio(streamID, binding: binding) == true,
+              store.ambientBinding(host: binding.hostID, targetID: binding.targetID) == binding,
+              let snapshot = store.snapshots[binding.hostID] else { return false }
+        if pending?.waitingStream == streamID { return true }
+        if pending?.droppedGeneration == snapshot.connectionGeneration, !renewed { return true }
+        drop(snapshot, store: store)
+        guard let intent = pending, intent.droppedGeneration == snapshot.connectionGeneration else { return true }
+        pending?.waitingStream = streamID
+        let overlap = message.hasSuffix("reconnect overlap")
+        let delay = overlap ? overlapDelay : 1
+        overlapDelay = overlap ? min(30, delay * 2) : 1
+        retryTask = AmbientSendAdmission.$current.withValue(nil) {
+            Task { [weak self, weak store, sleep] in
+                guard (try? await ambientSleep(for: .seconds(delay), injected: sleep)) != nil,
+                      !Task.isCancelled, let self, let store, self.pending?.id == intent.id,
+                      !self.renewed, self.controller?.binding == binding,
+                      store.ambientBinding(host: binding.hostID, targetID: binding.targetID) == binding,
+                      store.snapshots[binding.hostID]?.endpoint == intent.endpoint else { return }
+                self.retryTask = nil
+                // A private stream needs a fresh connection and a new pre-arm confirmation.
+                if self.pending?.privateBeforeDrop == true {
+                    self.pending?.waitingStream = nil
+                    self.retryTransport(snapshot, store: store)
+                } else {
+                    self.resume(binding)
+                }
+            }
+        }
+        return true
+    }
+
     func veto(_ reason: Reason, host: HostEndpoint.Identifier, stop: StopReason) {
         // A completed restore retains presentation state, but only a pending restore owns this run's veto.
         if controller?.binding?.hostID == host || (isPending && binding?.hostID == host) { block(reason, stop: stop) }
@@ -526,6 +572,7 @@ extension AmbientListeningReconnect {
 
     func accepted(_ proof: AmbientResumeAcceptance) {
         guard acceptance === proof else { return }
+        overlapDelay = 1
         acceptance = nil
         acceptanceTask = nil
         if isPending, renewed { finish(.applied, reason: nil) }

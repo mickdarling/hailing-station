@@ -598,6 +598,15 @@ takes over. If another device started listening during the restart's backoff, th
 device's `ambient moved to <class>`, before it costs any rate budget or uses up its stream id. So the device someone
 moved to keeps listening. Only a start someone asked for (the toggle or "Listen here") takes over.
 
+When a reconnect overlaps an earlier socket from the same installation on the same target, the gate
+refuses the new stream without ending the old one (#1600). The client waits one second, doubling to a
+30-second cap for repeated overlaps. An idle continuation from its owner waits one second. These two
+[refusals](reply-protocol.md#ambient-take-over-366) suspend audio admission during the wait. Recovery
+keeps a healthy socket and its replies, checks the exact binding again and sends fresh audio starting
+at sequence zero with `resume`. A private restore requires a fresh connection and privacy confirmation.
+An owner stop, privacy switch during recovery or destination change cancels the wait. A retired
+connection cannot finish an outstanding start and replace the current speaker.
+
 When the owner selects away and back while a stream is open (#636, PR #705), the host ends that stream at its next
 segment with `not_allowed: ambient stopped: the destination was selected again`. The device treats this as transient
 and opens a fresh stream on the new selection after its recovery backoff (1 s, then 3 s, then 10 s). Each such end
