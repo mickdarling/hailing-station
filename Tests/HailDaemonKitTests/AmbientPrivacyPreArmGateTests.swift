@@ -38,6 +38,18 @@ struct AmbientPrivacyPreArmGateTests {
                                                "switch false \(holder)", "refused ended \(holder)"])
     }
 
+    @Test func childFailureKeepsTheLiveConnectionIneligibleForPreArm() async {
+        let sink = PreArmSink(), connection = UUID(), stream = UUID()
+        let gate = AmbientAudioGate(target: "tmux:a", sink: sink, sweepInterval: nil)
+        #expect(await gate.admit(ambientSegment(stream: stream, sequence: 0), connection: connection) == nil)
+        #expect(await gate.endForFailure(stream: stream, connection: connection, latest: { _, _ in false }))
+        await gate.setPrivacy(true, connection: connection)
+        #expect(sink.calls.withLock { $0 }.isEmpty)
+        await gate.end(connection: connection)
+        await gate.setPrivacy(true, connection: connection)
+        #expect(sink.calls.withLock { $0 } == ["refused ended \(connection)"])
+    }
+
     /// #967 P3-1: the ended-connection ring shares the stream bound and evicts oldest first.
     @Test func endedConnectionRingEvictsOldestAtBound() async {
         let sink = PreArmSink()

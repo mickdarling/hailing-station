@@ -7,7 +7,7 @@ import HailProtocol
 /// Why an ambient stream stopped. The sink treats every case alike (close the consumer's input); the reason
 /// is for counts and tests, never for content.
 public enum AmbientStreamEndReason: Sendable, Equatable {
-    case final, idle, superseded, peerEnded, malformed, rateLimited, notAllowed
+    case final, idle, superseded, peerEnded, childFailed, malformed, rateLimited, notAllowed
 }
 
 /// What the gate hands on. `segment` carries raw pcm16 bytes; nothing in this module logs or describes them.
@@ -215,7 +215,9 @@ public actor AmbientAudioGate {
         tokens = Double(Self.burstBytes)
         refilledAt = clock()
     }
+}
 
+extension AmbientAudioGate {
     /// Ends `connection`'s stream, if it owns the active one (peer gone, session closed), and forgets its moves.
     public func end(connection: UUID) {
         moved.removeAll { $0.connection == connection }
@@ -224,6 +226,16 @@ public actor AmbientAudioGate {
         rememberEnded(connection: connection)
         guard active?.connection == connection else { return }
         end(.peerEnded)
+    }
+
+    /// A child failure ends only its stream. The peer can retry or take over, but it has already
+    /// streamed and cannot pre-arm privacy (#904). Only peer teardown retires the connection.
+    /// Check late failures on this actor too, so no newer start can race the reportability check.
+    func endForFailure(stream: UUID, connection: UUID, latest: @Sendable (UUID, UUID) -> Bool) -> Bool {
+        guard active?.id == stream else { return latest(stream, connection) }
+        guard active?.connection == connection else { return false }
+        end(.childFailed)
+        return true
     }
 
     /// Notes `connection`'s input route kind (rightyo#164), already from the closed vocabulary. Within a stream only a

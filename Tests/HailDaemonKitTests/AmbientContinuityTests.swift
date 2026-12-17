@@ -92,6 +92,57 @@ import Testing
 }
 
 extension AmbientContinuityTests {
+    @Test func childFailureAllowsResumeAndContinuationOnTheSameConnection() async {
+        let gate = ambientGate(sink: sink, clock: clock)
+        #expect(await gate.admit(ambientSegment(stream: stream, sequence: 0), connection: holder) == nil)
+        #expect(await gate.endForFailure(stream: stream, connection: holder, latest: { _, _ in false }))
+        #expect(await gate.activeStream == nil)
+        #expect(await gate.admit(ambientSegment(stream: stream, sequence: 0), connection: holder) == .malformed)
+
+        let resumed = UUID()
+        for sequence in 0...2 {
+            var audio = ambientSegment(stream: resumed, sequence: sequence, isFinal: sequence == 2)
+            audio.isResume = sequence == 0
+            #expect(await gate.admit(audio, connection: holder) == nil)
+        }
+        #expect(sink.segments == [0, 0, 1, 2])
+        #expect(sink.endings == [.childFailed, .final])
+        #expect(await gate.activeStream == nil)
+    }
+
+    @Test func afterChildFailureOnlyExplicitListenHereCanTakeOver() async {
+        let gate = ambientGate(sink: sink, clock: clock)
+        #expect(await gate.admit(ambientSegment(stream: stream, sequence: 0), connection: holder) == nil)
+        #expect(await gate.endForFailure(stream: stream, connection: holder, latest: { _, _ in false }))
+        let other = ambientSegment(stream: UUID(), sequence: 0)
+        #expect(await gate.admission(other, frameTarget: "tmux:a", selectedTarget: "tmux:a",
+                                     connection: UUID(), device: "pad") == .admitted)
+        var start = ambientSegment(stream: UUID(), sequence: 0)
+        start.isResume = true
+        #expect(await gate.admission(start, frameTarget: "tmux:a", selectedTarget: "tmux:a",
+                                     connection: holder, device: "phone") ==
+            .refused(.notAllowed, "ambient moved to pad"))
+        #expect(await gate.activeStream == other.streamID)
+        start.isResume = false
+        #expect(await gate.admission(start, frameTarget: "tmux:a", selectedTarget: "tmux:a",
+                                     connection: holder, device: "phone") == .tookOver(from: "pad"))
+        #expect(await gate.activeStream == start.streamID)
+        #expect(sink.segments == [0, 0, 0])
+        #expect(sink.endings == [.childFailed, .superseded])
+    }
+
+    @Test func childFailureCannotEndAnotherOwnersOrANewerStream() async {
+        let gate = ambientGate(sink: sink, clock: clock)
+        #expect(await gate.admit(ambientSegment(stream: stream, sequence: 0), connection: holder) == nil)
+        #expect(await !gate.endForFailure(stream: stream, connection: UUID(), latest: { _, _ in true }))
+        #expect(await gate.activeStream == stream)
+        let next = UUID()
+        #expect(await gate.admit(ambientSegment(stream: next, sequence: 0), connection: holder) == nil)
+        #expect(await !gate.endForFailure(stream: stream, connection: holder, latest: { _, _ in false }))
+        #expect(await gate.activeStream == next)
+        #expect(sink.endings == [.superseded])
+    }
+
     @Test func aResumeFromAnotherSelectionOnTheSameSocketCannotReplaceTheSpeaker() async {
         let gate = AmbientAudioGate(sink: sink, sweepInterval: nil, clock: { clock.now })
         let original = AmbientSelection(target: "tmux:a", generation: UUID())
