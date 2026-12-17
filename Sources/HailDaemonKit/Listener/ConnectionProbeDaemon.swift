@@ -12,7 +12,7 @@ public enum ConnectionProbeDaemon {
     ) async throws {
         // One writer per audit directory: a second `AuditLog` on the same day's file is refused `inUse`.
         let (listener, replyEndpoint) = try await compose(
-            try options(arguments), host: host, hostName: hostName,
+            try runtimeOptions(arguments), host: host, hostName: hostName,
             audit: AuditLog(directory: AuditHistory.standard().directory), log: log
         )
         signal(SIGTERM, SIG_IGN)
@@ -50,6 +50,14 @@ public enum ConnectionProbeDaemon {
             await listener.stop(reason: "startup failed")
             throw error
         }
+    }
+
+    private static func runtimeOptions(_ arguments: [String]) throws -> Options {
+        var parsed = try options(arguments)
+        #if os(macOS)
+        if parsed.ambient != nil { parsed.ambient?.dictationBundleIDs = DictationBundles.load() }
+        #endif
+        return parsed
     }
 
     struct Options {
@@ -228,6 +236,8 @@ extension ConnectionProbeDaemon {
         var duckTimeout: TimeInterval?
         /// Where spoken notes keep their Shortcut inputs (#552); tests point it at a scratch folder.
         var noteInputs = VoiceNoteInputs()
+        // Only the running daemon reads the host settings and opts in to live HAL observation.
+        var dictationBundleIDs: Set<String>?
     }
 
     /// A flag's path: never empty and, when `absolute`, starting at `/`.
@@ -324,6 +334,9 @@ extension ConnectionProbeDaemon {
             executable: options.executable, config: options.config, target: options.target, binding: binding,
             timing: timing, audit: audit, acknowledgements: clips, replyControl: options.replyControl
         )
+        if let bundles = options.dictationBundleIDs {
+            configuration.dictation = await DictationInputMonitor.live(bundles)
+        }
         if let duckTimeout = options.duckTimeout { configuration.duckTimeout = duckTimeout }
         // Spoken notes (#552): a malformed file leaves them off and says so, rather than refusing to start.
         if let file = options.destinations {

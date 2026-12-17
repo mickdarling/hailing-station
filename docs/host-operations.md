@@ -26,10 +26,26 @@ Create the config directory privately (`mkdir -m 700 ~/.config/hail`; the daemon
 ```
 
 - `bind` (an IP address literal) and `port` are required. If you use Tailscale Serve, `port` must differ from the Serve port; see [Remote access through Tailscale Serve](#remote-access-through-tailscale-serve). Everything else is optional; leave out `ambient` to run without ambient listening.
-- Values must have the right JSON type: strings for `bind`, `hostID` and the ambient keys, an integer `port`, and `true` or `false` for flags. Ambient listening requires `"singleTerminalReplyFallback": true`.
-- Values may not contain control characters or start with `-`. Bad config is refused before the running daemon is touched.
+- Values must have the right JSON type: strings for `bind`, `hostID`, paths and target, an integer `port`, and `true` or `false` for flags. Ambient listening requires `"singleTerminalReplyFallback": true`.
+- Values may not contain control characters or start with `-`. The launcher checks these arguments before touching the running daemon.
 - `hostID` is optional. Without it, the daemon and `haild reply` both use the Mac's LocalHostName as `<name>.local`. If you set it, the target sessions that run `haild reply` must use the same value through `HAIL_HOST_ID`.
 - Ambient paths must be absolute and exist, and `target` must be letters, digits and `._:-`. The daemon applies its own ownership, permission and guarded-word checks when ambient listening starts.
+
+### Dictation on the host Mac (#559)
+
+With ambient input enabled, `haild` watches Core Audio input activity for Superwhisper
+(`com.superduper.superwhisper`) and DictationIM (`com.apple.inputmethod.ironwood`) by default.
+To replace the list, add `"dictationBundleIDs": ["com.example.dictation"]` inside `ambient`.
+Use `[]` to disable host detection. The daemon reads this option at startup from the same
+`host.json` as the launcher, including the `HAIL_CONFIG_DIR` override. An absent or invalid
+option falls back to the defaults. Use up to 64 exact bundle IDs of at most 255 ASCII letters,
+digits, hyphens or dots each. The reader accepts a config file of up to 64 KiB.
+
+This applies to the active ambient stream on this host, regardless of which device streams it.
+The [Mac station's local pause switch and indicator](testing/mac-external-dictation.md)
+are independent. Turning off that switch leaves the host setting in effect. Apps that keep
+input running between takes can keep delivery paused. Detection is best effort. Use Privacy
+to withhold speech explicitly.
 
 ## Remote access through Tailscale Serve
 

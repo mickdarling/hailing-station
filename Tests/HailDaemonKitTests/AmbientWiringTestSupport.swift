@@ -30,7 +30,7 @@ func ambientRig(
     onEvent: (@Sendable (WebSocketListenerEvent) -> Void)? = nil,
     childMade: (@Sendable (UUID) -> Void)? = nil,
     gapClock: (@Sendable () -> ContinuousClock.Instant)? = nil, privacy: PrivacyOffSettings = .init(),
-    ambientWired: Bool = true, admissionBinding: String? = nil,
+    ambientWired: Bool = true, admissionBinding: String? = nil, dictation: DictationInputMonitor? = nil,
     voiceStopClock: (@Sendable () -> ContinuousClock.Instant)? = nil,
     onListenerEvent: (@Sendable (WebSocketListenerEvent) -> Void)? = nil
 ) async throws -> AmbientWiringRig {
@@ -51,7 +51,7 @@ func ambientRig(
     if let notSentQueued { configuration.notSentQueued = { notSentQueued.note($0) } }
     (configuration.notSentPlaying, configuration.childMade) = (notSentPlaying?.wait, childMade)
     (configuration.privacyProbeTimeout, configuration.offScoping) = (privacy.probeTimeout, privacy.offScoping)
-    configuration.gapClock = gapClock ?? { .now }
+    (configuration.dictation, configuration.gapClock) = (dictation, gapClock ?? { .now })
     configuration.voiceStopClock = voiceStopClock ?? { .now }
     configuration.notes.shortcuts = shortcuts
     let router = AmbientRightyoRouter(configuration: configuration, log: { events?.record($0); onEvent?($0) })

@@ -8,6 +8,7 @@ final class RightyoStdinWriter: Sendable {
     private struct State {
         var queue = RightyoPrefixedQueue(), queued = 0, counters = RightyoChildProcess.Counters()
         var streamBytesWritten = 0, inFlightRemaining = 0
+        var dictation = DictationSpans()
         var writing = false, closing = false, closed = false, abandoned = false, failed = false
         var acceptsInput: Bool { !closing && !failed }
     }
@@ -28,6 +29,7 @@ final class RightyoStdinWriter: Sendable {
     }
 
     var counters: RightyoChildProcess.Counters { state.withLock { $0.counters } }
+    var dictation: DictationSpans { state.withLock { $0.dictation } }
     /// The tail includes silence and the unfinished write. Later backlog eviction may leave a positioned off
     /// beyond the actual boundary, keeping some public samples private. A private launch awaiting its first
     /// started has admitted only public PCM since withdrawal, so it uses just the complete samples written.
@@ -38,13 +40,13 @@ final class RightyoStdinWriter: Sendable {
         }
     }
     func withhold(byteCount: Int, leadingSilenceBytes: Int) -> Bool {
-        enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes)
+        enqueue(Data(), byteCount: byteCount, leadingSilenceBytes: leadingSilenceBytes, dictating: false)
     }
-    func write(_ pcm: Data, leadingSilenceBytes: Int = 0) -> Bool {
-        enqueue(pcm, byteCount: pcm.count, leadingSilenceBytes: leadingSilenceBytes)
+    func write(_ pcm: Data, leadingSilenceBytes: Int = 0, dictating: Bool = false) -> Bool {
+        enqueue(pcm, byteCount: pcm.count, leadingSilenceBytes: leadingSilenceBytes, dictating: dictating)
     }
 
-    private func enqueue(_ pcm: Data, byteCount: Int, leadingSilenceBytes: Int) -> Bool {
+    private func enqueue(_ pcm: Data, byteCount: Int, leadingSilenceBytes: Int, dictating: Bool) -> Bool {
         guard byteCount > 0, byteCount.isMultiple(of: 2), byteCount <= timing.backlogBytes,
               (0...AmbientGapFill.maxBytes).contains(leadingSilenceBytes),
               leadingSilenceBytes.isMultiple(of: AmbientGapFill.chunkBytes) else { return false }
@@ -54,7 +56,7 @@ final class RightyoStdinWriter: Sendable {
         let (accepted, start) = state.withLock { state -> (Bool, Bool) in
             guard state.acceptsInput else { return (false, false) }
             state.queue.append(.init(data: chunk, at: now().uptimeNanoseconds,
-                                     silence: leadingSilenceBytes))
+                                     silence: leadingSilenceBytes, dictating: dictating))
             state.queued += chunk.count
             // Only queued prefixes reserve space; taking or evicting the last one restores the PCM budget.
             while state.queued > timing.backlogBytes + state.queue.silenceAllowance { Self.dropOldest(&state) }
@@ -73,7 +75,6 @@ final class RightyoStdinWriter: Sendable {
             if !state.writing, !state.closed { state.closed = true; Darwin.close(input) }
         }
     }
-
     private static func dropOldest(_ state: inout State) {
         let item = state.queue.removeFirst()
         state.queued -= item.data.count
@@ -95,7 +96,6 @@ final class RightyoStdinWriter: Sendable {
             }
         }
     }
-
     private func next() -> RightyoPrefixedQueue.Item? {
         state.withLock { state in
             let limit = UInt64(timing.backlogAge * 1e9), instant = now().uptimeNanoseconds
@@ -118,8 +118,7 @@ final class RightyoStdinWriter: Sendable {
         let chunk = item.data, at = item.at
         var offset = 0
         while offset < chunk.count {
-            let result = writeOwned(chunk, offset: offset, silence: item.silence)
-            guard let count = result else { return false }
+            guard let count = writeOwned(item, offset: offset) else { return false }
             if count > 0 {
                 offset += count
             } else if count < 0, errno == EINTR { continue } else {
@@ -141,24 +140,25 @@ final class RightyoStdinWriter: Sendable {
         }
         return true
     }
-
     // This fixed callback only revokes output/finishes its stream; it never re-enters the input writer.
     private func fail(_ current: inout State) {
         guard !current.failed else { return }
         current.failed = true; onFailure()
     }
 
-    private func writeOwned(_ chunk: Data, offset: Int, silence: Int) -> Int? {
+    private func writeOwned(_ item: RightyoPrefixedQueue.Item, offset: Int) -> Int? {
         state.withLock { current in
             guard !current.abandoned, !current.closed, !current.failed else { return nil }
-            let count = chunk.withUnsafeBytes {
-                Darwin.write(input, $0.baseAddress?.advanced(by: offset), chunk.count - offset)
+            let count = item.data.withUnsafeBytes {
+                Darwin.write(input, $0.baseAddress?.advanced(by: offset), item.data.count - offset)
             }
             // Existing public counters describe real PCM only, even for a partial prefix write.
             if count > 0 {
                 current.streamBytesWritten += count
                 current.inFlightRemaining -= count
-                current.counters.writtenBytes += max(0, offset + count - max(offset, silence))
+                let pcm = max(0, offset + count - max(offset, item.silence))
+                current.counters.writtenBytes += pcm
+                if item.dictating { current.dictation.record(bytes: pcm, endingAt: current.streamBytesWritten) }
             }
             if count < 0, errno != EINTR, errno != EAGAIN {
                 let saved = errno; fail(&current); errno = saved
@@ -173,7 +173,7 @@ private struct RightyoPrefixedQueue {
     struct Item {
         let data: Data
         let at: UInt64
-        let silence: Int
+        let silence: Int, dictating: Bool
     }
     private var items: [Item?] = [], head = 0
     private var prefixes: [Int: Int] = [:]

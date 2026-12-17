@@ -246,6 +246,27 @@ the phone hears it. For the target `tmux:demo` it is, byte for byte (it begins w
   request-less block above. Routing and the doctrine change are in
   [request-origin-routing.md](request-origin-routing.md#ambient-reply-references-on-plain-tmux-targets-230).
 
+## Dictation filter
+
+On the Mac, `haild` observes the [configured apps](host-operations.md#dictation-on-the-host-mac-559)
+using Core Audio process notifications. Audio keeps flowing through the existing Privacy gate
+to RightyO. The daemon marks segments at admission, then tracks their actual positions on the
+child's PCM stream, including the effect of gap fill and dropped chunks. A turn overlapping
+dictation, or still being decided while input is active, is withheld as a whole. The host
+skips heard and overheard text, acknowledgements, voice actions and dispatch. A withheld
+request cannot authorize follow-ups. A fresh addressed turn can pass immediately after input stops.
+
+Later requests can cite withheld turns. The daemon removes those turns from the prompt,
+omits stale retention counts and drops the producer's formed summary when it could quote
+that context. The original events still have to pass all correlation and validation checks.
+Privacy controls, including child acknowledgements, keep their own state. Explicit text
+submissions are unaffected.
+
+This is a delivery filter. RightyO and its configured speech and attention providers may
+still process the audio. The daemon sees input activity and arriving segments, without a
+shared capture clock. It cannot recall earlier handoffs or identify delayed network audio
+that arrives entirely outside the observed recording interval.
+
 ## Ownership, bounds and refusal
 
 The consumer pins the supplied producer session and the target's opaque binding at startup. Version,
@@ -259,7 +280,8 @@ five-second watchdog scheduling grace.
 Only an `attend`/`system` request matching a previously admitted immutable final transcript and attention
 record can submit. Transcript and attention
 events alone do not send. Unknown or overlapping speakers remain context data. Prior turns must finish
-before the request starts and match previously admitted finalized transcript records; context is never silently truncated. Capabilities must advertise finalized-turn
+before the request starts and match previously admitted finalized transcript records. The host validates
+the complete context before applying the [dictation filter](#dictation-filter). Capabilities must advertise finalized-turn
 activation (or `disabled`), retained context, no partial transcript stream and `speakers` of either
 `anonymous` or `enrolled`; any other speakers value is refused at start. Transcription-only streams
 may advertise activation `disabled`; the consumer accepts their transcripts and refuses any request.

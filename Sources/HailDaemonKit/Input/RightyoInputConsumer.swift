@@ -623,6 +623,12 @@ public actor RightyoInputConsumer {
     /// True means handled: guarded delivery, or validation only when initialized with no host. An admitted `dismiss`
     /// delivers nothing and returns false; `lastDismissal` then says what it did.
     public func consume(_ event: RightyoInputEvent) async throws -> Bool {
+        try await consume(event, hold: false, withheld: [])
+    }
+}
+
+extension RightyoInputConsumer {
+    func consume(_ event: RightyoInputEvent, hold: Bool, withheld: Set<String>) async throws -> Bool {
         lastReceipt = nil
         lastDismissal = nil
         lastTaskProgressOwner = nil
@@ -630,7 +636,7 @@ public actor RightyoInputConsumer {
         (lastVoiceMedia, lastVoiceDestination, lastRouteRefusal, lastPrivacy) = (nil, nil, nil, nil)
         (lastPrivacyAck, lastDeliveryRefusal) = (nil, nil)
         do {
-            guard try admit(event) else { return false }
+            guard try admit(event, hold: hold) else { return false }
             if event.type == "override" { return true }
             try notePrivacy(event)
             guard event.type == "request", let requestID = event.requestId else { return false }
@@ -646,18 +652,26 @@ public actor RightyoInputConsumer {
             // counts; anyone else's is a request like any other. On an anonymous one any voice counts (see
             // `VoiceMute`): the mute is device-local and reversible.
             if let turn = event.turn, holdsPrivacy(turn) || holdsVoiceCommand(turn) { return false }
-            // Busy from addressing on: the route's binding lookup suspends, and no event may enter meanwhile.
-            busy = true
-            defer { busy = false }
-            if let turn = event.turn, await holdsTaskProgress(turn) { return false }
-            guard let address = await address(event.turn) else { return false }
-            return try await deliver(event, to: address, with: dispatcher)
+            return try await route(event, with: dispatcher, excluding: withheld)
+        } catch let pause as DictationStarted {
+            throw pause
         } catch {
             terminal = true
             failed = true
             throw error
         }
     }
+
+    private func route(_ event: RightyoInputEvent, with dispatcher: any RightyoDispatching,
+                       excluding withheld: Set<String>) async throws -> Bool {
+        // Busy from addressing on: the route's binding lookup suspends, and no event may enter meanwhile.
+        busy = true
+        defer { busy = false }
+        if let turn = event.turn, await holdsTaskProgress(turn) { return false }
+        guard let address = await address(event.turn) else { return false }
+        return try await deliver(event, to: address, with: dispatcher, excluding: withheld)
+    }
+
     /// Refuses a duplicate id or, on a live-only consumer, a non-live request; then claims the id. False means
     /// withdrawn by the speaker's dismissal before it arrived: never delivered, and the session goes on. That drop
     /// comes after both refusals, and a repeat of a dropped id is still a duplicate.
@@ -675,7 +689,7 @@ public actor RightyoInputConsumer {
         requests.insert(requestID)
         return true
     }
-    private func admit(_ event: RightyoInputEvent) throws -> Bool {
+    private func admit(_ event: RightyoInputEvent, hold: Bool) throws -> Bool {
         try event.validate(session: session, enrolled: speakers == "enrolled", budgetMs: streamBudgetMs)
         guard !busy else { throw RightyoInputError.invalidLifecycle }
         let fingerprint = try RightyoInputEvent.fingerprint(event)
@@ -705,11 +719,15 @@ public actor RightyoInputConsumer {
                 (privacyCapable, privacyAcks) = (duck >= 2, duck >= 3)
             }
         } else if !started { throw RightyoInputError.invalidLifecycle }
-        try correlate(event)
+        try correlate(event, hold: hold)
         sequence = event.sequence
         emittedAt = event.emittedAtMs
         seen[event.sequence] = fingerprint
-        return true
+        // Even a withheld request must prove provenance and consume its ID. Only delivery is gated.
+        if hold, event.type == "request", let id = event.requestId {
+            _ = try claim(id, provenance: event.turn?.provenance)
+        }
+        return !hold
     }
     public func finish() throws {
         guard terminal, !busy else { throw RightyoInputError.invalidLifecycle }
@@ -885,7 +903,7 @@ extension RightyoInputConsumer {
         default: throw RightyoInputError.invalidLifecycle
         }
     }
-    private func correlate(_ event: RightyoInputEvent) throws {
+    private func correlate(_ event: RightyoInputEvent, hold: Bool) throws {
         switch event.type {
         case "transcript":
             guard let turn = event.turn, finals.count < 1000, finals[turn.utteranceId] == nil else {
@@ -897,9 +915,9 @@ extension RightyoInputConsumer {
                 voiceprintOwners.insert(turn.utteranceId)
             }
         case "attention": try attention(event)
-        case "override": try supersede(event)
-        case "dismiss": try dismiss(event)
-        case "conversation": try conversation(event)
+        case "override": try supersede(event, hold: hold)
+        case "dismiss": try dismiss(event, hold: hold)
+        case "conversation": try conversation(event, hold: hold)
         case "request": try request(event)
         default: try requestOutcome(event)
         }
@@ -950,32 +968,32 @@ extension RightyoInputConsumer {
     /// refused (fail closed). The superseded id is recorded whether or not this consumer ever admitted it (a
     /// producer may supersede a request the host refused), idempotently, under the same cap as `requests`. A
     /// request already sent to the pane stays sent: this records precedence and refuses a later request with that id.
-    private func supersede(_ event: RightyoInputEvent) throws {
+    private func supersede(_ event: RightyoInputEvent, hold: Bool) throws {
         guard let requestID = event.supersededRequestId, let utterance = event.byUtteranceId,
               owners.contains(utterance), decided.contains(utterance),
               superseded.contains(requestID) || superseded.count < 1000 else {
             throw RightyoInputError.invalidEvent
         }
-        superseded.insert(requestID)
+        if !hold { superseded.insert(requestID) }
     }
     /// A `conversation` event (rightyo#82) is admitted only on a session that advertised `conversation`, and must cite
     /// admitted records: the speaker's own transcript, and for `engaged` the attention that named its request.
     /// It delivers nothing; the state is kept for status and counted.
-    private func conversation(_ event: RightyoInputEvent) throws {
+    private func conversation(_ event: RightyoInputEvent, hold: Bool) throws {
         guard conversational, let state = event.state, conversationStatus.changes < Int.max,
               event.reason != "request_ended" || requestOutcomes,
               event.utteranceId.map({ finals[$0] != nil }) ?? true,
               event.requestId.map({ attentions[$0] != nil }) ?? true else {
             throw RightyoInputError.invalidEvent
         }
-        conversationStatus = (state, conversationStatus.changes + 1)
+        if !hold { conversationStatus = (state, conversationStatus.changes + 1) }
     }
     /// A `dismiss` (rightyo#98) is admitted only on a session that advertised `dismissal`, and must cite an admitted
     /// transcript: a stop phrase's comes right after it, before its attention. Each listed id this consumer already
     /// delivered stays delivered (withdrawal is advisory); any other id, including one never seen, which is how
     /// RightyO names a request it withheld, is recorded so a later request with it is dropped, idempotently, under
     /// the same cap as `requests`. Scope and role only withhold or stop host action; they never grant any.
-    private func dismiss(_ event: RightyoInputEvent) throws {
+    private func dismiss(_ event: RightyoInputEvent, hold: Bool) throws {
         guard dismissible, let utterance = event.utteranceId, finals[utterance] != nil,
               let ids = event.withdrawnRequestIds, let scope = event.scope, let reason = event.reason else {
             throw RightyoInputError.invalidEvent
@@ -983,6 +1001,7 @@ extension RightyoInputConsumer {
         let delivered = ids.filter(requests.contains)
         let fresh = Set(ids).subtracting(requests).subtracting(withdrawn)
         guard withdrawn.count + fresh.count <= 1000 else { throw RightyoInputError.capacity }
+        guard !hold else { return }
         withdrawn.formUnion(fresh)
         lastDismissal = RightyoDismissReceipt(reason: reason, scope: scope, withdrawn: ids.count - delivered.count,
                                               alreadyDelivered: delivered.count,
@@ -1059,7 +1078,8 @@ extension RightyoInputConsumer {
     /// Any other failure (another refusal of the stream's own target, a refusal after handoff, audit, size,
     /// cancellation, listener stop) ends the consumer, as before.
     func deliver(
-        _ event: RightyoInputEvent, to address: Address, with dispatcher: any RightyoDispatching
+        _ event: RightyoInputEvent, to address: Address, with dispatcher: any RightyoDispatching,
+        excluding withheld: Set<String>
     ) async throws -> Bool {
         let evidence = RightyoGuardRefusal.current ?? RightyoGuardRefusal()
         evidence.hits.withLock { $0 = [] }
@@ -1067,11 +1087,14 @@ extension RightyoInputConsumer {
             try Task.checkCancellation()
             lastReceipt = try await RightyoGuardRefusal.$current.withValue(evidence) {
                 try await dispatcher.dispatch(
-                    text: event.prompt(speakers: speakers, target: address.target), target: address.target,
+                    text: event.prompt(speakers: speakers, target: address.target, excluding: withheld),
+                    target: address.target,
                     binding: address.binding, routed: address.route != nil
                 )
             }
             return true
+        } catch let pause as DictationStarted {
+            throw pause
         } catch RightyoInputError.confirmationRequired {
             return refuse(.confirmationRequired, at: address)
         } catch let refusal as LocalDispatchRefusal where !refusal.handedOff {

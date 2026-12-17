@@ -749,6 +749,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         /// Admit turns that are not `live-microphone`. Tests only; the daemon leaves it false.
         public var allowSynthetic: Bool
         public var timing: RightyoChildProcess.Timing
+        var dictation: DictationInputMonitor?
         /// How long daemon shutdown waits for runs still dispatching. Past it the daemon exits anyway: a tmux
         /// prompt still being typed may be left partly typed and unsubmitted in the pane (as #204's taint rule
         /// describes for an abandoned send); nothing is retried.
@@ -1048,7 +1049,9 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
                 guard let owner = state.newestConnection else { return nil }
                 reapplyOnLife(owner, in: &state)
             }
-            let admission = AudioAdmission(startID: state.newestStartID, privacy: state.privateAdmission(event))
+            // Stamp input before the bounded reload/start queue. It may drain after dictation stops.
+            let admission = AudioAdmission(startID: state.newestStartID, privacy: state.privateAdmission(event),
+                                           dictating: configuration.dictation?.active == true)
             let admitted = (event: event, admission: admission)
             // Shutting down: nothing more is queued (starts are refused inline as stopping).
             if state.shuttingDown { return admitted }
@@ -1205,6 +1208,7 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         if await !drain(within: configuration.shutdownGrace) {
             emit("ambient_shutdown_timeout", detail: "runs=\(liveRuns)")
         }
+        await configuration.dictation?.stop()
     }
 
     public func isLatest(stream: UUID, connection: UUID) -> Bool {
@@ -1310,6 +1314,7 @@ extension AmbientRightyoRouter {
     fileprivate struct AudioAdmission: Sendable {
         let startID: UInt64
         let privacy: PrivateAdmission?
+        let dictating: Bool
     }
 
     fileprivate typealias AdmittedAudio = (event: AmbientAudioEvent, admission: AudioAdmission)
@@ -1466,7 +1471,7 @@ extension AmbientRightyoRouter {
             return active.pipeline
         }
         guard let pipeline else { return }
-        let result = pipeline.send(audio: bytes, sequence: sequence)
+        let result = pipeline.send(audio: bytes, sequence: sequence, dictating: admission.dictating)
         // Refused input means the child is gone; overload still drops oldest audio without blocking the gate.
         if !result.accepted { inputClosed(stream, pipeline: pipeline) }
     }
@@ -1711,7 +1716,7 @@ extension AmbientRightyoRouter {
             onDismiss: dismissed(on: connection, target: target, listener: listener),
             onAcknowledge: acknowledged(on: connection, target: target, listener: listener, notices: notices)
         )
-        settings.gapClock = configuration.gapClock
+        (settings.dictation, settings.gapClock) = (configuration.dictation, configuration.gapClock)
         settings.privacyClock = configuration.privacyClock
         settings.onGapFill = { [weak self] in self?.reportGap($0) }
         (settings.replyControl, settings.onAcknowledgementSkipped) = (configuration.replyControl, skipped())

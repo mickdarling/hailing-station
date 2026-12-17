@@ -30,6 +30,19 @@ Dictation and Send never request a privacy change. Deliberately submitted text s
 private, as specified in [#1430](https://github.com/mickdarling/hailing-station/issues/1430).
 Do not use dictation detection as a privacy boundary.
 
+### Isolating the host filter (#559)
+
+The [daemon setting](../host-operations.md#dictation-on-the-host-mac-559) works independently of
+the Mac card. The indicator and 200 ms settle above belong to the local mask. The daemon adds no
+settle delay and does not report a host pause to the card.
+
+On an isolated test Mac, turn off the local mask and repeat the recording checks below with
+the host defaults. Check both Superwhisper and Apple Dictation. Confirm the process holding input
+during a real take, the idle flag between takes, and timing of both edges. Include a turn that
+straddles stop and a new addressed turn immediately after stop. Check that the new prompt contains
+no dictated context. Repeat with overlapping tools, with Privacy on and with an empty host list.
+Use a local speech backend and a disposable target.
+
 ## Physical qualification still required
 
 Use an isolated test Mac and a disposable session. Use synthetic phrases and retain only counts and
