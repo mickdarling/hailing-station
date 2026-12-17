@@ -252,9 +252,14 @@ On the Mac, `haild` observes the [configured apps](host-operations.md#dictation-
 using Core Audio process notifications. Audio keeps flowing through the existing Privacy gate
 to RightyO. The daemon marks segments at admission, then tracks their actual positions on the
 child's PCM stream, including the effect of gap fill and dropped chunks. A turn overlapping
-dictation, or still being decided while input is active, is withheld as a whole. The host
-skips heard and overheard text, acknowledgements, voice actions and dispatch. A withheld
-request cannot authorize follow-ups. A fresh addressed turn can pass immediately after input stops.
+dictation, or still being decided while input is active, is withheld from delivery. The host
+still checks each new transcript for a standalone Privacy command. A verified owner's
+“privacy mode” requests entry once, even if the command overlaps dictation or ends just
+before dictation starts and the transcript arrives during it. Wait for Privacy confirmation.
+
+The host skips heard and overheard text, request acknowledgements, other voice actions and
+dispatch. A withheld request cannot authorize follow-ups. A fresh addressed turn can pass
+immediately after input stops if Privacy is off.
 
 Later requests can cite withheld turns. The daemon removes those turns from the prompt,
 omits stale retention counts and drops the producer's formed summary when it could quote

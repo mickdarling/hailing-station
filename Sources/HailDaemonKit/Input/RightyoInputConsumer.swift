@@ -638,7 +638,6 @@ extension RightyoInputConsumer {
         do {
             guard try admit(event, hold: hold) else { return false }
             if event.type == "override" { return true }
-            try notePrivacy(event)
             guard event.type == "request", let requestID = event.requestId else { return false }
             guard try claim(requestID, provenance: event.turn?.provenance) else { return false }
             guard let dispatcher else { return true }
@@ -720,6 +719,8 @@ extension RightyoInputConsumer {
             }
         } else if !started { throw RightyoInputError.invalidLifecycle }
         try correlate(event, hold: hold)
+        // Check Privacy once after replay rejection and owner correlation, even for withheld transcripts.
+        try notePrivacy(event)
         sequence = event.sequence
         emittedAt = event.emittedAtMs
         seen[event.sequence] = fingerprint

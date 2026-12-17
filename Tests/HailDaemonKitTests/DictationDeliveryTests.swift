@@ -25,7 +25,7 @@ struct DictationDeliveryTests {
             config.onAcknowledge = { _ in self.note("ack") }
             config.onHeard = { _ in self.note("heard") }
             config.onOverheard = { _, _, _ in self.note("overheard") }
-            config.onVoiceDuck = { _ in self.note("privacy") }
+            config.onVoiceDuck = { self.note($0 == .enter ? "enter" : "privacy") }
             config.startPrivate = privateStart
             config.replyControl = privateStart
             return try RightyoAmbientPipeline(configuration: config, dispatcher: dispatcher)
@@ -98,6 +98,29 @@ struct DictationDeliveryTests {
         pipeline.finishInput()
         let result = try await pipeline.run()
         #expect(result.delivered == 0 && recorder.events == ["overheard", "overheard"])
+        #expect(await recorder.dispatcher.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func verifiedPrivacyEntrySurvivesDictationHold(overlap: Bool) async throws {
+        let script = AmbientPrivacyEntryTests.fixture(saying: "privacy mode", advertises: true)
+        let fake = try AmbientPrivacyAudioGateTests.fake("/bin/cat > /dev/null\n" + script)
+        defer { fake.cleanUp() }
+        let source = FakeDictationSource(), recorder = Recorder()
+        let pipeline = try recorder.pipeline(fake, monitor: source.monitor())
+
+        // The owner's command spans [1000, 2000). Stop halfway through it, or start just
+        // after it ends. The child emits the transcript and its request only after EOF.
+        source.set(overlap)
+        #expect(pipeline.send(audio: Data(repeating: 1, count: 48_000)))
+        source.set(false)
+        #expect(pipeline.send(audio: Data(repeating: 1, count: 16_000)))
+        source.set(!overlap)
+        pipeline.finishInput()
+        let result = try await pipeline.run()
+        #expect(result.child.writtenBytes == 64_000)
+        #expect(recorder.events == ["enter"])
+        #expect(result.delivered == 0)
         #expect(await recorder.dispatcher.requests.isEmpty)
     }
 
