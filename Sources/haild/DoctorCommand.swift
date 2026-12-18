@@ -31,6 +31,14 @@ func doctor() async -> Never {
     let report = await healthReport()
     print(DaemonInfo.banner)
     doctorLines(report).forEach { print($0) }
+    if let policy = try? PolicyFile.standard().load() {
+        let terminal = TmuxAdapter(runner: ProcessCommandRunner(), tmux: tmuxPath, pollInterval: nil)
+        let count = await terminal.wrappedAgentCount(in: policy)
+        if count > 0 {
+            print("WARN  tmux_wrapper  shell-wrapped agent targets: \(count)")
+            print("      fix: launch with exec <agent> and set tmux remain-on-exit on to avoid a fallback shell")
+        }
+    }
     exit(report.healthy ? 0 : 1)
 }
 

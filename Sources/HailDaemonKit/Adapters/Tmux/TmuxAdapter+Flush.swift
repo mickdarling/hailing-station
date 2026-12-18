@@ -3,7 +3,7 @@
 import Foundation
 
 /// The unsent text in an agent's prompt, as `haild targets flush` reads it (#894 ask 1): the cursor row's text after the
-/// prompt marker (`>` or `❯`, at column 0 or inside a `│ ` box), trailing blanks and a closing `│` removed. The text
+/// prompt marker (`>`, `❯` or `›`, at column 0 or inside a `│ ` box), trailing blanks and a closing `│` removed. The text
 /// is the owner's to recover, so it goes to the terminal only, never to a log, OSLog or the audit log.
 public struct TmuxPromptDraft: Sendable, Equatable {
     public let text: String
@@ -28,8 +28,8 @@ public enum TmuxFlushRefusal: String, Error, Sendable, Equatable {
     public var message: String {
         switch self {
         case .unreadable: "the pane could not be read"
-        case .notAgent: "the pane is not running Claude Code or Codex"
-        case .noMarker: "the cursor row has no prompt marker (> or ❯): the pane is not at a prompt, or the draft wraps"
+        case .notAgent: "the pane is not running a recognized Antigravity, Claude Code or Codex session"
+        case .noMarker: "no prompt marker (>, ❯ or ›) on the cursor row. Check for a wrapped draft"
         case .multiLine: "the draft spans more than one line; clear it by hand"
         case .placeholder: "the draft holds a collapsed paste ([Pasted text #N]); clear it by hand"
         case .changed: "the draft changed after it was shown; run the flush again"
@@ -91,7 +91,7 @@ public struct TmuxFlushRedraw: Sendable {
 }
 
 extension PaneObservation {
-    static let promptMarkers: Set<Character> = [">", "❯"]
+    static let promptMarkers: Set<Character> = [">", "❯", "›"]
     /// The prompt draft at the cursor (#894). Refused, rather than guessed, when the cursor row has no marker at
     /// column 0 (or right after a `│ ` box edge), when a later row before the input's bottom rule is indented to the
     /// draft (a second line), or when the draft holds a paste placeholder.
@@ -174,7 +174,7 @@ enum TmuxFlushKey: String {
 
 extension TmuxAdapter {
     /// Foreground commands whose prompt drafts can be read and flushed.
-    static let agentCommands = ["claude", "claude.exe", "codex"]
+    static let agentCommands = ["claude", "claude.exe", "codex", "agy"]
 
     static var isAgentFormat: String {
         let tests = agentCommands.map { "#{==:#{pane_current_command},\($0)}" }
@@ -184,7 +184,7 @@ extension TmuxAdapter {
     /// The draft in `target`'s prompt, read only (#894). Refused for a pane that is not an agent.
     public func promptDraft(_ target: String, binding: String?) async throws -> TmuxPromptDraft {
         let session = try await verified(target, binding: binding)
-        return try await readDraft(session.paneID)
+        return try await readDraft(session.paneID, wrapper: TmuxWrappedAgent(session))
     }
 
     /// Clears `draft` from `target`'s prompt, if it is still the draft there (#894): `End`, a fresh look that must
@@ -198,10 +198,11 @@ extension TmuxAdapter {
     ) async throws -> TmuxFlushResult {
         let session = try await verified(target, binding: binding)
         let pane = session.paneID
-        let current = try await readDraft(pane)
+        let wrapper = TmuxWrappedAgent(session)
+        let current = try await readDraft(pane, wrapper: wrapper)
         guard current.text == draft.text else { throw TmuxFlushRefusal.changed }
         _ = try await verified(target, binding: session.binding)
-        try await sendToAgent(pane, [.end])
+        try await sendToAgent(pane, wrapper: wrapper, [.end])
         guard let ended = await observePane(pane) else { throw TmuxFlushRefusal.unreadable }
         // The live input is the cursor row (a transcript row above may also start with a marker); it must not move.
         let moved = try ended.promptDraft()
@@ -211,7 +212,7 @@ extension TmuxAdapter {
             return TmuxFlushResult(clearedCharacters: 0, remainder: TmuxFlushResult.remainder(of: ended))
         }
         _ = try await verified(target, binding: session.binding)
-        try await sendToAgent(pane, Array(repeating: .backspace, count: count))
+        try await sendToAgent(pane, wrapper: wrapper, Array(repeating: .backspace, count: count))
         // Looks only, until the redraw shows an empty prompt or the limit passes; nothing more is sent.
         var remainder = TmuxFlushResult.remainder(of: await observePane(pane))
         var waited = Duration.zero
@@ -223,8 +224,9 @@ extension TmuxAdapter {
         return TmuxFlushResult(clearedCharacters: count, remainder: remainder)
     }
 
-    private func readDraft(_ pane: String) async throws -> TmuxPromptDraft {
-        let probe = ["display-message", "-p", "-t", pane, Self.isAgentFormat]
+    private func readDraft(_ pane: String, wrapper: TmuxWrappedAgent?) async throws -> TmuxPromptDraft {
+        let probe = wrapper?.guarded("display-message -p 1", refusal: "display-message -p 0")
+            ?? ["display-message", "-p", "-t", pane, Self.isAgentFormat]
         let agent = try await tmux(probe, failure: AdapterError.captureFailed)
         guard agent.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "1" else {
             throw TmuxFlushRefusal.notAgent
@@ -235,16 +237,16 @@ extension TmuxAdapter {
 
     /// `keys` to `pane` in one `send-keys`, only while its foreground command is an agent: the tmux server checks and
     /// sends in one command, so nothing reaches a shell that took the agent's place.
-    private func sendToAgent(_ pane: String, _ keys: [TmuxFlushKey]) async throws {
+    private func sendToAgent(_ pane: String, wrapper: TmuxWrappedAgent?, _ keys: [TmuxFlushKey]) async throws {
         guard pane.hasPrefix("%"), pane.dropFirst().allSatisfy(\.isNumber), !keys.isEmpty else {
             throw AdapterError.deliveryFailed("unexpected tmux pane name")
         }
         let refused = "hail-flush-not-agent"
         let send = (["send-keys", "-t", pane] + keys.map(\.rawValue)).joined(separator: " ")
-        let result = try await tmux(
-            ["if-shell", "-F", "-t", pane, Self.isAgentFormat, send, "display-message -p \(refused)"],
-            failure: AdapterError.deliveryFailed
-        )
+        let refusal = "display-message -p \(refused)"
+        let arguments = wrapper?.guarded(send, refusal: refusal)
+            ?? ["if-shell", "-F", "-t", pane, Self.isAgentFormat, send, refusal]
+        let result = try await tmux(arguments, failure: AdapterError.deliveryFailed)
         if result.stdout.contains(refused) { throw TmuxFlushRefusal.notAgent }
     }
 }

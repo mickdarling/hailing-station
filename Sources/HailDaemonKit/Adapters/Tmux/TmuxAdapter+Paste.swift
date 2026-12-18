@@ -236,10 +236,13 @@ final class TmuxSubmissionTicket: Sendable {
         classification = control.classification
         if classification == .framedPaste {
             // The tmux server checks the foreground command in the same command as each write.
-            let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat,
-                         "display-message -p \(Self.shellRefusalMarker)"]
-            paste = probe + ["paste-buffer -p -d -b \(buffer) -t \(pane)"]
-            enter = probe + ["send-keys -t \(pane) Enter"]
+            let wrapper = TmuxWrappedAgent(session)
+            let refusal = "display-message -p \(Self.shellRefusalMarker)"
+            let probe = ["if-shell", "-F", "-t", pane, Self.isRawShellFormat, refusal]
+            let insert = "paste-buffer -p -d -b \(buffer) -t \(pane)"
+            let submit = "send-keys -t \(pane) Enter"
+            paste = wrapper?.guarded(insert, refusal: refusal) ?? probe + [insert]
+            enter = wrapper?.guarded(submit, refusal: refusal) ?? probe + [submit]
         } else {
             paste = ["paste-buffer", "-p", "-d", "-b", buffer, "-t", pane]
             enter = ["send-keys", "-t", pane, "Enter"]
