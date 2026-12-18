@@ -49,7 +49,6 @@ extension ShellWindowUITestSupport {
         }
         #endif
         let orientation = XCUIDevice.shared.orientation
-        if device == "ipad" { XCUIDevice.shared.orientation = ipadPortrait ? .portrait : .landscapeLeft }
         #endif
         let reset = baseArguments + ["-reset-station-state"]
         addTeardownBlock { @MainActor in
@@ -65,9 +64,26 @@ extension ShellWindowUITestSupport {
         launchStation(app)
         #if os(macOS)
         XCTAssertEqual(app.windows.matching(identifier: "station").count, 1, "There must be one Station window")
+        #else
+        // Rotate the running app so cold launch and SpringBoard rotation cannot overlap.
+        if device == "ipad" { orientPadWindow(in: app, portrait: ipadPortrait) }
         #endif
         return app
     }
+
+    #if os(iOS)
+    private func orientPadWindow(in app: XCUIApplication, portrait: Bool) {
+        XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeLeft
+        let oriented = NSPredicate { element, _ in
+            guard let window = element as? XCUIElement, window.exists else { return false }
+            let frame = window.frame
+            return !frame.isEmpty && (portrait ? frame.height > frame.width : frame.width > frame.height)
+        }
+        let ready = XCTNSPredicateExpectation(predicate: oriented, object: stationWindow(in: app))
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed,
+                       "Station window must finish rotating before checking the iPad layout")
+    }
+    #endif
 
     func launchStation(_ app: XCUIApplication) {
         #if os(macOS)
