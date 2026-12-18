@@ -89,3 +89,43 @@ extension ShellWindowStationScreenTests {
     }
 }
 #endif
+
+#if STATION_UI_FIXTURES
+extension ShellWindowStationScreenTests {
+    /// The sessionAudio seed uses an in-memory peer and synthetic capture on both platforms.
+    @MainActor
+    func testMoveConversationStaysInlineWhenListeningAndScrolling() {
+        let app = launchStation(shellEnabled: true, arguments: ["-seed-station-screen", "sessionAudio",
+                                                                "-seed-conversation", "20"])
+        let window = stationWindow(in: app)
+        let rail = element("station.listening-privacy-rail", in: window)
+        let move = element("station.ambient-listen-here", in: window)
+        let privacy = element("station.rail.privacy", in: window)
+        waitUntilHittable(rail)
+        XCTAssertTrue(move.waitForExistence(timeout: 5))
+        XCTAssertEqual(move.label, "Move conversation here")
+        let initial = move.frame
+        activate(destinationPicker(in: app))
+        activate(element("Studio Mac · Workbench", in: app))
+        activate(rail)
+        XCTAssertTrue(element("station.ambient-speaking", in: app).waitForExistence(timeout: 8))
+        XCTAssertFalse(move.isEnabled)
+        let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.55))
+        #if os(macOS)
+        start.scroll(byDeltaX: 0, deltaY: -240)
+        #else
+        start.press(forDuration: 0.1, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.2)))
+        #endif
+        for control in [rail, move, privacy] {
+            XCTAssertTrue(control.exists && window.frame.contains(control.frame))
+            XCTAssertEqual(control.frame.midY, initial.midY, accuracy: 1)
+            #if os(iOS)
+            XCTAssertGreaterThanOrEqual(min(control.frame.height, control.frame.width), 44)
+            #endif
+        }
+        XCTAssertEqual(move.frame.midX, initial.midX, accuracy: 1)
+        XCTAssertLessThanOrEqual(rail.frame.maxX, move.frame.minX)
+        XCTAssertLessThanOrEqual(move.frame.maxX, privacy.frame.minX)
+    }
+}
+#endif

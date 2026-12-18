@@ -11,9 +11,9 @@ import Testing
         #expect(AmbientHandoff.movedAway(to: "mac").status == "Listening moved to Mac")
         #expect(AmbientHandoff.movedAway(to: nil).status == "Listening moved to another device")
         #expect(AmbientHandoff.movedAway(to: "Mick's iPad").status == "Listening moved to another device")
-        #expect(AmbientHandoff.listenHereTitle == "Listen here")
+        #expect(AmbientHandoff.listenHereTitle == "Move conversation here")
         #expect(AmbientHandoff.movedAway(to: "pad").accessibilityLabel
-            == "Listening moved to iPad. Tap Listen here to listen on this device instead.")
+            == "Listening moved to iPad. Tap Move conversation here to move listening and replies here.")
     }
 
     @Test func theDeviceThatTookListeningOverConfirmsItCalmly() {
@@ -101,7 +101,7 @@ import Testing
         #expect(harness.unexpectedStops.isEmpty)
         #expect(harness.controller.stopReason?.contains("host ended") == false)
 
-        // "Listen here" simply starts listening again on this device.
+        // "Move conversation here" simply starts listening again on this device.
         harness.refusal = nil
         await harness.controller.turnOn(for: current)
         #expect(harness.controller.isListening)

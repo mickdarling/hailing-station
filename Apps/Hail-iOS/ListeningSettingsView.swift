@@ -48,7 +48,7 @@ struct ListeningSettingsState {
             detail = "Use Station to review the ambient listening controls."
             return
         }
-        request = controller.isOn ? .on : .off
+        request = controller.ambientEnabled ? .on : .off
         if controller.reconnect.isPending {
             activity = .reconnecting
             detail = "Ambient capture may continue while the connection restores. Delivery is not confirmed."
@@ -60,9 +60,9 @@ struct ListeningSettingsState {
             detail = controller.handoff?.status
         } else if let handoff = controller.handoff, case .movedAway = handoff {
             activity = .movedAway
-            detail = handoff.status
+            detail = controller.ambientEnabled ? "Ambient armed. \(handoff.status)." : handoff.status
         } else {
-            activity = controller.isOn ? .requested : .off
+            activity = controller.ambientEnabled ? .requested : .off
             detail = controller.stopReason
         }
     }

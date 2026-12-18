@@ -62,8 +62,8 @@ enum ListeningBarStyle: Equatable, Sendable {
 /// listening/privacy sheet. It renders a `ListeningPrivacyRailState` and has one action: asking for that sheet. It
 /// never starts, stops or changes listening, privacy, a target or a route.
 ///
-/// The glyph is the microphone indicator itself, so a private tone never hides a live microphone's red. At ordinary
-/// text sizes the rail is at least 44 pt tall; at accessibility sizes it wraps and grows, with no truncation.
+/// The microphone glyph stays visible at every width. Prefer full text, then a short label or the status symbol.
+/// VoiceOver and the expanded detail keep the full meaning even at accessibility sizes.
 struct ListeningPrivacyRailView: View {
     @Environment(\.stationPalette) private var palette
     let state: ListeningPrivacyRailState
@@ -82,23 +82,19 @@ struct ListeningPrivacyRailView: View {
         Button {
             isDetailPresented.toggle()
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 4) {
                 MicLiveIndicatorView(state: state.mic)
-                Image(systemName: symbol)
-                    .foregroundStyle(tone.ink)
-                    .imageScale(.medium)
-                Text(summary)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(state.tone == .neutral ? palette[.textPrimary] : tone.ink)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(tone.ink)
+                ViewThatFits(in: .horizontal) {
+                    Label(summary, systemImage: symbol).font(.subheadline.weight(.semibold)).fixedSize()
+                    Text(summary).font(.footnote.weight(.semibold)).fixedSize()
+                    Text(summary).font(.caption.weight(.semibold)).fixedSize()
+                    Text(shortSummary).font(.caption.weight(.semibold)).fixedSize()
+                    Image(systemName: symbol)
+                }
+                .foregroundStyle(state.tone == .neutral ? palette[.textPrimary] : tone.ink)
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: minimumHeight, alignment: .leading)
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity, minHeight: max(44, minimumHeight), alignment: .leading)
             .background(tone.fill, in: .rect(cornerRadius: 12))
             .contentShape(.rect(cornerRadius: 12))
         }
@@ -117,6 +113,11 @@ struct ListeningPrivacyRailView: View {
         if state.kind == .off { return "Microphone off" }
         if state.kind == .recording, let listeningDevice { return "Listening on this \(listeningDevice)" }
         return state.summary
+    }
+
+    private var shortSummary: String {
+        if state.kind == .recording, let listeningDevice { return "This \(listeningDevice)" }
+        return summary
     }
 
     var spokenSummary: String { barStyle == .onAir ? "\(summary), on air" : summary }

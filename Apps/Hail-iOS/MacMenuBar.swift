@@ -7,12 +7,14 @@ import SwiftUI
 /// through the window's own ambient card, so it is available only while the window shows one.
 struct MacMenuBarContent: View {
     let status: StationMenuStatus
+    @AppStorage("ambientEnabled") private var ambientEnabled = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Text(status.summary)
         Divider()
-        Toggle("Ambient Listening", isOn: Binding(get: { status.listening.isOn }, set: { status.setListening($0) }))
+        Toggle("Ambient Listening", isOn: Binding(
+            get: { ambientEnabled || status.listening.isOn }, set: { status.setListening($0) }))
             .disabled(!status.canToggleListening)
         Button("Open Hailing Station") {
             openWindow(id: MacMenuBar.windowID)
