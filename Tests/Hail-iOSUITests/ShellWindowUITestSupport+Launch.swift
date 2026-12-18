@@ -3,6 +3,23 @@ import XCTest
 import AppKit
 #endif
 
+#if os(iOS) && targetEnvironment(simulator)
+@MainActor
+private enum PadSimulator {
+    private static var ready = false
+
+    // Xcode installs Station on its first launch request. On a cold iPad, wait for
+    // SpringBoard to handle input before starting that request's own timeout.
+    static func prepareForFirstLaunch() {
+        guard !ready else { return }
+        XCUIDevice.shared.press(.home)
+        let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        ready = home.icons.firstMatch.waitForExistence(timeout: 20)
+        XCTAssertTrue(ready, "iPad Home Screen did not appear")
+    }
+}
+#endif
+
 enum ClassicStationFixture {
     static let seed = "-seed-classic-shell"
     static let resetArguments = ["-reset-station-state", seed]
@@ -49,12 +66,12 @@ extension ShellWindowUITestSupport {
         }
         #endif
         let orientation = XCUIDevice.shared.orientation
+        #if targetEnvironment(simulator)
+        if device == "ipad" { PadSimulator.prepareForFirstLaunch() }
+        #endif
         #endif
         let reset = baseArguments + ["-reset-station-state"]
         addTeardownBlock { @MainActor in
-            app.terminate()
-            app.launchArguments = reset
-            app.launch()
             app.terminate()
             #if os(iOS)
             XCUIDevice.shared.orientation = orientation
@@ -62,6 +79,12 @@ extension ShellWindowUITestSupport {
         }
         app.launchArguments = reset + arguments
         launchStation(app)
+        // Teardown runs in reverse order. Only relaunch to clear state after a successful launch.
+        addTeardownBlock { @MainActor in
+            app.terminate()
+            app.launchArguments = reset
+            app.launch()
+        }
         #if os(macOS)
         XCTAssertEqual(app.windows.matching(identifier: "station").count, 1, "There must be one Station window")
         #else
