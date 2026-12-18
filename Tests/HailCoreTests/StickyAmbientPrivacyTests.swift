@@ -111,6 +111,28 @@ import Testing
         await first.close()
     }
 
+    @Test func reconnectWithoutSetPrivacyAutomaticallyRestoresStickyCapture() async throws {
+        let device = try StickyAmbientDevice()
+        defer { device.clean() }
+        let rig = device.rig
+        rig.capabilities.removeAll { $0 == DuckMode.privacySwitchCapability }
+        device.reopen()
+        try await rig.start(listening: false)
+        let original = try device.binding
+        await device.owner.turnOn(for: original)
+        #expect(try await !device.nextSegment().isResume)
+        try await rig.drop()
+        #expect(device.saved && device.owner.reconnect.isPending)
+        try await rig.reconnect(selectTarget: false)
+        try await rig.confirmAutomaticSelection()
+        try await waitUntil { @MainActor in device.owner.binding != original }
+        #expect(!rig.store.canSetPrivacy(original.hostID))
+        #expect(device.saved && device.owner.ambientEnabled)
+        try #require(device.owner.isListening && device.capture.startCount == 1)
+        #expect(try await device.nextSegment().isResume)
+        await device.close()
+    }
+
     @Test func reconnectWithoutModeSnapshotCannotAutomaticallySendAudio() async throws {
         let device = try StickyAmbientDevice()
         defer { device.clean() }

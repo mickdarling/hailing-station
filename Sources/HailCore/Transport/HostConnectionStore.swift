@@ -1307,11 +1307,12 @@ extension AmbientListeningController {
               store.ambientBinding(host: host, targetID: binding.targetID) == binding,
               !store.privacyHolds.contains(host), store.privacyLocal[host]?.request == nil,
               store.duckMode[host]?.on != true else { return false }
+        if !store.canSetPrivacy(host) { return true }
         if store.privacySwitch(host).shown == .confirmedNotPrivate { return true }
         // Without mode_snapshot the first privacy notice can require an open stream. Only an owner action
         // (the toggle or Move) can start it without confirmation, never a saved preference or a resume.
         guard !automatic, let snapshot = store.snapshots[host] else { return false }
-        return !store.canSetPrivacy(host) || !snapshot.capabilities.contains(ModeSnapshot.capability)
+        return !snapshot.capabilities.contains(ModeSnapshot.capability)
     }
 
     /// A fresh foreground card and a confirmed privacy exit can restore the last active selection.
