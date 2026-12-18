@@ -136,26 +136,6 @@ actor SleepRecorder {
     func sleep(_ duration: Duration) { durations.append(duration) }
 }
 
-actor SleepGate {
-    private var waiter: UnsafeContinuation<Void, any Error>?
-    let firstSleep = AsyncStream<Void>.makeStream()
-
-    func sleep(_: Duration) async throws {
-        // See ScriptedSocket.receive(): actor ownership provides exact-once resume.
-        try await withUnsafeThrowingContinuation {
-            waiter = $0
-            firstSleep.continuation.finish()
-        }
-    }
-
-    func isWaiting() -> Bool { waiter != nil }
-
-    func fire() {
-        waiter?.resume()
-        waiter = nil
-    }
-}
-
 final class TestInstantClock: @unchecked Sendable {
     private let lock = NSLock()
     private var instant = ContinuousClock().now

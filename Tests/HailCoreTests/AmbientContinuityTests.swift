@@ -1,5 +1,6 @@
 import Foundation
 import HailProtocol
+import Synchronization
 import Testing
 @testable import HailCore
 
@@ -73,11 +74,23 @@ import Testing
         let capture = FakeAudioCapture()
         let offered = SentAudio()
         let wait = SleepGate()
+        let initialStreamID = Mutex<UUID?>(nil)
         let streamer = AmbientAudioStreamer(capture: capture) { audio in
-            if !audio.isResume { throw HostConnectionFailure.notReady }
+            // Only the opener of a resumed stream carries isResume.
+            let isInitialStream = initialStreamID.withLock { id in
+                if id == nil { id = audio.streamID }
+                return audio.streamID == id
+            }
+            if isInitialStream { throw HostConnectionFailure.notReady }
             await offered.send(audio)
         }
+        var recoveryCalls = 0
         streamer.recovery = { _ in
+            recoveryCalls += 1
+            guard recoveryCalls == 1 else {
+                Issue.record("Unexpected second recovery after transport suspension")
+                return false
+            }
             try? await wait.sleep(.zero)
             return false
         }
@@ -92,6 +105,7 @@ import Testing
         for _ in 0..<6 { try capture.yield(sineBuffer()) }
         try await waitUntil { await !offered.payloads.isEmpty }
         await streamer.stop()
+        #expect(recoveryCalls == 1)
         let first = try #require(await offered.payloads.first)
         #expect(first.isResume && first.sequence == 0 && capture.startCount == 1)
     }
