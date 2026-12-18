@@ -3,6 +3,23 @@ import XCTest
 import AppKit
 #endif
 
+#if os(iOS) && targetEnvironment(simulator)
+@MainActor
+private enum PadSimulator {
+    private static var ready = false
+
+    // Xcode installs Station on its first launch request. On a cold iPad, wait for
+    // SpringBoard to handle input before starting that request's own timeout.
+    static func prepareForFirstLaunch() {
+        guard !ready else { return }
+        XCUIDevice.shared.press(.home)
+        let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        ready = home.icons.firstMatch.waitForExistence(timeout: 20)
+        XCTAssertTrue(ready, "iPad Home Screen did not appear")
+    }
+}
+#endif
+
 enum ClassicStationFixture {
     static let seed = "-seed-classic-shell"
     static let resetArguments = ["-reset-station-state", seed]
@@ -49,13 +66,12 @@ extension ShellWindowUITestSupport {
         }
         #endif
         let orientation = XCUIDevice.shared.orientation
-        if device == "ipad" { XCUIDevice.shared.orientation = ipadPortrait ? .portrait : .landscapeLeft }
+        #if targetEnvironment(simulator)
+        if device == "ipad" { PadSimulator.prepareForFirstLaunch() }
+        #endif
         #endif
         let reset = baseArguments + ["-reset-station-state"]
         addTeardownBlock { @MainActor in
-            app.terminate()
-            app.launchArguments = reset
-            app.launch()
             app.terminate()
             #if os(iOS)
             XCUIDevice.shared.orientation = orientation
@@ -63,11 +79,34 @@ extension ShellWindowUITestSupport {
         }
         app.launchArguments = reset + arguments
         launchStation(app)
+        // Teardown runs in reverse order. Only relaunch to clear state after a successful launch.
+        addTeardownBlock { @MainActor in
+            app.terminate()
+            app.launchArguments = reset
+            app.launch()
+        }
         #if os(macOS)
         XCTAssertEqual(app.windows.matching(identifier: "station").count, 1, "There must be one Station window")
+        #else
+        // Rotate the running app so cold launch and SpringBoard rotation cannot overlap.
+        if device == "ipad" { orientPadWindow(in: app, portrait: ipadPortrait) }
         #endif
         return app
     }
+
+    #if os(iOS)
+    private func orientPadWindow(in app: XCUIApplication, portrait: Bool) {
+        XCUIDevice.shared.orientation = portrait ? .portrait : .landscapeLeft
+        let oriented = NSPredicate { element, _ in
+            guard let window = element as? XCUIElement, window.exists else { return false }
+            let frame = window.frame
+            return !frame.isEmpty && (portrait ? frame.height > frame.width : frame.width > frame.height)
+        }
+        let ready = XCTNSPredicateExpectation(predicate: oriented, object: stationWindow(in: app))
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed,
+                       "Station window must finish rotating before checking the iPad layout")
+    }
+    #endif
 
     func launchStation(_ app: XCUIApplication) {
         #if os(macOS)

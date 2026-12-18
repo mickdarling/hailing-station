@@ -2,7 +2,7 @@ import Foundation
 import HailProtocol
 
 /// Ambient take-over as the station shows it (#366). The most recent device to start ambient listening on a host
-/// holds it. The device that lost it is not in error: it shows where listening went and offers "Listen here". The
+/// holds it. The device that lost it is not in error: it shows where listening went and offers "Move conversation here". The
 /// device that took it shows a brief, calm confirmation. Devices are named by class only.
 public enum AmbientHandoff: Sendable, Equatable {
     /// Listening moved to another device of class `to` (`phone`, `pad`, `mac`, or nil when unknown).
@@ -11,7 +11,7 @@ public enum AmbientHandoff: Sendable, Equatable {
     case movedHere(from: String?)
 
     /// The one-tap action on the device that lost listening. It starts listening here, the same take-over in reverse.
-    public static let listenHereTitle = "Listen here"
+    public static let listenHereTitle = "Move conversation here"
     /// How long the confirmation on the device that took over stays up.
     public static let confirmationDuration: Duration = .seconds(4)
 
@@ -28,7 +28,7 @@ public enum AmbientHandoff: Sendable, Equatable {
     /// A spoken label for VoiceOver, with the action on the device that lost listening.
     public var accessibilityLabel: String {
         switch self {
-        case .movedAway: "\(status). Tap \(Self.listenHereTitle) to listen on this device instead."
+        case .movedAway: "\(status). Tap \(Self.listenHereTitle) to move listening and replies here."
         case .movedHere: status
         }
     }

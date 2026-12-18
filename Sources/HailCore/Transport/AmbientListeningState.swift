@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -105,5 +106,63 @@ extension AmbientListeningState.StopReason {
         case is URLError, is POSIXError: return .legacy(.socketBindingLost)
         default: return .legacy(.sendFailed)
         }
+    }
+}
+
+/// Station's local choice outlives a live intent (#1615). A saved On alone never authorizes a new destination.
+/// Keep a fingerprint of the last active selection so a relaunch can match it without duplicating its address.
+@MainActor
+@Observable
+final class AmbientListeningPreference {
+    private let defaults: UserDefaults
+    private static let enabledKey = "ambientEnabled"
+    private static let destinationKey = "ambient.lastDestination"
+    private static let awayKey = "ambient.movedTo"
+    private(set) var enabled: Bool
+    var explicitlyOff: Bool { !enabled && defaults.object(forKey: Self.enabledKey) != nil }
+
+    init(_ defaults: UserDefaults) {
+        self.defaults = defaults
+        enabled = defaults.bool(forKey: Self.enabledKey)
+    }
+
+    func choose(_ value: Bool) {
+        forgetDestination()
+        enabled = value
+        defaults.set(value, forKey: Self.enabledKey)
+    }
+
+    func remember(_ binding: AmbientAudioBinding) {
+        guard enabled else { return }
+        defaults.set(fingerprint(binding), forKey: Self.destinationKey)
+        defaults.removeObject(forKey: Self.awayKey)
+    }
+
+    func stopped(_ reason: AmbientListeningState.StopReason, handoff: AmbientHandoff?) {
+        if case .movedAway(let kind) = handoff, enabled {
+            defaults.set(kind ?? "unknown", forKey: Self.awayKey)
+        } else if reason != .privacyStop {
+            forgetDestination()
+        }
+    }
+
+    func matches(_ binding: AmbientAudioBinding) -> Bool {
+        enabled && defaults.data(forKey: Self.destinationKey) == fingerprint(binding)
+    }
+
+    var away: AmbientHandoff? {
+        guard let kind = defaults.string(forKey: Self.awayKey) else { return nil }
+        return .movedAway(to: kind == "unknown" ? nil : kind)
+    }
+
+    private func forgetDestination() {
+        defaults.removeObject(forKey: Self.destinationKey)
+        defaults.removeObject(forKey: Self.awayKey)
+    }
+
+    private func fingerprint(_ binding: AmbientAudioBinding) -> Data {
+        let fields = [binding.hostID, binding.endpointURL ?? "", binding.targetID]
+        let encoded = fields.map { "\($0.utf8.count):\($0)" }.joined()
+        return Data(SHA256.hash(data: Data(encoded.utf8)))
     }
 }

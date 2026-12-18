@@ -223,7 +223,7 @@ struct AmbientListeningCard<Content: View>: View {
     }
 }
 
-/// The toggle starts off on launch. It starts only in the foreground, keeps capture alive through the background
+/// Station remembers the toggle locally. It starts only in the foreground, keeps capture alive through the background
 /// and guarded transport restore (#904), and stops on a real destination loss or the owner's off. Card disappearance
 /// during recovery is not an owner stop. Replies play while it is on (#227) through
 /// the capture's echo canceller, so the mic stays open and Mick can talk over them (#269). "Mask mic while
@@ -254,7 +254,7 @@ struct AmbientListeningCardContent: View {
         self.echoGuard = echoGuard
         self.connections = connections
         let controller = connections.ambientController ?? AmbientListeningController(
-            requestPermission: requestMicrophonePermission,
+            preferenceDefaults: .standard, requestPermission: requestMicrophonePermission,
             makeStreamer: { send in
                 try await audioSession.activate()
                 #if os(macOS) && !SWIFT_PACKAGE
@@ -281,14 +281,14 @@ struct AmbientListeningCardContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: Binding(get: { controller.isOn }, set: { on in
+            Toggle(isOn: Binding(get: { controller.ambientEnabled }, set: { on in
                 if on { AmbientStopNotifier.requestAuthorization() }
                 Task { on ? await controller.turnOn(for: binding) : await controller.turnOff() }
             })) {
                 Label("Ambient listening", systemImage: "ear")
                     .font(.headline)
             }
-            .disabled(currentBinding == nil && !controller.isOn)
+            .disabled(!controller.ambientEnabled && !controller.canStart(binding))
             .accessibilityIdentifier("station.ambient-toggle")
             Toggle("Mask mic while speaking", isOn: $masksDuringReplies)
                 .font(.subheadline)
@@ -336,7 +336,7 @@ struct AmbientListeningCardContent: View {
             } else if let handoff = controller.handoff, case .movedAway = handoff {
                 // Another device took listening over (#366): where it went, not an error, and one tap back.
                 AmbientMovedAwayView(handoff: handoff) {
-                    Task { await controller.turnOn(for: binding) }
+                    Task { await controller.moveConversationHere(for: binding) }
                 }
             } else if let paused = controller.pausedReason {
                 // Another app has the microphone (#445): still on, and it resumes by itself.
@@ -350,6 +350,10 @@ struct AmbientListeningCardContent: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
                     .accessibilityIdentifier("station.ambient-stop-reason")
+            } else if controller.ambientEnabled, !controller.isOn {
+                Text("Ambient enabled · not streaming")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             } else {
                 Text("Sends this room's audio to \(hostName) while Hailing Station is open.")
                     .font(.footnote)
@@ -361,6 +365,10 @@ struct AmbientListeningCardContent: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onChange(of: controller.canStart(binding)) { _, ready in
+            // The private stream may finish retiring before or after the host confirms Off.
+            if ready { Task { await controller.update(binding: currentBinding, scene: scene) } }
+        }
         .onChange(of: currentBinding) { _, _ in
             Task { await controller.update(binding: currentBinding, scene: scene) }
         }
@@ -482,7 +490,7 @@ struct PrivacySwitchView: View {
                             .controlSize(.mini)
                             .accessibilityIdentifier("station.privacy-pending")
                     }
-                    Text(status.detail)
+                    Text(detail(for: status))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -490,6 +498,12 @@ struct PrivacySwitchView: View {
                 .accessibilityIdentifier("station.privacy-status")
             }
         }
+    }
+
+    private func detail(for status: PrivacySwitchStatus) -> String {
+        guard status.isPrivate, !listening, let controller = connections.ambientController,
+              controller.ambientEnabled, controller.handoff == nil else { return status.detail }
+        return "Ambient is paused here. Listening can resume when the Mac confirms privacy is off."
     }
 }
 
@@ -517,24 +531,15 @@ struct MediaModeStatusView: View {
     }
 }
 
-/// Ambient listening moved to another device (#366). Calm and glanceable from across the room: which device has
-/// it now, and one large "Listen here" that starts listening on this device, the same take-over in reverse. Side by
-/// side when there is room, stacked on a narrow card.
+/// The pinned row owns the move action in the new shell. Keep it in the card for the classic Station.
 struct AmbientMovedAwayView: View {
     let handoff: AmbientHandoff
     let listenHere: () -> Void
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 16) {
-                status
-                Spacer(minLength: 8)
-                button
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                status
-                button
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            status
+            if !StationRedesignLaunch.flags.isOn(.shell) { button }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -545,7 +550,7 @@ struct AmbientMovedAwayView: View {
 
     private var status: some View {
         Label {
-            Text(handoff.status)
+            Text("Ambient armed · \(handoff.status)")
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -555,7 +560,7 @@ struct AmbientMovedAwayView: View {
                 .foregroundStyle(Color.accentColor)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(handoff.accessibilityLabel)
+        .accessibilityLabel("Ambient armed. \(handoff.accessibilityLabel)")
         .accessibilityIdentifier("station.ambient-moved-status")
     }
 
@@ -567,7 +572,7 @@ struct AmbientMovedAwayView: View {
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
-        .accessibilityHint("Starts ambient listening on this device")
+        .accessibilityHint("Moves ambient listening and replies to this device")
         .accessibilityIdentifier("station.ambient-listen-here")
     }
 

@@ -14,6 +14,8 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
     let recoveryState: (Date, TurnOutcome?) -> RecoverySheetState
     let inspectConnection: () -> Void
     let chooseDestination: () -> Void
+    @State private var position = ScrollPosition(edge: .top)
+    @State private var railDetail = ""
     @State private var dockPrivacy: StationScreenPrivacy?
     @State private var listeningDetails = false
     @State private var sheet: Sheet?
@@ -32,13 +34,23 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
     var body: some View {
         GeometryReader { viewport in
             VStack(spacing: 0) {
+                // Only the controls are pinned. The destination, details and mounted ambient card can scroll.
+                listening(talkPhase, $listeningDetails)
+                Divider()
                 GeometryReader { space in
                     ScrollView {
                         VStack(spacing: 0) {
                             header()
                             Divider()
-                            listening(talkPhase, $listeningDetails)
-                            Divider()
+                            if case .status(let privacy) = dockPrivacy?.privacy, privacy.pending {
+                                Label("Privacy is not confirmed yet. Waiting for the Mac.", systemImage: "clock")
+                                    .font(.callout).padding(.horizontal, 12)
+                                    .accessibilityIdentifier("station.rail.privacy-pending")
+                            }
+                            if listeningDetails {
+                                Text(railDetail).font(.callout).padding(.horizontal, 12)
+                                    .accessibilityIdentifier("station.rail.detail")
+                            }
                             pane(listeningDetails, showRecovery) { sheet = .recovery }
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         }
@@ -46,6 +58,10 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
                         .frame(minHeight: space.size.height, alignment: .top)
                     }
                     .scrollBounceBehavior(.basedOnSize)
+                    .scrollPosition($position)
+                    .onChange(of: listeningDetails) { _, expanded in
+                        if expanded { position.scrollTo(edge: .top) }
+                    }
                 }
                 // At AX sizes and in short windows the dock can grow beyond the remaining height.
                 // One permanent scroll container keeps all actions reachable without replacing the owner.
@@ -60,6 +76,7 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
         }
         .scrollDisabled(stationHidden)
         .background(palette[.elevatedSurface])
+        .onPreferenceChange(StationRailDetailKey.self) { railDetail = $0 }
         .onPreferenceChange(StationDockPrivacyKey.self) { dockPrivacy = $0 }
         .onPreferenceChange(StationTalkReportKey.self) { report = $0 }
         .sheet(item: $sheet, onDismiss: completeRecoveryIntent) { selection in
@@ -145,4 +162,9 @@ struct StationDockPrivacyKey: PreferenceKey {
     static func reduce(value: inout StationScreenPrivacy?, nextValue: () -> StationScreenPrivacy?) {
         value = nextValue() ?? value
     }
+}
+
+struct StationRailDetailKey: PreferenceKey {
+    static let defaultValue = ""
+    static func reduce(value: inout String, nextValue: () -> String) { value = nextValue() }
 }

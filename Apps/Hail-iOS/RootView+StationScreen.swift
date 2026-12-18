@@ -10,14 +10,18 @@ extension RootView {
                     stationRail(talk: phase, details: details, privacy: privacy)
                         .preference(key: StationDockPrivacyKey.self, value: privacy)
                 }
-                ambientListeningSurface.stationCollapsed(!details.wrappedValue)
             }, pane: { details, recovery, review in
-                StationConversationPane(hasThread: chatThread != nil, needsSetup: stationAvailability == .unconfigured,
-                    playbackHeld: selectedPlaybackHeld,
-                    chat: stationDocument.id(chatThread.map { [$0.hostID, $0.targetID] }),
-                    fallback: { if destination == nil { conversationSurface } }, tools: { stationTools },
-                    openDevices: openDevices, showsTools: details || destination == nil,
-                    showsRecovery: recovery, reviewRecovery: review)
+                VStack(spacing: 0) {
+                    stationRailNotices(details: details)
+                    ambientListeningSurface.stationCollapsed(!details)
+                    StationConversationPane(hasThread: chatThread != nil,
+                        needsSetup: stationAvailability == .unconfigured,
+                        playbackHeld: selectedPlaybackHeld,
+                        chat: stationDocument.id(chatThread.map { [$0.hostID, $0.targetID] }),
+                        fallback: { if destination == nil { conversationSurface } }, tools: { stationTools },
+                        openDevices: openDevices, showsTools: details || destination == nil,
+                        showsRecovery: recovery, reviewRecovery: review)
+                }
             }, dock: { privacy, listening, routes in
                 screenDock(privacy: privacy, showListening: listening, showRoutes: routes)
             },
