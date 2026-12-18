@@ -838,15 +838,14 @@ extension HostConnectionStore {
         return snapshot.capabilities.contains(DuckMode.privacySwitchCapability)
     }
 
-    /// Whether the station card shows the switch: while this device is listening, on a host that takes it; and, the
-    /// one exception (Jarvis), after either end stopped listening with privacy on. Keep the disabled switch
-    /// mounted during an off request so the timeout can offer a retry without needing a route change.
+    /// Keep the switch reachable after listening stops for privacy, including while a request waits or needs retry.
     public func showsPrivacySwitch(_ id: HostEndpoint.Identifier, listening: Bool, now: Date = Date()) -> Bool {
         guard canSetPrivacy(id) else { return false }
+        // Station stops capture before sending On. A failed send leaves the hold, even if the last notice was Off.
+        let station = ambientController?.preference != nil
+        if station, privacyHolds.contains(id) { return true }
         let stopped = privacyLocal[id]?.listeningStopped == true || localCaptureStopped(id)
-        // Station can encounter a private snapshot before it opens a microphone. Keep the exit reachable.
-        let held = ambientController?.preference != nil
-        return listening || ((stopped || held) && duckMode[id]?.isOn(now: now) == true)
+        return listening || ((stopped || station) && duckMode[id]?.isOn(now: now) == true)
     }
 
     /// What the switch shows for `id` at `now`: private only once the host's notice confirmed it on a live connection.
@@ -1292,10 +1291,14 @@ extension AmbientListeningController {
     }
 
     public func canStart(_ binding: AmbientAudioBinding) -> Bool {
-        !isOn && scene == .active && !reconnect.isPending && permitsCapture(binding)
+        canStart(binding, automatic: false)
     }
 
-    private func permitsCapture(_ binding: AmbientAudioBinding) -> Bool {
+    private func canStart(_ binding: AmbientAudioBinding, automatic: Bool) -> Bool {
+        !isOn && scene == .active && !reconnect.isPending && permitsCapture(binding, automatic: automatic)
+    }
+
+    private func permitsCapture(_ binding: AmbientAudioBinding, automatic: Bool) -> Bool {
         let host = binding.hostID
         guard let store = reconnect.store else { return preference == nil }
         guard !store.requiresPrivacyExit(host) else { return false }
@@ -1304,7 +1307,11 @@ extension AmbientListeningController {
               store.ambientBinding(host: host, targetID: binding.targetID) == binding,
               !store.privacyHolds.contains(host), store.privacyLocal[host]?.request == nil,
               store.duckMode[host]?.on != true else { return false }
-        return !store.canSetPrivacy(host) || store.privacySwitch(host).shown == .confirmedNotPrivate
+        if store.privacySwitch(host).shown == .confirmedNotPrivate { return true }
+        // Without mode_snapshot the first privacy notice can require an open stream. Only an owner action
+        // (the toggle or Move) can start it without confirmation, never a saved preference or a resume.
+        guard !automatic, let snapshot = store.snapshots[host] else { return false }
+        return !store.canSetPrivacy(host) || !snapshot.capabilities.contains(ModeSnapshot.capability)
     }
 
     /// A fresh foreground card and a confirmed privacy exit can restore the last active selection.
@@ -1319,8 +1326,8 @@ extension AmbientListeningController {
             handoff = away
             return
         }
-        guard listeningState == .off || listeningState == .stopped(.privacyStop), canStart(binding),
-              reconnect.store?.privacySwitch(binding.hostID).shown == .confirmedNotPrivate else { return }
+        guard listeningState == .off || listeningState == .stopped(.privacyStop),
+              canStart(binding, automatic: true) else { return }
         await beginListening(for: binding, automatic: true)
     }
 }
@@ -1358,7 +1365,7 @@ extension AmbientListeningController {
                 return false
             }
             // Permission and session activation suspend. A late private notice must still win before the tap opens.
-            guard permitsCapture(binding) else { throw PrivacyExitRequired() }
+            guard permitsCapture(binding, automatic: resuming || automaticStart) else { throw PrivacyExitRequired() }
             try streamer.start()
             reconnect.store?.noteCapture(binding, stopped: false)
             preference?.remember(binding)
@@ -2021,7 +2028,7 @@ extension AmbientListeningController {
         Task { [weak self] in _ = await self?.resume(current, trigger: "transport_ready") }
     }
     func restoreTransport(_ binding: AmbientAudioBinding) -> Bool {
-        guard isOn else { return false }
+        guard isOn, preference == nil || permitsCapture(binding, automatic: true) else { return false }
         if pausedReason != nil {
             self.binding = binding
             retryPausedCapture()
