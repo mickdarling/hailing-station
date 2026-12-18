@@ -12,31 +12,45 @@ extension View {
     }
 }
 
-/// Fenced code (#606): exactly as written, monospaced, scrolling sideways rather than wrapping, selectable and
-/// copyable on its own.
+/// Soft wrap by default. Unwrapping restores horizontal scrolling for whitespace-sensitive code (#606).
 struct CodeBlockView: View {
     let language: String?
     let code: String
     let redesigned: Bool
     @Environment(\.activeStationPalette) private var palette
+    @State private var wraps = true
 
     var body: some View {
-        ScrollView(.horizontal) {
-            Text(verbatim: code)
-                .transcriptCodeFont(redesigned: redesigned)
-                .foregroundStyle(palette.map { AnyShapeStyle($0[.textPrimary]) } ?? AnyShapeStyle(.primary))
-                .textSelection(.enabled)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(8)
+        VStack(alignment: .trailing, spacing: 4) {
+            Group {
+                if wraps {
+                    codeText.frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ScrollView(.horizontal) { codeText }
+                        .scrollIndicators(.visible, axes: .horizontal)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(language.map { "\($0) code" } ?? "Code")
+            .accessibilityValue(code)
+            Button(wraps ? "Unwrap lines" : "Wrap lines") { wraps.toggle() }
+                .font(.caption)
+                .buttonStyle(.borderless)
         }
+        .padding(8)
         .background(palette.map { AnyShapeStyle($0[.surface]) } ?? AnyShapeStyle(.quinary),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .contextMenu {
             Button("Copy Code", systemImage: "doc.on.doc") { StationPlatform.copy(code) }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(language.map { "\($0) code" } ?? "Code")
-        .accessibilityValue(code)
+    }
+
+    private var codeText: some View {
+        Text(verbatim: code)
+            .transcriptCodeFont(redesigned: redesigned)
+            .foregroundStyle(palette.map { AnyShapeStyle($0[.textPrimary]) } ?? AnyShapeStyle(.primary))
+            .textSelection(.enabled)
+            .fixedSize(horizontal: !wraps, vertical: true)
     }
 }
 
@@ -50,9 +64,11 @@ struct MarkdownTableView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             ViewThatFits(in: .horizontal) {
-                grid
+                // Test the natural column widths before the grid has a chance to compress them.
+                grid.fixedSize(horizontal: true, vertical: false)
                 records
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             if table.truncated {
                 Text("Table shortened. Show Raw Text for all of it.")
                     .stationTranscriptFont(.caption2, style: .caption2, scaleWithAppearance: redesigned)
@@ -65,6 +81,7 @@ struct MarkdownTableView: View {
             GridRow {
                 ForEach(Array(table.header.enumerated()), id: \.offset) { _, cell in
                     Text(ReplyMetadataView.styled(cell, palette: palette)).fontWeight(.semibold)
+                        .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(palette.map { AnyShapeStyle($0[.textPrimary]) } ?? AnyShapeStyle(.primary))
                 }
             }
@@ -75,6 +92,7 @@ struct MarkdownTableView: View {
                 GridRow {
                     ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
                         Text(ReplyMetadataView.styled(cell, palette: palette))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -83,11 +101,21 @@ struct MarkdownTableView: View {
     }
 
     private var records: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(table.records.enumerated()), id: \.offset) { _, record in
+        let records = table.records
+        return VStack(alignment: .leading, spacing: 8) {
+            // The parser accepts header-only tables, and the record model omits empty cells.
+            if records.allSatisfy(\.isEmpty) {
+                ForEach(Array(table.header.enumerated()), id: \.offset) { _, cell in
+                    Text(ReplyMetadataView.styled(cell, palette: palette)).fontWeight(.semibold)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
+            ForEach(Array(records.enumerated()), id: \.offset) { _, record in
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(record.enumerated()), id: \.offset) { _, pair in
                         Text(line(name: pair.name, value: pair.value))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .accessibilityElement(children: .combine)
