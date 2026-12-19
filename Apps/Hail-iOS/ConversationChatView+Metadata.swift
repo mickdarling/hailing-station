@@ -125,6 +125,8 @@ struct ReplyMetadataView: View {
         }
         .foregroundStyle(palette.map { AnyShapeStyle($0[presentation == .message ? .textPrimary : .textSecondary]) }
                          ?? AnyShapeStyle(.secondary))
+        // Measure the whole stack at its wrapped height, including raw text.
+        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(presentation == .message ? "Reply text" : "Details, not spoken")
@@ -151,16 +153,14 @@ struct ReplyMetadataView: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(verbatim: marker).monospacedDigit()
                 Text(Self.styled(text, palette: palette))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.leading, CGFloat(depth) * 14)
             .accessibilityElement(children: .combine)
         case .quote(let text):
             HStack(spacing: 8) {
-                if let palette {
-                    RoundedRectangle(cornerRadius: 1.5).fill(palette[.separator]).frame(width: 3)
-                } else {
-                    RoundedRectangle(cornerRadius: 1.5).fill(.tertiary).frame(width: 3)
-                }
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(palette.map { AnyShapeStyle($0[.separator]) } ?? AnyShapeStyle(.tertiary)).frame(width: 3)
                 Text(Self.styled(text, palette: palette))
             }
             .fixedSize(horizontal: false, vertical: true)
