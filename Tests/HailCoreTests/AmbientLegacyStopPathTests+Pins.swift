@@ -23,6 +23,7 @@ extension AmbientLegacyStopPathTests {
         "Apps/Hail-iOS/RootView+ListeningSettings.swift": [:],
         // The Settings Privacy page's explicit owner stop (#1115).
         "Apps/Hail-iOS/RootView+Settings.swift": ["stopListening": 1, "turnOff": 1],
+        "Apps/Hail-iOS/RootView+StationScreen.swift": ["turnOff": 1],
         "Apps/Hail-iOS/RootView.swift": ["destinationLost": 1, "forgetSelection": 1, "ownerChangedDestination": 1],
         "Apps/Hail-iOS/StationCard.swift": ["end": 1, "turnOff": 1],
         // Labs checks whether ambient owns the route before releasing it.
