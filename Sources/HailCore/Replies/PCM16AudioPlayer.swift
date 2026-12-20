@@ -37,9 +37,6 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     var onSegmentDiscarded: (@MainActor () -> Void)?
     public var onCatchingUpChanged: (@MainActor (Bool) -> Void)?
     public var isCatchingUp: Bool { playout.isCatchingUp }
-    #if os(iOS)
-    private var didConfigureAudioSession = false
-    #endif
 
     public convenience init(idleGrace: Duration = .milliseconds(2_500)) {
         let resource = PCM16RenderingResources()
@@ -158,7 +155,16 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         if !graph.isStandalone { return }
         do {
             if let activationOverride { try activationOverride() } else { try activateAudioSession() }
-            if !graph.isRunning { try graph.start() }
+            if !graph.isRunning {
+                // A route format change can stop the standalone engine with scheduled buffers still
+                // counted and the node reporting play. Retire that queue before admitting new samples.
+                if pendingBuffers > 0 {
+                    dropPlayout()
+                    graph.clearNode(reset: false)
+                    gapMeter.cleared()
+                }
+                try graph.start()
+            }
         } catch {
             armIdleStopIfDrained()
             throw error
@@ -170,12 +176,14 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         let session = AVAudioSession.sharedInstance()
         // A mixable session is the background keepalive's (#352): play within it. A play-and-record category would
         // interrupt other apps' audio, and iOS refuses that activation in the background.
-        if !didConfigureAudioSession, !session.categoryOptions.contains(.mixWithOthers) {
-            // Share capture's external-output policy while retaining an audible built-in fallback (#852).
+        let options = session.categoryOptions
+        if !options.contains(.mixWithOthers),
+           session.category != .playAndRecord || !options.contains(.allowBluetoothA2DP) {
+            // The shared category can be replaced between replies. Preserve a valid picker route and
+            // recover the owner's saved headset policy when rebuilding after a reset.
             try AudioOutputSessionRouting.configure(
-                session, allowsBluetoothHFP: session.categoryOptions.contains(.allowBluetoothHFP)
+                session, allowsBluetoothHFP: AudioInputPreferences.saved().allowsBluetoothHFP
             )
-            didConfigureAudioSession = true
         }
         try session.setActive(true)
         #endif

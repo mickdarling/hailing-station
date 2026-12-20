@@ -1,3 +1,18 @@
+import HailProtocol
+
+extension AudioInputKind {
+    static func forRoute(_ port: DiagnosticRoutePort) -> Self {
+        switch port {
+        case .usbAudio: .usb
+        // CarPlay advertises a duplex carAudio port, not necessarily a usbAudio mic.
+        case .headsetMic, .lineIn, .carAudio: .wired
+        case .bluetoothHFP: .bluetoothHFP
+        case .builtInMic: .builtIn
+        default: .other
+        }
+    }
+}
+
 #if os(iOS)
 import AVFoundation
 import Foundation
@@ -134,18 +149,8 @@ public final class AVAudioSessionBackend: AudioSessionBackend {
         AudioPort(
             id: description.uid,
             name: description.portName,
-            kind: kind(description.portType)
+            kind: .forRoute(AudioRoutePorts.port(description.portType))
         )
-    }
-
-    private static func kind(_ type: AVAudioSession.Port) -> AudioInputKind {
-        switch type {
-        case .usbAudio: .usb
-        case .headsetMic, .lineIn: .wired
-        case .bluetoothHFP: .bluetoothHFP
-        case .builtInMic: .builtIn
-        default: .other
-        }
     }
 }
 

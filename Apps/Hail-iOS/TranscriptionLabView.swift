@@ -20,6 +20,10 @@ struct StationTranscriptionView: View {
     let destinationID: StationConversationDestinationID?
     let route: StationTalkRoute?
     var selectedBinding: TalkDestinationBinding? { route?.binding(for: destinationID) }
+    var privacyBlocksTalk: Bool {
+        guard let route, let host = destinationID?.endpointID else { return false }
+        return route.store.privacyBlocksCapture(host)
+    }
     let replyIDs: Set<String>
     let replyPlaybackStatus: String?
     let selectedReplyID: String?
@@ -149,6 +153,11 @@ extension StationTranscriptionView {
             if wasSpeaking && !isSpeaking { announceDeferredStatusIfNeeded() }
         }
         .onChange(of: destinationID, noteDestinationChange)
+        .onChange(of: privacyBlocksTalk) { _, blocked in
+            guard blocked else { return }
+            stopCaptureWhenHidden()
+            (finalText, volatileText) = ("", "")
+        }
         .onDisappear {
             if let pendingDestinationID { Self.uncorrelatedDestinations.insert(pendingDestinationID) }
             clearPendingSend()

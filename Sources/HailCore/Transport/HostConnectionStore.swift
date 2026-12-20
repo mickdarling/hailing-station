@@ -93,6 +93,8 @@ public final class HostConnectionStore {
     @ObservationIgnored private var snapshotPrivacyHosts: Set<HostEndpoint.Identifier> = []
     // A failed privacy send must not release a saved run on the strength of an earlier Off notice.
     fileprivate var privacyHolds: Set<HostEndpoint.Identifier> = []
+    // A tap during a socket gap has no host acknowledgement. A fresh Off snapshot cannot undo it.
+    private var localPrivacyStops: Set<HostEndpoint.Identifier> = []
     private var snapshotPrivacyAwaitingNotice: Set<HostEndpoint.Identifier> = []
     @ObservationIgnored private var livePrivacyHost: HostEndpoint.Identifier?
     /// Each host's privacy switch state on this side (#735 S-6): a tap waiting for its notice, and whether the host
@@ -603,9 +605,10 @@ extension HostConnectionStore {
 
     private func receiveDuckMode(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
         if status.on {
+            if status.isOn() { localPrivacyStops.remove(host) }
             privacyHolds.insert(host)
             ambientController?.holdForPrivacy(host: host)
-        } else {
+        } else if !localPrivacyStops.contains(host) {
             privacyHolds.remove(host)
         }
         // A host's connect state cannot create local restore intent or confirm a privacy request.
@@ -843,7 +846,13 @@ extension HostConnectionStore {
         guard canSetPrivacy(id) else { return false }
         // Station stops capture before sending On. A failed send leaves the hold, even if the last notice was Off.
         let station = ambientController?.preference != nil
-        if station, privacyHolds.contains(id) { return true }
+        if station {
+            if privacyHolds.contains(id) { return true }
+            // The host supports pre-arming. Do not require an open mic to protect a selected Station,
+            // including during route recovery, before first capture or after a terminal route loss.
+            if let target = selectedTargets[id], let binding = ambientBinding(host: id, targetID: target),
+               ambientController?.binding == nil || ambientController?.binding == binding { return true }
+        }
         let stopped = privacyLocal[id]?.listeningStopped == true || localCaptureStopped(id)
         return listening || ((stopped || station) && duckMode[id]?.isOn(now: now) == true)
     }
@@ -856,6 +865,22 @@ extension HostConnectionStore {
         let stopped = local?.listeningStopped == true || localCaptureStopped(id)
         return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duck, requested: local?.request,
                                    listeningStopped: !listening && stopped, now: now)
+    }
+
+    public func privacyBlocksCapture(_ id: HostEndpoint.Identifier) -> Bool {
+        privacyHolds.contains(id) || privacyLocal[id]?.request != nil || duckMode[id]?.on == true
+    }
+
+    /// During reconnect there is no authorized remote control. Stop only the exact local run the user saw.
+    public func stopForUnconfirmedPrivacy(_ binding: AmbientAudioBinding) {
+        guard let controller = ambientController, controller.preference != nil, controller.binding == binding,
+              controller.isOn else { return }
+        let host = binding.hostID
+        localPrivacyStops.insert(host)
+        privacyHolds.insert(host)
+        revokeProactiveSpeech(host)
+        discardDrainingAudio(on: host)
+        controller.holdForPrivacy(host: host)
     }
 
     /// Asks host `id` to turn privacy on or off for this device's stream. The switch waits (not private) until the
@@ -1305,8 +1330,7 @@ extension AmbientListeningController {
         guard preference != nil else { return true }
         guard store.ambientController === self,
               store.ambientBinding(host: host, targetID: binding.targetID) == binding,
-              !store.privacyHolds.contains(host), store.privacyLocal[host]?.request == nil,
-              store.duckMode[host]?.on != true else { return false }
+              !store.privacyBlocksCapture(host) else { return false }
         if !store.canSetPrivacy(host) { return true }
         if store.privacySwitch(host).shown == .confirmedNotPrivate { return true }
         // Without mode_snapshot the first privacy notice can require an open stream. Only an owner action
@@ -1503,21 +1527,30 @@ extension AmbientListeningController {
 
     static let interruptedReason = "Stopped: a call, Siri or an audio route change interrupted the microphone."
 
-    /// A call, Siri or a route change ended capture: turn off now rather than after the backlog drains (#218).
+    /// A route can invalidate a single graph without interrupting the session. Retire its audio immediately
+    /// and let the saved Station owner use the same guarded rebuild as a call, including foreground and privacy.
     private func observeSystemEnd(session current: UUID) {
+        let source = streamer?.routeAdmissionID
+        let rebuild = preference != nil
         systemEndObserver = notificationCenter.addObserver(
             forName: AVAudioEngineCapture.endedBySystem, object: nil, queue: nil
         ) { [weak self] note in
+            let route = note.userInfo?[AVAudioEngineCapture.routeAdmissionKey] as? AudioCaptureAdmission
+            if let route {
+                // AVAudioEngineCapture posts synchronously on MainActor. Ignore Talk and retired taps.
+                guard source == ObjectIdentifier(route) else { return }
+            }
             let interrupted = note.userInfo?[AVAudioEngineCapture.endedCauseKey] as? String
                 == AVAudioEngineCapture.interruptionCause
+            let resumable = interrupted || (route != nil && rebuild)
             // What ended it (#459): an interruption, a route change by its reason, or the engine stopping.
             let ended = note.userInfo?[AVAudioEngineCapture.endedReasonKey] as? String
             // Capture posts on the main thread: mark the pause before the ended stream's own watcher can run.
-            if interrupted, Thread.isMainThread, let controller = self {
-                MainActor.assumeIsolated { controller.markPaused(current) }
+            if resumable, Thread.isMainThread, let controller = self {
+                MainActor.assumeIsolated { controller.markPaused(current, cause: ended ?? "system_interruption") }
             }
             Task { @MainActor in
-                if interrupted { return await self?.pause(current) }
+                if resumable { return await self?.pause(current) }
                 await self?.end(current, reason: Self.interruptedReason, cause: ended ?? "system_interruption",
                                 stop: .legacy(.systemCaptureEnded))
             }
@@ -1799,7 +1832,7 @@ extension AmbientListeningController {
         onListeningChange?(active)
     }
 
-    func markPaused(_ current: UUID) {
+    func markPaused(_ current: UUID, cause: String = "system_interruption") {
         guard session == current, isOn, pausedReason == nil else { return }
         if let id = streamer?.streamID, let binding { pausedStream = (id, binding) }
         streamer?.suspendTransport()
@@ -1808,8 +1841,8 @@ extension AmbientListeningController {
         } else {
             reconnect.capturePaused()
         }
-        pausedReason = Self.pausedStatus
-        diagnostics?.record(.ambientStop, [.reason: .token("system_interruption")])
+        pausedReason = cause == "system_interruption" ? Self.pausedStatus : "Paused: restoring the audio route."
+        diagnostics?.record(.ambientStop, [.reason: .token(cause)])
     }
 
     /// The resumer starts before the old stream drains: a backlog held by a slow host must not leave listening

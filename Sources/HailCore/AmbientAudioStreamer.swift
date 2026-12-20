@@ -330,6 +330,7 @@ public final class AmbientAudioStreamer {
     @ObservationIgnored private let maxBacklogChunks: Int
     @ObservationIgnored private var pump: Task<Void, Never>?
     @ObservationIgnored private let admission = AudioCaptureAdmission()
+    var routeAdmissionID: ObjectIdentifier { ObjectIdentifier(admission) }
     @ObservationIgnored private var transportResumeAllowed = false
     @ObservationIgnored private var queue: AmbientAudioSendQueue?
     /// One per `start()`, so a recovered stream's new identity does not orphan the capture run.
