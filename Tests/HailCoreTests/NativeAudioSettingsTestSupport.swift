@@ -87,7 +87,7 @@ final class NativeAudioSettingsHost {
 /// SwiftUI virtual nodes need not subclass NSObject. Match the established native Appearance traversal:
 /// typed AX getters, navigation-order/backing/contents children, attributed strings and bounded identity dedup.
 @MainActor
-private struct AudioSettingsAccessibilityTraversal {
+struct AudioSettingsAccessibilityTraversal {
     private var seen: Set<ObjectIdentifier> = []
 
     mutating func find(_ identifier: String, in value: Any) -> (any NSObjectProtocol)? {

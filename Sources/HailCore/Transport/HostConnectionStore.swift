@@ -91,8 +91,29 @@ public final class HostConnectionStore {
     }
     private var reportedDuckMode: [HostEndpoint.Identifier: DuckModeStatus] = [:]
     @ObservationIgnored private var snapshotPrivacyHosts: Set<HostEndpoint.Identifier> = []
+    @ObservationIgnored private weak var replyPlayback: ReplyPlaybackController?
+    @ObservationIgnored private var ownerAtPrivacy: [HostEndpoint.Identifier: (ReplyStreamKey, UInt)] = [:]
+    @ObservationIgnored private var pendingPrivacyStop: Set<HostEndpoint.Identifier> = []
     // A failed privacy send must not release a saved run on the strength of an earlier Off notice.
     fileprivate var privacyHolds: Set<HostEndpoint.Identifier> = []
+    @ObservationIgnored private var pausedAtPrivacy: [HostEndpoint.Identifier: UInt] = [:]
+    @ObservationIgnored private var snapshotOnlyPlayback: Set<HostEndpoint.Identifier> = []
+    @ObservationIgnored private var deferredPlaybackOff: Set<HostEndpoint.Identifier> = []
+    // Another device's hold can restrict a future capture without holding this socket's replies.
+    @ObservationIgnored private var replyPrivacyHolds: Set<HostEndpoint.Identifier> = [] {
+        didSet {
+            guard oldValue != replyPrivacyHolds else { return }
+            replyPlayback?.privateEndpoints = replyPrivacyHolds
+            for host in replyPrivacyHolds.symmetricDifference(oldValue) {
+                ownerAtPrivacy[host] = nil
+                pendingPrivacyStop.remove(host)
+                pausedAtPrivacy[host] = nil
+                deferredPlaybackOff.remove(host)
+                if replyPrivacyHolds.contains(host) { rememberPrivacyOwner(host) }
+                resetReplyAudio(host)
+            }
+        }
+    }
     // A tap during a socket gap has no host acknowledgement. A fresh Off snapshot cannot undo it.
     private var localPrivacyStops: Set<HostEndpoint.Identifier> = []
     private var snapshotPrivacyAwaitingNotice: Set<HostEndpoint.Identifier> = []
@@ -186,6 +207,29 @@ public final class HostConnectionStore {
 }
 
 extension HostConnectionStore {
+    public func wireReplyPlayback(_ playback: ReplyPlaybackController) {
+        replyPlayback = playback
+        playback.privateEndpoints = replyPrivacyHolds
+        for host in replyPrivacyHolds {
+            resetReplyAudio(host)
+            authorizePrivateClips(host)
+        }
+        onReplyFrame = { playback.ingest($0) }
+    }
+
+    private func resetReplyAudio(_ host: HostEndpoint.Identifier) {
+        replyFrames.removeAll {
+            if case .audio = $0.frame.payload { return $0.endpointID == host }
+            return false
+        }
+        replyPlayback?.resetPlayback(for: host)
+    }
+
+    private func retireReplyEndpoint(_ host: HostEndpoint.Identifier) {
+        snapshotOnlyPlayback.remove(host)
+        if replyPrivacyHolds.remove(host) == nil { resetReplyAudio(host) }
+    }
+
     public func upsert(_ endpoint: HostEndpoint) async {
         if snapshots[endpoint.id]?.endpoint == endpoint { return }
         sessionUpdateDisplay.forget(endpoint.id)
@@ -196,6 +240,9 @@ extension HostConnectionStore {
         let stop: AmbientListeningState.StopReason = changedAddress
             ? .unsafeEndpointChange : .legacy(.socketBindingLost)
         if !restoring { ambientController?.reconnect.veto(.endpointChanged, host: endpoint.id, stop: stop) }
+        if changedAddress {
+            if restoring { resetReplyAudio(endpoint.id) } else { retireReplyEndpoint(endpoint.id) }
+        }
         conversation.forgetHeardTurns(endpoint.id)
         let existing = connections.removeValue(forKey: endpoint.id)
         if restoring {
@@ -341,6 +388,7 @@ extension HostConnectionStore {
     public func remove(_ id: HostEndpoint.Identifier) async {
         sessionUpdateDisplay.forget(id)
         ambientController?.reconnect.veto(.endpointChanged, host: id, stop: .ownerRemove)
+        retireReplyEndpoint(id)
         conversation.forgetHeardTurns(id)
         tokens[id] = nil
         forgetSelection(id, stop: .ownerRemove)
@@ -435,6 +483,14 @@ extension HostConnectionStore {
         if HostNoticeOrigin.streamID != nil { await acceptConfirmedResume(on: event.endpointID) }
         guard tokens[event.endpointID] == token else { return }
         if receiveSessionUpdateSpeech(event) || receiveSessionUpdate(event) || receiveAmbientNotice(event) { return }
+        if consumePrivatePlayback(event) { return }
+        if case .audio(let audio) = event.frame.payload, let descriptor = audio.reply {
+            let key = ReplyStreamKey(endpointID: event.endpointID, replyID: descriptor.id)
+            if let replyPlayback, replyPlayback.completed.contains(key) {
+                replyPlayback.noteEndpointAudio(event.endpointID)
+                return
+            }
+        }
         segmentWiring?.receive(event)
         replyFrames.append(event)
         conversation.noteReply(event, selected: selectedTargets[event.endpointID],
@@ -596,21 +652,130 @@ extension HostConnectionStore {
             if let origin = HostNoticeOrigin.generation,
                origin != snapshots[event.endpointID]?.connectionGeneration { return true }
             let status = DuckModeStatus(on: on, reason: reason, expiresMilliseconds: expires)
+            if !fromSnapshot, on, reason != "held_elsewhere", replyPlayback?.privateClips[event.endpointID] != nil {
+                rememberPrivacyOwner(event.endpointID)
+            }
             receiveDuckMode(status, fromSnapshot: fromSnapshot, host: event.endpointID)
+            authorizePrivateClips(event.endpointID)
         default:
             return false
         }
         return true
     }
 
-    private func receiveDuckMode(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
+    /// PrivateReplyHold blocks all agent publications before the ordered live notice (#913).
+    /// A restored-private socket gets that notice without a Stop (#941). A tap or snapshot
+    /// alone never grants permission to play private status or warning clips.
+    private func authorizePrivateClips(_ host: HostEndpoint.Identifier) {
+        replyPlayback?.privateClips[host] = nil
+        guard !snapshotPrivacyHosts.contains(host), reportedDuckMode[host]?.isOn() == true,
+              let generation = snapshots[host]?.connectionGeneration else { return }
+        replyPlayback?.privateClips[host] = PrivateConfirmation(generation: generation)
+    }
+
+    private func rememberPrivacyOwner(_ host: HostEndpoint.Identifier) {
+        pendingPrivacyStop.insert(host)
+        ownerAtPrivacy[host] = nil
+        let previous = replyPlayback?.activeKey ?? replyPlayback?.queue.first
+        if previous?.endpointID == host, replyPlayback?.isPaused == true {
+            pausedAtPrivacy[host] = replyPlayback?.pauseRevision
+        }
+        if let replyPlayback, let key = replyPlayback.activeKey, key.endpointID != host {
+            ownerAtPrivacy[host] = (key, replyPlayback.playbackGeneration)
+        }
+    }
+
+    private func consumePrivatePlayback(_ event: HostReplyEvent) -> Bool {
+        let host = event.endpointID
+        guard replyPrivacyHolds.contains(host), let replyPlayback else { return false }
+        // A selection veto can end recovery without a further mode notice. Reconcile before
+        // processing the next reply, but never release a hold once reassertion has begun.
+        if deferredPlaybackOff.contains(host), !restoringPlaybackPrivacy(host) {
+            replyPrivacyHolds.remove(host)
+            return false
+        }
+        switch event.frame.payload {
+        case .control(.stopPlayback):
+            // Stop the shared player (#309) if the original owner is still playing. A turn
+            // promoted by the synchronous Privacy reset must survive the following Stop.
+            if HostNoticeOrigin.generation == snapshots[host]?.connectionGeneration,
+               replyPlayback.remember(event.frame.id) {
+                if pendingPrivacyStop.remove(host) == nil, replyPlayback.activeKey?.endpointID != host {
+                    replyPlayback.stopPlayback(from: host)
+                } else if let (owner, generation) = ownerAtPrivacy.removeValue(forKey: host),
+                   owner == replyPlayback.activeKey, generation == replyPlayback.playbackGeneration {
+                    replyPlayback.stopPlayback(from: host)
+                }
+                resetReplyAudio(host)
+                // Release only the pause that belonged to the reply already retired on entry.
+                if pausedAtPrivacy.removeValue(forKey: host) == replyPlayback.pauseRevision, replyPlayback.isPaused {
+                    replyPlayback.togglePause()
+                }
+                authorizePrivateClips(host)
+            }
+            return true
+        case .audio:
+            replyPlayback.ingest(event)
+            return true
+        default: return false
+        }
+    }
+
+    private func holdDevicePlayback(_ host: HostEndpoint.Identifier) {
+        deferredPlaybackOff.remove(host)
+        snapshotOnlyPlayback.remove(host)
+        replyPrivacyHolds.insert(host)
+    }
+
+    private func releaseSnapshotPlayback(_ host: HostEndpoint.Identifier) {
+        if snapshotOnlyPlayback.remove(host) != nil { replyPrivacyHolds.remove(host) }
+    }
+
+    private func reconcileOtherHolder(_ host: HostEndpoint.Identifier) {
+        releaseSnapshotPlayback(host)
+        // An owner Off on an unarmed replacement can resolve a local gap hold. A live
+        // private stream still needs its own Off, even when another device is private.
+        if snapshotPrivacyHosts.contains(host), privacyLocal[host]?.request?.on == false,
+           !restoringPlaybackPrivacy(host) {
+            replyPrivacyHolds.remove(host)
+        }
+    }
+
+    private func restoringPlaybackPrivacy(_ host: HostEndpoint.Identifier) -> Bool {
+        let recovery = ambientController?.reconnect
+        return localPrivacyStops.contains(host) || privacyLocal[host]?.request?.on == true
+            || (recovery?.isPending == true && recovery?.binding?.hostID == host)
+    }
+
+    private func updatePrivacyHold(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
+        deferredPlaybackOff.remove(host)
         if status.on {
-            if status.isOn() { localPrivacyStops.remove(host) }
             privacyHolds.insert(host)
+            if fromSnapshot {
+                let fresh = replyPrivacyHolds.insert(host).inserted
+                if fresh || !restoringPlaybackPrivacy(host) { snapshotOnlyPlayback.insert(host) }
+            } else if status.reason == "held_elsewhere" {
+                reconcileOtherHolder(host)
+            } else {
+                holdDevicePlayback(host)
+            }
+            if status.isOn() { localPrivacyStops.remove(host) }
             ambientController?.holdForPrivacy(host: host)
         } else if !localPrivacyStops.contains(host) {
             privacyHolds.remove(host)
+            releaseSnapshotPlayback(host)
+            // A restarted host can report Off before the recovering stream reasserts Privacy.
+            // Keep the previous veto through negotiation until a live notice settles it.
+            if fromSnapshot && restoringPlaybackPrivacy(host) && replyPrivacyHolds.contains(host) {
+                deferredPlaybackOff.insert(host)
+            } else {
+                replyPrivacyHolds.remove(host)
+            }
         }
+    }
+
+    private func receiveDuckMode(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
+        updatePrivacyHold(status, fromSnapshot: fromSnapshot, host: host)
         // A host's connect state cannot create local restore intent or confirm a privacy request.
         if fromSnapshot {
             snapshotPrivacyHosts.insert(host)
@@ -763,6 +928,12 @@ extension HostConnectionStore {
     /// A host keeps media mode, privacy and a switch's request per connection: forgotten together when it stops being
     /// ready or the host is removed, so nothing confirmed outlives the connection it was confirmed on.
     func forgetModes(_ id: HostEndpoint.Identifier) {
+        deferredPlaybackOff.remove(id)
+        pendingPrivacyStop.remove(id)
+        ownerAtPrivacy[id] = nil
+        pausedAtPrivacy[id] = nil
+        releaseSnapshotPlayback(id)
+        if replyPrivacyHolds.contains(id) { resetReplyAudio(id) }
         snapshotMediaDeadlines[id] = nil
         mediaDeadlines[id] = nil
         (reportedMediaMode[id], reportedDuckMode[id], privacyLocal[id]) = (nil, nil, nil)
@@ -878,6 +1049,7 @@ extension HostConnectionStore {
         let host = binding.hostID
         localPrivacyStops.insert(host)
         privacyHolds.insert(host)
+        holdDevicePlayback(host)
         revokeProactiveSpeech(host)
         discardDrainingAudio(on: host)
         controller.holdForPrivacy(host: host)
@@ -890,6 +1062,7 @@ extension HostConnectionStore {
             revokeProactiveSpeech(id)
             discardDrainingAudio(on: id)
             privacyHolds.insert(id)
+            holdDevicePlayback(id)
             ambientController?.holdForPrivacy(host: id)
         }
         // A healthy switch request becomes pre-drop state only when THIS host confirms it. It is not a veto
@@ -914,6 +1087,7 @@ extension HostConnectionStore {
         guard ambientBinding(host: binding.hostID, targetID: binding.targetID) == binding else {
             throw HostConnectionFailure.notReady
         }
+        holdDevicePlayback(binding.hostID)
         try await sendPrivacy(on: true, host: binding.hostID)
     }
 

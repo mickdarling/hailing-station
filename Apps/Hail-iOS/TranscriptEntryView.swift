@@ -69,7 +69,8 @@ struct TranscriptEntryView: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("chat.reply.audio-problem")
             }
-            actions
+            TranscriptReplyActions(id: entry.id, copy: { copy(ConversationChatView.copyable(entry)) },
+                                   details: { present(.details(entry.id)) })
         } else if case .transportCompleted(let destination) = turn.delivery {
             Text("\(destination.hostName) · \(destination.targetName)")
                 .stationTranscriptFont(.caption2, style: .caption2).foregroundStyle(palette[.textSecondary])
@@ -140,18 +141,6 @@ struct TranscriptEntryView: View {
             Divider()
             ReplyMetadataView(source: metadata, blocks: entry.metadataBlocks, presentation: .details)
         }
-    }
-
-    private var actions: some View {
-        HStack(spacing: 12) {
-            Button("Copy", systemImage: "doc.on.doc") { copy(ConversationChatView.copyable(entry)) }
-            Button { present(.details(entry.id)) } label: {
-                HStack(spacing: 5) { Text("Delivery details"); Image(systemName: "chevron.right") }
-            }
-            .accessibilityIdentifier("station.transcript.details")
-        }
-        .buttonStyle(.plain).font(.caption).foregroundStyle(palette[.textSecondary])
-        .padding(.vertical, 4)
     }
 
     @ViewBuilder private var menu: some View {

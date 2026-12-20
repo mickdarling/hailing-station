@@ -57,6 +57,7 @@ struct StationRootView: View, AmbientDestinationOwner {
         #if os(macOS)
         .safeAreaInset(edge: .bottom, spacing: 0) { sessionComposer }
         #endif
+        .environment(playback)
         .environment(connections).observingPower(connections, selectedHost: $selectedHostID)
         .modifier(StationMenuStatusPublisher(connections: connections, destination: destination?.label))
         .modifier(ReplySegmentNotices(connections: connections, banners: $station.value.announcementBanners))
@@ -112,7 +113,7 @@ struct StationRootView: View, AmbientDestinationOwner {
             // Directly from the store, not a view update, so replies also play in the background (#282).
             let playback = playback
             connections.wireProactivePlayback(playback)
-            connections.onReplyFrame = { playback.ingest($0) }
+            connections.wireReplyPlayback(playback)
             // One announcement per refused request, whatever its code (#608, #636); the chat shows it too.
             connections.onRequestRefusal = { StationPlatform.announce($0) }
             startAnnouncer()

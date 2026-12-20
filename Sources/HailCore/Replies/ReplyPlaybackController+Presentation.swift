@@ -76,38 +76,6 @@ extension ReplyPlaybackController {
         status = isCaptureSuppressed ? "Paused while listening" : playingStatus
         if !canUnmute { drain() }
     }
-    public func replayLatest() {
-        guard !isCaptureSuppressed else {
-            status = "Replay available after listening"
-            return
-        }
-        guard !lastAudio.isEmpty, let lastKey, allowProactiveReplay() else { return }
-        guard activeKey == nil || activeKey == lastKey else {
-            status = "Replay available when this reply finishes"
-            return
-        }
-        if lastAudio.contains(where: \.isSegmentEnd) {
-            replaySegmented(lastKey)
-            return
-        }
-        playbackGeneration &+= 1
-        let generation = playbackGeneration
-        playbackOrder = [lastKey]
-        activeKey = lastKey
-        do {
-            try player.replaceQueue(with: lastAudio) { [weak self] in
-                self?.playbackFinished(lastKey, generation: generation)
-            }
-            noteReplay(lastAudio)
-            setPresentationStatus(nil, for: lastKey)
-            isPaused = false
-            syncIdleHold() // a replay tapped while paused unpauses: the idle watch is no longer held (#469)
-            status = "Replaying"
-        } catch {
-            playbackFinished(lastKey, generation: generation)
-            setPresentationStatus("Replay failed", for: lastKey)
-        }
-    }
 }
 extension ReplyPlaybackController {
     public var statusForControls: String {
@@ -119,6 +87,9 @@ extension ReplyPlaybackController {
         if let recorded = presentationStatuses[reply.id] { return recorded }
         if presentationForControls?.id == reply.id { return statusForControls }
         return "Received"
+    }
+    public func replayFailed(for id: String) -> Bool {
+        presentationStatuses[id] == "Replay failed"
     }
     func presentation(for key: ReplyStreamKey?) -> ReplyPresentation? {
         guard let key else { return nil }
@@ -154,6 +125,7 @@ extension ReplyPlaybackController {
     func trimPresentations(retainingPresentationID: String? = nil) {
         guard replies.count > Self.presentationLimit else { return }
         var retained = Set(presentationKeysToRetain.map(presentationID(for:)))
+        retained.formUnion(archive.keys.map(\.presentationID))
         if let latest { retained.insert(latest.id) }
         if let retainingPresentationID { retained.insert(retainingPresentationID) }
         var excess = replies.count - Self.presentationLimit
@@ -181,13 +153,13 @@ extension ReplyPlaybackController {
     }
 }
 extension ReplyPlaybackController {
-    private func replaySegmented(_ key: ReplyStreamKey) {
+    func replaySegmented(_ key: ReplyStreamKey, audio: [AudioPayload]) {
         playbackGeneration &+= 1
         player.cancel()
         playbackOrder = []
         activeKey = nil
         queue = [key] + queue.filter { $0 != key }
-        streams[key] = ReplyStreamState(segments: Dictionary(uniqueKeysWithValues: lastAudio.map { ($0.sequence, $0) }))
+        streams[key] = ReplyStreamState(segments: Dictionary(uniqueKeysWithValues: audio.map { ($0.sequence, $0) }))
         idleWatch.aheadUntil = idleNow()
         idleWatch.bufferedUntil = idleNow()
         idleWatch.heldRemaining = nil

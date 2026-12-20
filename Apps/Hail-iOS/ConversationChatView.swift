@@ -37,10 +37,17 @@ struct ConversationChatView: View {
                 Label("Conversation", systemImage: "bubble.left.and.bubble.right")
                     .font(.headline)
                 Spacer(minLength: 8)
-                // The player may be speaking a reply from another destination: its controls stay reachable here.
-                if playback.presentationForControls != nil, !entries.contains(where: { $0.id == controlledReplyID }) {
-                    replyControls
+            }
+            // Keep shared controls below the title, clear of the expanded chat toggle.
+            if let owner = playback.playbackOwnerID, playback.controlsOwner(in: entries) == nil {
+                sharedControls(for: owner)
+            } else if playback.playbackOwnerID == nil, playback.isMuted {
+                Button {
+                    if playback.isMuted { playback.toggleMute() }
+                } label: {
+                    Label("Unmute", systemImage: "speaker.wave.2.fill").frame(minHeight: 44)
                 }
+                .accessibilityIdentifier("station.transcript.mute")
             }
             ScrollView {
                 VStack(spacing: 10) { // Not lazy (#428): the log holds at most 200 messages.
@@ -61,6 +68,7 @@ struct ConversationChatView: View {
                     }
                 }
                 .padding(.vertical, 4)
+                .environment(\.transcriptPlaybackOwner, playback.controlsOwner(in: entries))
                 .modifier(ChatTimeRevealGesture())
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -119,9 +127,7 @@ struct ConversationChatView: View {
                 messageContent(entry, segments: segments, isYou: isYou)
                 replyDetails(entry)
                 audioProblemNote(entry)
-                if entry.speaker == .haili, entry.id == controlledReplyID {
-                    replyControls
-                }
+                if entry.speaker == .haili { replyActions(entry) }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -144,19 +150,22 @@ struct ConversationChatView: View {
         }
     }
 
-    private var replyControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    @ViewBuilder private func replyActions(_ entry: ConversationEntry) -> some View {
+        if entry.id == controlledReplyID {
             Label(playback.statusForControls, systemImage: "waveform.circle.fill")
+                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        }
+        TranscriptPlaybackActions(id: entry.id, playback: playback)
+    }
+
+    private func sharedControls(for owner: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Shared playback", systemImage: "waveform.circle.fill")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            // Titles where they fit, icons in a narrow column.
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { controlButtons }.labelStyle(.titleAndIcon)
-                HStack(spacing: 8) { controlButtons }.labelStyle(.iconOnly)
-            }
-            .font(.subheadline)
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            Text(playback.statusForControls).font(.caption).foregroundStyle(.secondary)
+            TranscriptPlaybackActions(id: owner, playback: playback)
+                .environment(\.transcriptPlaybackOwner, owner)
         }
     }
 }

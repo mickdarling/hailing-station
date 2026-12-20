@@ -73,11 +73,13 @@ extension ReplyPlaybackController {
               event.frame.target == descriptor.targetID, case .audio(let audio) = event.frame.payload,
               let generation = HostNoticeOrigin.generation, !completed.contains(key),
               proactive.authorize?(event.endpointID, generation, descriptor) == true else { return false }
-        proactive.identities = proactive.identities.filter { !completed.contains($0.key) || $0.key == lastKey }
+        proactive.identities = proactive.identities.filter { !completed.contains($0.key) || archive[$0.key] != nil }
         if let existing = proactive.identities[key] {
             guard existing.generation == generation, existing.descriptor == descriptor else { return false }
         } else {
-            guard proactive.identities.count < ProactiveReplyPlaybackState.limit else { return false }
+            // Archived permits must not consume slots reserved for live speech.
+            let live = proactive.identities.keys.filter { !completed.contains($0) }
+            guard live.count < ProactiveReplyPlaybackState.limit else { return false }
             proactive.identities[key] = .init(descriptor: descriptor, generation: generation,
                 expires: idleNow().advanced(by: ProactiveReplyPlaybackState.waitingLifetime), activityEpoch: nil)
         }
@@ -96,7 +98,7 @@ extension ReplyPlaybackController {
         return proactive.authorize?(key.endpointID, identity.generation, identity.descriptor) == true
     }
 
-    private var proactiveQuiet: Bool {
+    var proactiveQuiet: Bool {
         proactive.activity?.isQuiet == true && proactive.captureSafe?() == true
             && !isCaptureSuppressed && !isPaused && !isMuted && !idleWatch.audioInterrupted
     }
@@ -141,29 +143,25 @@ extension ReplyPlaybackController {
         return true
     }
 
-    /// Whether the player can replay its retained audio without displacing another audible reply.
-    public var canReplayLatest: Bool {
-        guard !isCaptureSuppressed, !lastAudio.isEmpty, let lastKey else { return false }
-        return (activeKey == nil || activeKey == lastKey) && proactiveReplayAllowed
+    func proactiveReplayAllowed(_ key: ReplyStreamKey) -> Bool {
+        guard archive[key]?.first?.reply?.sessionUpdateID != nil else { return true }
+        guard let epoch = proactive.activity?.quietEpoch else { return false }
+        return proactive.identities[key]?.activityEpoch == epoch && proactivePolicyAllows(key) && proactiveQuiet
     }
 
-    private var proactiveReplayAllowed: Bool {
-        guard lastAudio.first?.reply?.sessionUpdateID != nil else { return true }
-        guard let lastKey, let epoch = proactive.activity?.quietEpoch else { return false }
-        return proactive.identities[lastKey]?.activityEpoch == epoch && proactivePolicyAllows(lastKey) && proactiveQuiet
-    }
-
-    func allowProactiveReplay() -> Bool {
-        guard proactiveReplayAllowed else {
+    func allowProactiveReplay(_ key: ReplyStreamKey) -> Bool {
+        guard proactiveReplayAllowed(key) else {
             status = "Update available in conversation"
             return false
         }
-        if lastAudio.first?.reply?.sessionUpdateID != nil { armProactiveWatch() }
+        if archive[key]?.first?.reply?.sessionUpdateID != nil { armProactiveWatch() }
         return true
     }
 
     /// A fresh sound, missing capture or policy change retires only unsolicited speech; its card remains visible.
     public func recheckProactivePlayback() {
+        replayPolicyRevision &+= 1
+        updateReplayExpiries()
         for key in queue where proactive.identities[key] != nil && !proactivePolicyAllows(key) {
             retireProactive(key)
         }

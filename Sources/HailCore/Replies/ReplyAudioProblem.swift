@@ -54,6 +54,12 @@ extension ReplyPlaybackController {
         return true
     }
 
+    func scheduleFailure(for key: ReplyStreamKey) -> String {
+        // A segmented replay rebuilds a stream but retains the original completion and archive.
+        if streams[key] == nil || (completed.contains(key) && archive[key] != nil) { return "Replay failed" }
+        return Self.playbackFailed
+    }
+
     func failPlayback(for key: ReplyStreamKey) {
         if playbackOrder.contains(key) {
             // The player cannot remove one reply's buffers: its cancel cuts off every entry, even Replay (#825).
@@ -61,8 +67,7 @@ extension ReplyPlaybackController {
             playbackGeneration &+= 1
             player.cancel()
             for interrupted in cancelled {
-                let interruptedStatus = streams[interrupted] == nil ? "Replay failed" : Self.playbackFailed
-                setPresentationStatus(interruptedStatus, for: interrupted)
+                setPresentationStatus(scheduleFailure(for: interrupted), for: interrupted)
                 streams[interrupted] = nil
                 completed.insert(interrupted)
             }
@@ -111,10 +116,10 @@ extension ReplyPlaybackController {
             }
         }
         // A non-segmented Replay can own the FIFO after its live stream was removed. Its
-        // buffers stay in lastAudio until completion lets the next reply enter the player.
-        if let activeKey, streams[activeKey] == nil {
-            retained.bytes += lastAudio.reduce(0) { $0 + $1.bytes.count }
-            retained.seconds += lastAudio.reduce(0) { $0 + Self.seconds(of: $1) }
+        // buffers stay in the archive until completion lets the next reply enter the player.
+        if let activeKey, streams[activeKey] == nil, let audio = archive[activeKey] {
+            retained.bytes += audio.reduce(0) { $0 + $1.bytes.count }
+            retained.seconds += audio.reduce(0) { $0 + Self.seconds(of: $1) }
         }
         return retained
     }
