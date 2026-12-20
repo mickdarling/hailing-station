@@ -42,7 +42,10 @@ public final class ReplyPlaybackController {
     public static let presentationLimit = 100
     public static let seenFrameLimit = 1_024
     public internal(set) var replies: [ReplyPresentation] = []
-    public internal(set) var isPaused = false
+    @ObservationIgnored var pauseRevision: UInt = 0
+    public internal(set) var isPaused = false {
+        didSet { if oldValue != isPaused { pauseRevision &+= 1 } }
+    }
     public internal(set) var isMuted = false {
         didSet { pendingMuteAfter = nil; cancelMutedFirstAudio() }
     }
@@ -57,8 +60,11 @@ public final class ReplyPlaybackController {
         didSet { pcmPlayer?.updateQueuedReply(!queue.isEmpty) }
     }
     var completed: Set<ReplyStreamKey> = []
-    var lastAudio: [AudioPayload] = []
-    var lastKey: ReplyStreamKey?
+    var archive = ReplyReplayArchive()
+    var privateEndpoints: Set<HostEndpoint.Identifier> = []
+    @ObservationIgnored var privateClips: [HostEndpoint.Identifier: PrivateConfirmation] = [:]
+    var replayPolicyRevision: UInt = 0
+    @ObservationIgnored var cancelReplayExpiry: (@MainActor () -> Void)?
     var playbackOrder: [ReplyStreamKey] = []
     /// A reply starting or ending claims or frees the headset's pause (`+Headset`).
     var activeKey: ReplyStreamKey? {
@@ -132,6 +138,7 @@ public final class ReplyPlaybackController {
         if case .audio = event.frame.payload { noteEndpointAudio(event.endpointID) }
         if case .control(let control) = event.frame.payload { return handlePlaybackControl(control, event) }
         guard remember(event.frame.id), let descriptor = descriptor(in: event.frame),
+              acceptsDuringPrivacy(event, descriptor: descriptor),
               acceptProactiveFrame(event, descriptor: descriptor) else { return }
         guard case .audio(let audio) = event.frame.payload else {
             receiveText(event, descriptor: descriptor)
@@ -162,6 +169,15 @@ public final class ReplyPlaybackController {
     }
 }
 extension ReplyPlaybackController {
+    func permitsRowReplay(_ key: ReplyStreamKey) -> Bool {
+        guard let head = queue.first, head != key else { return true }
+        // A deferred update yields to a user-requested ordinary reply, just as in admitProactiveHead.
+        guard activeKey == nil, proactive.identities[head] != nil,
+              proactive.identities[key] == nil else { return false }
+        _ = replayPolicyRevision
+        return !proactiveQuiet
+    }
+
     func playbackFinished(_ key: ReplyStreamKey, generation: UInt) {
         guard generation == playbackGeneration,
               let index = playbackOrder.firstIndex(of: key) else { return }
@@ -198,8 +214,9 @@ extension ReplyPlaybackController {
                 try schedule(segment, for: key)
             } catch {
                 lastPlaybackError = error as NSError
+                let failure = scheduleFailure(for: key)
                 failPlayback(for: key)
-                setPresentationStatus(Self.playbackFailed, for: key)
+                setPresentationStatus(failure, for: key)
                 drain(afterStop: afterStop)
                 return
             }
@@ -210,11 +227,7 @@ extension ReplyPlaybackController {
             status = playingStatus
             if segment.isSegmentEnd { syncIdleHold(); return }
             guard segment.isFinal else { continue }
-            if !key.isAnnouncement, let audio = retainedReplayAudio(in: stream) {
-                // Replay replays the last complete reply, never an announcement or text-only reply.
-                lastAudio = audio
-                lastKey = key
-            }
+            archiveIfEligible(stream, for: key)
             completed.insert(key)
             return
         }

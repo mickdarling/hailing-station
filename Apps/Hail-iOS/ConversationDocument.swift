@@ -1,8 +1,7 @@
 import HailCore
 import SwiftUI
 
-/// S3c Astra deviations (#1340).
-/// Audio played strip omitted: per-row replay cannot be truthful until #1351 is fixed; playback stays in the dock. Tracked in #1340.
+/// Transcript rows share the station's playback controller through the SwiftUI environment.
 struct ConversationDocument: View {
     let allEntries: [ConversationEntry]
     let hostName: String?
@@ -10,6 +9,7 @@ struct ConversationDocument: View {
     let audioProblem: @MainActor (String) -> String?
     let copy: (String) -> Void
     @Environment(\.stationPalette) private var palette
+    @Environment(ReplyPlaybackController.self) private var playback: ReplyPlaybackController?
     @State private var links = MessageSegmentCache()
     @State private var sheet: TranscriptSheet?
 
@@ -17,12 +17,21 @@ struct ConversationDocument: View {
         TranscriptScrollView { showReply in
             VStack(alignment: .leading, spacing: 18) {
                 heading(allEntries, showReply: showReply)
+                if let playback, let owner = playback.livePlaybackOwnerID,
+                   playback.controlsOwner(in: allEntries) == nil {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Shared playback").font(.caption)
+                        TranscriptPlaybackActions(id: owner, playback: playback, offersReplay: false)
+                            .environment(\.transcriptPlaybackOwner, owner)
+                    }
+                }
                 if allEntries.isEmpty {
                     Text("Tap to talk. What you say and Haili’s replies appear here.")
                         .stationTranscriptFont(.body, style: .body)
                         .foregroundStyle(palette[.textSecondary])
                 }
                 turns(allEntries)
+                    .environment(\.transcriptPlaybackOwner, playback?.controlsOwner(in: allEntries))
             }
             .frame(maxWidth: 1_100, alignment: .leading)
             .frame(maxWidth: .infinity)
