@@ -1,15 +1,13 @@
 import HailCore
 import SwiftUI
 
-/// The voice dock (#1115): Tap to talk and Finish & send in one place, with Paste, Privacy and More beside it. It
-/// renders a `VoiceDockState` and emits `VoiceDockIntent`s. The talk owner manages capture and sending.
-///
-/// The action row is at least 44 pt tall with 8 pt insets, about 60 pt in all. The live caption adds height only
-/// during capture, and at accessibility text sizes the controls stack. The dock has no keyboard shortcuts.
+/// The voice dock (#1115) renders owner state and emits intents. The talk owner manages capture and sending.
+/// The live caption adds height only during capture. At accessibility text sizes the controls stack.
 struct VoiceDockView: View {
     @Environment(\.stationPalette) private var palette
     /// The connected station supplies its window's global player for the More menu.
     @Environment(ReplyPlaybackController.self) private var playback: ReplyPlaybackController?
+    @Environment(\.stationDockActionIsCurrent) private var isCurrent
     let state: VoiceDockState
     /// The owner's live caption. It shows only while `state.showsCaption`.
     let caption: String?
@@ -24,7 +22,9 @@ struct VoiceDockView: View {
         #endif
     }
     @Environment(\.dynamicTypeSize) private var typeSize
-    @ScaledMetric(relativeTo: .body) private var target: CGFloat = 44
+    @ScaledMetric(relativeTo: .body) private var scaledTarget: CGFloat = 44
+    private var target: CGFloat { max(44, scaledTarget) }
+    private var compactRow: Bool { !wide && !typeSize.isAccessibilitySize }
 
     var body: some View {
         VStack(spacing: 8) {
@@ -38,6 +38,7 @@ struct VoiceDockView: View {
             row {
                 primaryButton
                 accessories
+                    .fixedSize(horizontal: compactRow, vertical: false)
             }
         }
         .padding(.horizontal, 12)
@@ -68,29 +69,48 @@ struct VoiceDockView: View {
         Button {
             if let intent = state.primaryIntent { onIntent(intent) }
         } label: {
-            Label(state.label, systemImage: state.symbol)
-                .font(.headline)
-                .labelStyle(.titleAndIcon)
-                .frame(maxWidth: .infinity, minHeight: target)
+            ViewThatFits(in: .horizontal) {
+                Label(state.label, systemImage: state.symbol)
+                if compactRow {
+                    Label(shortTitle, systemImage: state.symbol)
+                    Text(shortTitle)
+                        .font(.subheadline.bold())
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2).minimumScaleFactor(0.65)
+                }
+            }
+            .font(.headline)
+            .labelStyle(.titleAndIcon)
+            .frame(maxWidth: .infinity, minHeight: target)
         }
         .buttonStyle(StationTalkButtonStyle(recording: state.primary == .finish))
         .disabled(!state.isEnabled)
+        .accessibilityLabel(state.label)
         .accessibilityValue(state.value)
         .accessibilityHint(state.hint)
         .accessibilityIdentifier(talkIdentifier)
     }
 
-    /// Side by side as icons, or, at accessibility sizes, stacked full width with their titles (Codex review of
-    /// #1155): three scaled icon targets in a row would push controls off a narrow iPhone.
+    private var shortTitle: String {
+        switch state.primary {
+        case .talk: "Talk"
+        case .finish: state.label == "Finish & send" ? "Send" : state.label
+        case .unavailable: "Unavailable"
+        default: state.label
+        }
+    }
+
+    /// Keep four equal targets in compact rows. At accessibility sizes stack full-width controls.
     private var accessories: some View {
         let stacked = typeSize.isAccessibilitySize
-        let layout = stacked ? AnyLayout(VStackLayout(spacing: 6)) : AnyLayout(HStackLayout(spacing: 6))
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 6))
+            : AnyLayout(HStackLayout(spacing: compactRow ? 4 : 6))
         return layout {
             if state.paste != .hidden {
                 iconButton(.paste, symbol: "plus", intent: .paste, item: state.paste,
                            hint: "Opens pasted text for the next request.")
             }
-            if wide, state.escape != .hidden {
+            if state.escape != .hidden {
                 iconButton(.interrupt, symbol: "xmark.octagon", intent: .escape, item: state.escape,
                            hint: "Discards any recording and sends Escape to the selected target.")
             }
@@ -100,12 +120,14 @@ struct VoiceDockView: View {
             }
             moreMenu
         }
+        .controlSize(compactRow ? .mini : .regular)
     }
 
     private func iconButton(
         _ title: AccessoryTitle, symbol: String, intent: VoiceDockIntent, item: VoiceDockState.Item, hint: String
     ) -> some View {
         Button {
+            guard intent != .escape || isCurrent() else { return }
             onIntent(intent)
         } label: {
             accessoryLabel(title, symbol: symbol)
@@ -117,7 +139,7 @@ struct VoiceDockView: View {
     }
 
     private var moreMenu: some View {
-        StationDockMoreMenu(playback: playback, escape: wide ? .hidden : state.escape, onIntent: onIntent) {
+        StationDockMoreMenu(playback: playback, onIntent: onIntent) {
             accessoryLabel(.more, symbol: "ellipsis")
         }
     }
@@ -132,12 +154,14 @@ struct VoiceDockView: View {
                 .frame(minHeight: target)
         } else {
             VStack(spacing: 2) {
-                Image(systemName: symbol)
-                Text(title.compact).font(.caption2)
+                Image(systemName: symbol).font(.body).frame(height: 21)
+                Text(title.compact).font(.caption2).lineLimit(1).minimumScaleFactor(0.75)
             }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(title.rawValue)
-            .frame(minWidth: target, minHeight: target)
+            // The native border adds its own horizontal and vertical insets around this label.
+            .frame(width: 40, height: 40)
         }
     }
 }

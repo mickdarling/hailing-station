@@ -89,7 +89,7 @@ struct StationTalkButtonStyle: ButtonStyle {
         configuration.label
             .padding(.horizontal, 8)
             .foregroundStyle(palette[colors.ink])
-            .background(palette[colors.fill], in: RoundedRectangle(cornerRadius: 8))
+            .background(palette[colors.fill], in: Capsule())
             .contentShape(Rectangle())
             .scaleEffect(configuration.isPressed ? 0.98 : 1)
     }

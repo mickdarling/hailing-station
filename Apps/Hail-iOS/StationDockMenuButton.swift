@@ -3,18 +3,18 @@ import SwiftUI
 
 struct StationDockMoreMenu<Label: View>: View {
     let playback: ReplyPlaybackController?
-    let escape: VoiceDockState.Item
     let onIntent: (VoiceDockIntent) -> Void
     @ViewBuilder let label: () -> Label
 
     var body: some View {
         #if os(iOS)
-        label()
-            .padding(.horizontal, 8)
-            .background(.quaternary, in: .rect(cornerRadius: 8))
+        // SwiftUI draws the same bordered control as its neighbors. UIKit owns taps and menu dismissal.
+        Button(action: {}, label: label)
+            .buttonStyle(.bordered)
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
             .overlay {
-                StationDockMenuButton(playback: playback, escape: escape, onIntent: onIntent)
+                StationDockMenuButton(playback: playback, onIntent: onIntent)
             }
         #else
         Menu {
@@ -32,12 +32,6 @@ struct StationDockMoreMenu<Label: View>: View {
                 .accessibilityIdentifier("station.voice-dock.routes")
             Button("Listening controls", systemImage: "ear") { onIntent(.listeningControls) }
                 .accessibilityIdentifier("station.voice-dock.listening")
-            if escape != .hidden {
-                Divider()
-                Button("Interrupt", systemImage: "xmark.octagon", role: .destructive) { onIntent(.escape) }
-                    .disabled(escape != .enabled)
-                    .accessibilityHint("Discards any active recording and sends Escape immediately to the target.")
-            }
         } label: {
             label()
         }
@@ -54,9 +48,7 @@ extension EnvironmentValues {
 #if os(iOS)
 /// UIKit supplies the actual end of the menu transition, including when Reduce Motion is on.
 struct StationDockMenuButton: UIViewRepresentable {
-    @Environment(\.stationDockActionIsCurrent) private var isCurrent
     let playback: ReplyPlaybackController?
-    let escape: VoiceDockState.Item
     let onIntent: (VoiceDockIntent) -> Void
 
     func makeUIView(context: Context) -> DockMenuButton {
@@ -71,16 +63,14 @@ struct StationDockMenuButton: UIViewRepresentable {
     }
 
     func updateUIView(_ button: DockMenuButton, context: Context) {
-        let current = isCurrent
-        button.makeItems = { menuItems($0, isCurrent: current) }
-        button.canInterrupt = escape == .enabled
+        button.makeItems = { menuItems($0) }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: DockMenuButton, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions(by: CGSize(width: 44, height: 44))
     }
 
-    private func menuItems(_ button: DockMenuButton, isCurrent: @escaping @MainActor () -> Bool) -> [UIAction] {
+    private func menuItems(_ button: DockMenuButton) -> [UIAction] {
         var actions: [UIAction] = []
         if let playback {
             actions.append(button.item("Replay", "arrow.counterclockwise", "replay",
@@ -94,23 +84,12 @@ struct StationDockMenuButton: UIViewRepresentable {
         }
         actions.append(button.item("Audio routes", "speaker.wave.2", "routes") { onIntent(.audioRoutes) })
         actions.append(button.item("Listening controls", "ear", "listening") { onIntent(.listeningControls) })
-        if escape != .hidden {
-            let attributes: UIMenuElement.Attributes = escape == .enabled ? .destructive : [.disabled, .destructive]
-            let interrupt = button.item("Interrupt", "xmark.octagon", "escape",
-                                        attributes: attributes) { [weak button] in
-                guard isCurrent(), button?.canInterrupt == true else { return }
-                onIntent(.escape)
-            }
-            interrupt.accessibilityHint = "Discards any active recording and sends Escape immediately to the target."
-            actions.append(interrupt)
-        }
         return actions
     }
 }
 
 final class DockMenuButton: UIButton {
     var makeItems: (DockMenuButton) -> [UIAction] = { _ in [] }
-    var canInterrupt = false
     private var presentingMenu = false
     private var pending: (() -> Void)?
 
