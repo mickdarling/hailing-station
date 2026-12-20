@@ -5,7 +5,7 @@ extension TranscriptionLabView {
     private var talkOwnerAvailable: Bool { talkSession.owner.map { $0 == captureOwnerID } ?? true }
 
     func talkButtonDisabled(isVisible: Bool) -> Bool {
-        !talkOwnerAvailable || startTask != nil || isStarting || isFinalizing || isInterrupting
+        privacyBlocksTalk || !talkOwnerAvailable || startTask != nil || isStarting || isFinalizing || isInterrupting
             || finishTask != nil || interruptTask != nil
             || (!isRecording && (!isVisible || pendingSendID != nil))
     }

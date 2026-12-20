@@ -70,8 +70,8 @@ struct StationDisplayFixture: View {
             StationListeningControls(state: rail, barStyle: style,
                                      listeningDevice: state.listeningPhase == .listening ? deviceTitle : nil,
                                      details: details, canMove: false, move: {},
-                                     privacyTitle: state.privacy.isPrivate ? "Leave private mode" : "Go private",
-                                     canChangePrivacy: !state.privacy.pending, activatePrivacy: {})
+                                     privacy: state.privacy.pending ? .waiting : (state.privacy.isPrivate ? .on : .off),
+                                     activatePrivacy: {})
                 .padding(.horizontal, 8)
                 .preference(key: StationRailDetailKey.self, value: rail.detail)
         }, pane: { _, _, _ in

@@ -12,6 +12,7 @@ extension RootView {
                 }
             }, pane: { details, recovery, review in
                 VStack(spacing: 0) {
+                    if !details { mainAmbientSwitch }
                     stationRailNotices(details: details)
                     ambientListeningSurface.stationCollapsed(!details)
                     StationConversationPane(hasThread: chatThread != nil,
@@ -35,6 +36,25 @@ extension RootView {
             #if os(macOS)
             .stationBuildFooter()
             #endif
+    }
+
+    // The expanded card has its own switch. Keep its owner mounted when the compact switch is shown.
+    @ViewBuilder private var mainAmbientSwitch: some View {
+        if let binding = ambientDestinationBinding, destination != nil,
+           let owner = connections.ambientController, owner.binding == nil || owner.binding == binding {
+            Toggle("Ambient listening", isOn: Binding(get: { owner.ambientEnabled }, set: { enabled in
+                if enabled { AmbientStopNotifier.requestAuthorization() }
+                Task {
+                    guard connections.ambientController === owner, ambientDestinationBinding == binding,
+                          owner.binding == nil || owner.binding == binding else { return }
+                    if enabled { await owner.turnOn(for: binding) } else { await owner.turnOff() }
+                }
+            }))
+            .disabled(!owner.ambientEnabled && !owner.canStart(binding))
+            .frame(minHeight: 44)
+            .padding(.horizontal, 12)
+            .accessibilityIdentifier("station.main.ambient")
+        }
     }
 
     @ViewBuilder private var dockRoutes: some View {
@@ -99,10 +119,10 @@ extension RootView {
             stationTranscription(for: destination).renderingDock(StationDockControls(
                 destination: { stillDisplayed() ? screenDestination : .none },
                 privacy: privacy?.dockEnabled == true ? {
-                    guard let privacy, stillDisplayed(), stationPrivacy() == privacy else { return }
+                    guard let privacy, stillDisplayed() else { return }
                     if privacy.intent != nil {
                         activateStationPrivacy(privacy)
-                    } else {
+                    } else if stationPrivacy().privacy == .unsupported {
                         showListening()
                     }
                 } : nil, listening: showListening, routes: showRoutes))

@@ -42,6 +42,10 @@ final class TranscriptionLabView {
     var selectedDestinationID: ConversationDestinationID? = TranscriptionLabView.fixtureDestination
     var connectionGeneration = UUID()
     var route: StationTalkRoute?
+    var privacyBlocksTalk: Bool {
+        guard let route, let host = destinationID?.endpointID else { return false }
+        return route.store.privacyBlocksCapture(host)
+    }
     private var fixtureRequest = TalkSelectionRequest(destination: TranscriptionLabView.fixtureDestination)
     var recordingDestination: TalkDestinationBinding?
     var recordingGeneration: UUID?

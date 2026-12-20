@@ -20,8 +20,10 @@ final class AudioRouteModel: AudioInputSelectionProviding {
     }
 
     func observe() async {
+        // Subscribe before the first suspended read so a switch during refresh isn't lost.
+        let events = await controller.events
         await refresh()
-        for await event in await controller.events {
+        for await event in events {
             guard !Task.isCancelled else { return }
             await refresh()
             switch event {

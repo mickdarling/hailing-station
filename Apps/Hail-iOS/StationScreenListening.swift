@@ -13,17 +13,33 @@ extension RootView {
     }
 
     func stationPrivacy(at date: Date = .now) -> StationScreenPrivacy {
-        StationScreenPrivacy(displayedHost: destination?.hostID, binding: ambientDestinationBinding,
-                             liveBinding: connections.ambientController?.binding,
-                             settings: privacySettingsState(now: date))
+        let live = connections.ambientController?.binding
+        let binding = ambientDestinationBinding
+        let gap = live?.hostID == selectedHostID && live?.targetID == selectedTargetID
+            && (destination == nil || binding != live)
+        return StationScreenPrivacy(displayedHost: destination?.hostID, binding: binding, liveBinding: live,
+                                    settings: privacySettingsState(now: date), reconnecting: gap ? live : nil)
     }
 
     func activateStationPrivacy(_ shown: StationScreenPrivacy) {
-        guard let intent = shown.intent, case .privacy(_, let host, let generation) = intent else { return }
-        performPrivacySettings(intent) {
-            destination?.hostID == host && connections.snapshots[host]?.connectionGeneration == generation
-                && stationPrivacy() == shown
+        if let binding = shown.localStop {
+            stopForPrivacy(binding)
+            return
         }
+        guard let intent = shown.intent, case .privacy(let on, _, _) = intent else { return }
+        performPrivacySettings(intent) {
+            let current = stationPrivacy()
+            if current.accepts(shown) { return true }
+            if on, let live = shown.live, current.localStop == live { stopForPrivacy(live) }
+            return false
+        }
+    }
+
+    private func stopForPrivacy(_ binding: AmbientAudioBinding) {
+        guard connections.ambientController?.binding == binding, binding.hostID == selectedHostID,
+              binding.targetID == selectedTargetID else { return }
+        connections.stopForUnconfirmedPrivacy(binding)
+        privacySettingsRequest.failure = "Mic stopped here. Privacy unconfirmed. Retry when connected."
     }
 
     func stationRail(talk: TalkCapturePhase?, details: Binding<Bool>, privacy: StationScreenPrivacy) -> some View {
@@ -114,8 +130,9 @@ private struct StationCaptureRail: View {
     var body: some View {
         let (state, style) = rail.presentation(engine: engine)
         StationListeningControls(state: state, barStyle: style, listeningDevice: listeningDevice,
-                                 details: $details, canMove: canMove, move: move, privacyTitle: privacy.title,
-                                 canChangePrivacy: privacy.intent != nil, activatePrivacy: activatePrivacy)
+                                 details: $details, canMove: canMove, move: move,
+                                 privacy: privacy.localStop == nil ? privacy.label : .stop,
+                                 activatePrivacy: activatePrivacy)
             .preference(key: StationRailDetailKey.self, value: state.detail)
     }
 }
@@ -128,38 +145,38 @@ struct StationListeningControls: View {
     @Binding var details: Bool
     let canMove: Bool
     let move: () -> Void
-    let privacyTitle: String
-    let canChangePrivacy: Bool
+    let privacy: StationPrivacyLabel
     let activatePrivacy: () -> Void
+    @Environment(\.dynamicTypeSize) private var size
     @ScaledMetric(relativeTo: .body) private var rowHeight: CGFloat = 44
 
     var body: some View {
+        let stacked = size.isAccessibilitySize
+        let gap = StationRailLayout.spacing
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: gap)) : AnyLayout(HStackLayout(spacing: gap))
         GeometryReader { space in
-            let wide = space.size.width >= 540
-            HStack(spacing: 4) {
-                ListeningPrivacyRailView(state: state, isDetailPresented: $details,
-                                         listeningDevice: listeningDevice, barStyle: barStyle)
-                Button(action: move) {
-                    action(AmbientHandoff.listenHereTitle, icon: "arrow.down.left.circle",
-                           width: wide ? 196 : min(172, space.size.width * 0.42))
-                        .background(.tint.opacity(canMove ? 0.14 : 0.05), in: Capsule())
+            let slots = StationRailLayout(width: space.size.width, accessibility: stacked)
+            layout {
+                HStack(spacing: gap) {
+                    ListeningPrivacyRailView(state: state, isDetailPresented: $details,
+                                             listeningDevice: listeningDevice, barStyle: barStyle)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    Button(action: move) {
+                        action(AmbientHandoff.listenHereTitle, icon: "arrow.down.left.circle", width: slots.move)
+                            .background(.tint.opacity(canMove ? 0.14 : 0.05), in: Capsule())
+                    }
+                    .disabled(!canMove)
+                    .accessibilityLabel(AmbientHandoff.listenHereTitle)
+                    .accessibilityHint("Moves ambient listening and replies to this device")
+                    .accessibilityIdentifier("station.ambient-listen-here")
                 }
-                .disabled(!canMove)
-                .accessibilityLabel(AmbientHandoff.listenHereTitle)
-                .accessibilityHint("Moves ambient listening and replies to this device")
-                .accessibilityIdentifier("station.ambient-listen-here")
-                Button(action: activatePrivacy) {
-                    action(privacyTitle, icon: privacyTitle == "Go private" ? "lock" : "lock.open",
-                           width: wide ? 144 : 44)
-                }
-                .disabled(!canChangePrivacy)
-                .accessibilityLabel(privacyTitle)
-                .accessibilityIdentifier("station.rail.privacy")
+                StationPrivacyButton(label: privacy, width: slots.privacy, height: max(44, rowHeight),
+                                     activate: activatePrivacy)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.tint)
         }
-        .frame(height: max(44, rowHeight))
+        .frame(height: stacked ? rowHeight * 2 + gap : max(44, rowHeight))
     }
 
     private func action(_ title: String, icon: String, width: CGFloat) -> some View {

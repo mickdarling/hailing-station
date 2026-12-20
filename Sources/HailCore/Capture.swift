@@ -271,27 +271,31 @@ public final class AVAudioEngineCapture: AudioCapturing {
             routeEnd = Task { @MainActor [weak self, sleep, routeInterruptionWindow] in
                 guard (try? await sleep(routeInterruptionWindow)) != nil, !Task.isCancelled,
                       let self, self.observer?.id == id else { return }
-                self.endBySystem(reason: signal.endReason)
+                self.endBySystem(reason: signal.endReason, routeLost: true)
             }
             return
         }
         if signal == .engineConfigurationChanged, routeEnd != nil { return }
-        endBySystem(reason: signal.endReason, interrupted: signal == .interruptionBegan)
+        endBySystem(reason: signal.endReason, interrupted: signal == .interruptionBegan,
+                    routeLost: signal == .engineConfigurationChanged)
     }
 
-    /// `endedBySystem`'s `userInfo` key: the `ambient_stop` reason token for what ended the run (#459).
-    public nonisolated static let endedReasonKey = "HailCaptureEndedReason"
-
     /// Posts the reason token (#459) and, for an interruption, the pause marker (#445).
-    private func endBySystem(reason: String = "capture_ended", interrupted: Bool = false) {
+    private func endBySystem(reason: String = "capture_ended", interrupted: Bool = false, routeLost: Bool = false) {
         stop()
-        var info: [String: String] = [Self.endedReasonKey: reason]
+        var info: [String: Any] = [Self.endedReasonKey: reason]
+        if routeLost { info[Self.routeAdmissionKey] = admission }
         if interrupted { info[Self.endedCauseKey] = Self.interruptionCause }
         notificationCenter.post(name: Self.endedBySystem, object: self, userInfo: info)
     }
 }
 
 extension AVAudioEngineCapture {
+    /// Only the ambient stream that installed this tap may rebuild it after a route/graph loss.
+    nonisolated static let routeAdmissionKey = "HailRouteAdmission"
+    /// `endedBySystem`'s `userInfo` key: the `ambient_stop` reason token for what ended the run (#459).
+    public nonisolated static let endedReasonKey = "HailCaptureEndedReason"
+
     #if os(macOS)
     func bindLiveEcho() {
         guard let liveEcho, let runID, let liveEchoInstallation, let admission, let endingAdmission else { return }

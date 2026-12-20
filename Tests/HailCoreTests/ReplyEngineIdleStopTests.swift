@@ -6,6 +6,18 @@ import Testing
 
 @MainActor
 @Suite struct ReplyEngineIdleStopTests {
+    @Test func routeLossRetiresFrozenBuffersBeforeTheNextReply() throws {
+        let rig = ReplyIdleRig()
+        try rig.play()
+        rig.graph.isRunning = false
+        try rig.play(firstSample: 8_192)
+        rig.graph.drain()
+        #expect(rig.graph.starts == 2)
+        #expect(rig.graph.renderedFirstSamples == [0, 0.25, 0])
+        rig.clock.advance(.seconds(3))
+        #expect(rig.graph.idleStops == 1)
+    }
+
     @Test func stopsOnlyAfterTheGraceAndRestartsBeforeTheFirstSample() throws {
         let rig = ReplyIdleRig()
         try rig.play()

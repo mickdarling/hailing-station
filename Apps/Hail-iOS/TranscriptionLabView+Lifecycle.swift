@@ -16,7 +16,7 @@ struct StationTalkRoute {
 @MainActor
 extension TranscriptionLabView {
     func begin(whenVisible isVisible: @MainActor () -> Bool) async {
-        guard isVisible(), !isRecording, !isStarting, !isFinalizing, !isInterrupting,
+        guard !privacyBlocksTalk, isVisible(), !isRecording, !isStarting, !isFinalizing, !isInterrupting,
               finishTask == nil, interruptTask == nil, pendingSendID == nil, !Task.isCancelled, scenePhase == .active,
               talkSession.admit(captureOwnerID, receive: receiveResult, cleanup: { await self.finish(force: true) })
         else {
@@ -44,7 +44,7 @@ extension TranscriptionLabView {
             let utteranceID = try await transcriber.start()
             activeUtteranceID = utteranceID
             try Task.checkCancellation()
-            guard isVisible(), scenePhase == .active else { throw CancellationError() }
+            guard !privacyBlocksTalk, isVisible(), scenePhase == .active else { throw CancellationError() }
             let buffers = try capture.start()
             isRecording = true
             talkStatus = .message("Listening")
@@ -66,7 +66,7 @@ extension TranscriptionLabView {
             try await CapturePlaybackSuppression.consume(buffers, owner: captureOwnerID, transitioning: { [self] in
                 isStarting || isFinalizing || isInterrupting || startTask != nil || finishTask != nil
             }, receive: {
-                guard !Task.isCancelled, activeUtteranceID == utteranceID else { return }
+                guard !privacyBlocksTalk, !Task.isCancelled, activeUtteranceID == utteranceID else { return }
                 markAudioReceived()
                 try await transcriber.consume($0)
             })
@@ -119,6 +119,10 @@ extension TranscriptionLabView {
         let finalized = await cleanUp()
         if !force && isForcedTeardown { await deactivateTalkRoute() }
         releaseCaptureExclusivityAfterWork()
+        guard !privacyBlocksTalk else {
+            (finalText, volatileText, talkStatus) = ("", "", .ready)
+            return
+        }
         let text = finalized.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentBinding = if force || isForcedTeardown, let route, let admitted = recordingDestination {
             route.store.talkBinding(for: admitted.destination) // Inactivity can hide the still-selected target.
