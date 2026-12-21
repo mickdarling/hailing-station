@@ -2,29 +2,6 @@ import HailCore
 import SwiftUI
 
 extension ConversationChatView {
-    @ViewBuilder
-    var controlButtons: some View {
-        Button {
-            playback.togglePause()
-        } label: {
-            Label(playback.isPaused ? "Resume" : "Pause", systemImage: playback.isPaused ? "play.fill" : "pause.fill")
-        }
-        Button {
-            playback.replayLatest()
-        } label: {
-            Label("Replay", systemImage: "arrow.counterclockwise")
-        }
-        .disabled(playback.isCaptureSuppressed)
-        Button {
-            playback.toggleMute()
-        } label: {
-            Label(
-                playback.isMuted ? "Unmute" : "Mute",
-                systemImage: playback.isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
-            )
-        }
-    }
-
     /// Every proactive card's session (#609), or an addressed reply shown in another session's thread (#636).
     static func placedSource(_ entry: ConversationEntry, thread: String?) -> String? {
         if entry.updatePriority != nil { return entry.source.map { "\($0) · Update" } }

@@ -51,7 +51,8 @@ elif name == "xcodebuild":
         assert value("-authenticationKeyID") == "FAKE_KEY_ID_902"
         assert value("-authenticationKeyIssuerID") == "FAKE_ISSUER_ID_902"
         assert Path(value("-authenticationKeyPath")).read_text() == "FAKE PRIVATE KEY - NOT SIGNING MATERIAL\n"
-    record(dict(options=options, api=api, provisioning="-allowProvisioningUpdates" in args))
+    record(dict(options=options, api=api, provisioning="-allowProvisioningUpdates" in args,
+                path=os.environ["PATH"].split(os.pathsep)))
     # Deliberately noisy diagnostics exercise suppression, including error paths.
     if api:
         print("FAKE_KEY_ID_902 FAKE_ISSUER_ID_902 " + value("-authenticationKeyPath"), file=sys.stderr)
@@ -104,6 +105,8 @@ class TestFlightAPIKeyTests(unittest.TestCase):
         self.assertIn("/Applications/Xcode.app/Contents/Developer", source)
         source = source.replace("/Applications/Xcode.app/Contents/Developer", str(self.xcode))
         source = source.replace("/usr/libexec/PlistBuddy", str(self.bin / "PlistBuddy"))
+        # Bind the shim explicitly so the system-first export PATH cannot run real Xcode.
+        source = source.replace("xcodebuild -quiet", f'"{self.bin / "xcodebuild"}" -quiet')
         self.script = self.repo / "scripts/testflight.sh"
         self.script.write_text(source)
         self.script.chmod(0o700)
@@ -334,6 +337,15 @@ class TestFlightAPIKeyTests(unittest.TestCase):
             with self.subTest(count=count):
                 self.assertIn("exactly one IPA", self.upload(ok=False, env={"FAKE_IPA_COUNT": count}))
         self.assertEqual(self.calls("xcrun"), [])
+
+    def test_export_prefers_apple_rsync_for_both_auth_methods(self):
+        env = {"PATH": f"{self.bin}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
+        self.upload(env=env)
+        self.run_script("upload", "--archive-path", self.archive, "--confirm-upload", env=env)
+        exports = self.calls("xcodebuild")
+        self.assertEqual([call["api"] for call in exports], [True, False])
+        for call in exports:
+            self.assertLess(call["path"].index("/usr/bin"), call["path"].index("/opt/homebrew/bin"))
 
     def test_xcode_account_fallback(self):
         self.run_script("upload", "--archive-path", self.archive, "--confirm-upload")

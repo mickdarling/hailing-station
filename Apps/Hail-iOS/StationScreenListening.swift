@@ -15,7 +15,8 @@ extension RootView {
     func stationPrivacy(at date: Date = .now) -> StationScreenPrivacy {
         let live = connections.ambientController?.binding
         let binding = ambientDestinationBinding
-        let gap = live?.hostID == selectedHostID && live?.targetID == selectedTargetID
+        let gap = connections.ambientController?.isOn == true
+            && live?.hostID == selectedHostID && live?.targetID == selectedTargetID
             && (destination == nil || binding != live)
         return StationScreenPrivacy(displayedHost: destination?.hostID, binding: binding, liveBinding: live,
                                     settings: privacySettingsState(now: date), reconnecting: gap ? live : nil)
@@ -37,9 +38,9 @@ extension RootView {
 
     private func stopForPrivacy(_ binding: AmbientAudioBinding) {
         guard connections.ambientController?.binding == binding, binding.hostID == selectedHostID,
-              binding.targetID == selectedTargetID else { return }
-        connections.stopForUnconfirmedPrivacy(binding)
-        privacySettingsRequest.failure = "Mic stopped here. Privacy unconfirmed. Retry when connected."
+              binding.targetID == selectedTargetID, connections.stopForUnconfirmedPrivacy(binding) else { return }
+        privacySettingsRequest.failure = "Mic stopped here. Privacy unconfirmed. After reconnecting, "
+            + "turn Privacy on, wait for confirmation, then turn it off to resume Ambient."
     }
 
     func stationRail(talk: TalkCapturePhase?, details: Binding<Bool>, privacy: StationScreenPrivacy) -> some View {

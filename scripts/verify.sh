@@ -287,7 +287,7 @@ audit_cli() { echo "== audit CLI"; scripts/tests/test-audit-cli.sh; }
 
 sim() {
   local mode="$1" device name udid destination result checked_at="$SECONDS" status=0
-  local smoke_expected=0
+  local smoke_expected=0 maximum_allowance
   local derived_data="${HAIL_VERIFY_DERIVED_DATA:-$PWD/.build/verify-ios}"
   local results
   local build_args=(-project HailingStation.xcodeproj -scheme Hail-iOS
@@ -312,6 +312,9 @@ sim() {
 
   results="$(mktemp -d "$derived_data/ui-results.XXXXXX")"
   for device in iphone ipad; do
+    # Only iPad onboarding opts into a longer allowance for the simulator's cold install.
+    maximum_allowance=120
+    if [[ $device == ipad ]]; then maximum_allowance=180; fi
     case "$device" in
       iphone) name="${HAIL_UI_IPHONE_SIMULATOR:-iPhone 17}"; udid="${HAIL_UI_IPHONE_UDID:-}" ;;
       ipad) name="${HAIL_UI_IPAD_SIMULATOR:-iPad (A16)}"; udid="${HAIL_UI_IPAD_UDID:-}" ;;
@@ -326,7 +329,7 @@ sim() {
     if NSUnbufferedIO=YES xcodebuild test-without-building "${build_args[@]}" \
       -destination "$destination" -destination-timeout 60 \
       -parallel-testing-enabled NO -test-timeouts-enabled YES \
-      -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 120 \
+      -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance "$maximum_allowance" \
       -resultBundlePath "$result" "${selection[@]}"; then
       # Smoke requires both selected cases. Full allows device-specific skips but requires a passing case.
       if ! xcrun xcresulttool get test-results summary --path "$result" |

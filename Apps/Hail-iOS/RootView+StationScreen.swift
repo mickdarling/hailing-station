@@ -25,6 +25,7 @@ extension RootView {
                 }
             }, dock: { privacy, listening, routes in
                 screenDock(privacy: privacy, showListening: listening, showRoutes: routes)
+                    .environment(\.stationDockStopsMic, privacy?.localStop != nil)
             },
             routes: { dockRoutes }, recoveryState: recoveryState,
             inspectConnection: openDevices, chooseDestination: { showingDestinations = true })
@@ -120,7 +121,7 @@ extension RootView {
                 destination: { stillDisplayed() ? screenDestination : .none },
                 privacy: privacy?.dockEnabled == true ? {
                     guard let privacy, stillDisplayed() else { return }
-                    if privacy.intent != nil {
+                    if privacy.localStop != nil || privacy.intent != nil {
                         activateStationPrivacy(privacy)
                     } else if stationPrivacy().privacy == .unsupported {
                         showListening()
@@ -131,9 +132,12 @@ extension RootView {
         } else {
             VoiceDockView(state: .resolve(talk: TalkActivity(phase: .idle, sendPending: false, interrupting: false),
                                           destination: screenDestination,
-                                          accessories: DockAccessories(escape: false, privacy: false, paste: false)),
+                                          accessories: DockAccessories(escape: false,
+                                              privacy: privacy?.localStop != nil, paste: false)),
                           caption: nil) { intent in
                 switch intent {
+                case .privacy:
+                    if let privacy, privacy.localStop != nil { activateStationPrivacy(privacy) }
                 case .listeningControls: showListening()
                 case .audioRoutes: showRoutes()
                 default: break

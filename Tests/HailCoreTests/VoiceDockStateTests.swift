@@ -43,6 +43,12 @@ struct VoiceDockStateTests {
         #expect(state.value == "Confirming destination. Saved, not confirmed: Mac Studio, Terminal build.")
     }
 
+    @Test func compactFinishTitleFollowsSendReadiness() {
+        #expect(resolve(.recording).shortTitle == "Send")
+        #expect(resolve(.recording, destination: .confirming(saved: Self.build)).shortTitle == "Finish")
+        #expect(resolve(.idle).shortTitle == "Talk")
+    }
+
     // Today's talk button is disabled while an Escape is under way, which is already stopping and discarding the
     // capture: a Finish then would send what Escape discards (Jarvis, PR 5 plan).
     @Test func anEscapeUnderWayDisablesFinish() {

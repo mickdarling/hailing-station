@@ -160,13 +160,16 @@ actor TapLifecycleTranscriber: Transcriber {
     nonisolated let results = AsyncStream<TranscriptionResult> { $0.finish() }
     var failBuffers = false
     var holdStop = false
+    private var stopText = ""
     var holdConsume = false
     private(set) var consuming = false
     private var consumeWaiter: CheckedContinuation<Void, Never>?
     private(set) var stopping = false
     private var stopWaiter: CheckedContinuation<Void, Never>?
 
-    func configure(failBuffers: Bool = false, holdStop: Bool = false, holdConsume: Bool = false) {
+    func configure(failBuffers: Bool = false, holdStop: Bool = false, holdConsume: Bool = false,
+                   stopText: String = "") {
+        self.stopText = stopText
         self.failBuffers = failBuffers
         self.holdStop = holdStop
         self.holdConsume = holdConsume
@@ -180,7 +183,7 @@ actor TapLifecycleTranscriber: Transcriber {
     func stop() async -> String {
         stopping = true
         if holdStop { await withCheckedContinuation { stopWaiter = $0 } }
-        return ""
+        return stopText
     }
     func releaseStop() {
         stopWaiter?.resume()

@@ -388,6 +388,7 @@ extension HostConnectionStore {
     public func remove(_ id: HostEndpoint.Identifier) async {
         sessionUpdateDisplay.forget(id)
         ambientController?.reconnect.veto(.endpointChanged, host: id, stop: .ownerRemove)
+        localPrivacyStops.remove(id)
         retireReplyEndpoint(id)
         conversation.forgetHeardTurns(id)
         tokens[id] = nil
@@ -1043,9 +1044,10 @@ extension HostConnectionStore {
     }
 
     /// During reconnect there is no authorized remote control. Stop only the exact local run the user saw.
-    public func stopForUnconfirmedPrivacy(_ binding: AmbientAudioBinding) {
+    @discardableResult
+    public func stopForUnconfirmedPrivacy(_ binding: AmbientAudioBinding) -> Bool {
         guard let controller = ambientController, controller.preference != nil, controller.binding == binding,
-              controller.isOn else { return }
+              controller.isOn else { return false }
         let host = binding.hostID
         localPrivacyStops.insert(host)
         privacyHolds.insert(host)
@@ -1053,6 +1055,7 @@ extension HostConnectionStore {
         revokeProactiveSpeech(host)
         discardDrainingAudio(on: host)
         controller.holdForPrivacy(host: host)
+        return true
     }
 
     /// Asks host `id` to turn privacy on or off for this device's stream. The switch waits (not private) until the

@@ -63,7 +63,8 @@ scripts/verify.sh sim full
 ```
 
 Each invocation builds once and runs the UI tests serially on the two simulators. XCTest streams
-case starts and results and gives each case a 120-second execution allowance. Xcode saves separate
+case starts and results with a 120-second default allowance. On iPad, `testOnboarding` gets
+180 seconds to include the cold install, both appearances and teardown. Xcode saves separate
 `.xcresult` bundles under `.build/verify-ios` by default and prints their directory at the end.
 
 [#1437]: https://github.com/mickdarling/hailing-station/issues/1437

@@ -30,7 +30,7 @@ struct StationScreenPrivacy: Equatable {
         return "Go private"
     }
 
-    var dockEnabled: Bool { intent != nil || privacy == .unsupported }
+    var dockEnabled: Bool { localStop != nil || intent != nil || privacy == .unsupported }
 
     init(displayedHost: HostEndpoint.Identifier?, binding: AmbientAudioBinding?, liveBinding: AmbientAudioBinding?,
          settings: PrivacySettingsState, reconnecting: AmbientAudioBinding? = nil) {
