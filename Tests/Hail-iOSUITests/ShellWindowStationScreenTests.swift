@@ -13,6 +13,8 @@ final class ShellWindowStationScreenTests: XCTestCase, ShellWindowUITestSupport 
 
     @MainActor
     func testOnboarding() {
+        // A cold iPad took 111s just to reach rotation on CI, before either capture or reset.
+        if device == "ipad" { executionTimeAllowance = 180 }
         let app = launchStation(shellEnabled: true)
         captureBoth("onboarding", marker: "station.setup-mac", in: app)
         XCTAssertFalse(element("station.voice-dock.talk", in: app).isEnabled)

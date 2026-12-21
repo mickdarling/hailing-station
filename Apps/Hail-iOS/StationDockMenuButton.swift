@@ -42,6 +42,7 @@ struct StationDockMoreMenu<Label: View>: View {
 }
 
 extension EnvironmentValues {
+    @Entry var stationDockStopsMic = false
     @Entry var stationDockActionIsCurrent: @MainActor @Sendable () -> Bool = { true }
 }
 

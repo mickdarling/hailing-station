@@ -119,11 +119,12 @@ extension TranscriptionLabView {
         let finalized = await cleanUp()
         if !force && isForcedTeardown { await deactivateTalkRoute() }
         releaseCaptureExclusivityAfterWork()
+        let text = finalized.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !privacyBlocksTalk else {
-            (finalText, volatileText, talkStatus) = ("", "", .ready)
+            (finalText, volatileText) = ("", "")
+            talkStatus = text.isEmpty ? .ready : .message("Talk discarded for privacy. Nothing sent.")
             return
         }
-        let text = finalized.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentBinding = if force || isForcedTeardown, let route, let admitted = recordingDestination {
             route.store.talkBinding(for: admitted.destination) // Inactivity can hide the still-selected target.
         } else {

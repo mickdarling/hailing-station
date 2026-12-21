@@ -295,10 +295,12 @@ upload_archive() {
   /usr/libexec/PlistBuddy -c 'Add :uploadSymbols bool true' "$export_options"
 
   echo "Uploading archive to TestFlight Internal Only..."
+  # Xcode's symbol copy needs Apple's rsync (--extended-attributes). Scope this to export only.
+  local export_path="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
   if [[ -n "$api_key_dir" ]]; then
     # Xcode diagnostics can echo authentication arguments. Discard them rather than
     # persisting a raw log; only our fixed error/status messages reach the terminal.
-    xcodebuild -quiet -exportArchive \
+    PATH="$export_path" xcodebuild -quiet -exportArchive \
       -archivePath "$archive_path" \
       -exportPath "$private_temp_dir/output" \
       -exportOptionsPlist "$export_options" \
@@ -315,7 +317,7 @@ upload_archive() {
       fail "API-key upload failed or lacked UPLOAD SUCCEEDED; a CREATE BUILD timeout is not success"
     fi
   else
-    xcodebuild -quiet -exportArchive \
+    PATH="$export_path" xcodebuild -quiet -exportArchive \
       -archivePath "$archive_path" \
       -exportPath "$private_temp_dir/output" \
       -exportOptionsPlist "$export_options" \

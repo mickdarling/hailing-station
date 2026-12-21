@@ -67,6 +67,7 @@ public struct VoiceDockState: Equatable, Sendable {
     }
 
     public let primary: Primary
+    private let sendsOnFinish: Bool
     public let label: String
     public let symbol: String
     public private(set) var isEnabled: Bool
@@ -78,6 +79,15 @@ public struct VoiceDockState: Equatable, Sendable {
     public let escape: Item
     public let privacy: Item
     public let paste: Item
+
+    public var shortTitle: String {
+        switch primary {
+        case .talk: "Talk"
+        case .finish: sendsOnFinish ? "Send" : label
+        case .unavailable: "Unavailable"
+        default: label
+        }
+    }
 
     /// What the primary button asks for, or nothing while it is disabled.
     public var primaryIntent: VoiceDockIntent? {
@@ -117,10 +127,12 @@ public struct VoiceDockState: Equatable, Sendable {
         let isEnabled: Bool
         let value: String
         var hint = ""
+        var sendsOnFinish = false
     }
 
     private init(button: PrimaryButton, showsCaption: Bool, escape: Item, privacy: Item, paste: Item) {
         (primary, label, symbol, isEnabled) = (button.primary, button.label, button.symbol, button.isEnabled)
+        sendsOnFinish = button.sendsOnFinish
         (value, hint) = (button.value, button.hint)
         (self.showsCaption, self.escape, self.privacy, self.paste) = (showsCaption, escape, privacy, paste)
     }
@@ -137,7 +149,7 @@ public struct VoiceDockState: Equatable, Sendable {
             return PrimaryButton(primary: .finish, label: sends ? "Finish & send" : "Finish", symbol: "stop.fill",
                                  isEnabled: true, value: place,
                                  hint: sends ? "Stops listening and sends the request."
-                                     : "Stops listening. The destination isn't confirmed.")
+                                     : "Stops listening. The destination isn't confirmed.", sendsOnFinish: sends)
         }
         if talk.interrupting {
             return PrimaryButton(primary: .interrupting, label: "Interrupting…", symbol: "xmark.octagon",

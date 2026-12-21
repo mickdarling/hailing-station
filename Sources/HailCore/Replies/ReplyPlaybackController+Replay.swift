@@ -32,9 +32,7 @@ struct ReplyReplayArchive {
         entries.first { $0.id == id }?.key
     }
 
-    subscript(key: ReplyStreamKey) -> [AudioPayload]? {
-        entries.first { $0.key == key }?.audio
-    }
+    subscript(key: ReplyStreamKey) -> [AudioPayload]? { entries.first { $0.key == key }?.audio }
 
     mutating func retain(_ audio: [AudioPayload], for key: ReplyStreamKey, protecting active: ReplyStreamKey?) {
         guard !audio.isEmpty, self[key] == nil else { return }
@@ -90,6 +88,12 @@ extension ReplyPlaybackController {
     /// keep completed keys so late frames cannot restart them.
     func resetPlayback(for endpoint: HostEndpoint.Identifier) {
         privateClips[endpoint] = nil
+        // An idle Pause loses its only Resume control with the latest row.
+        if isPaused, livePlaybackOwnerID == nil, lastKey?.endpointID == endpoint {
+            player.cancel()
+            isPaused = false
+            status = isCaptureSuppressed ? "Paused while listening" : (isMuted ? "Muted" : "Ready for replies")
+        }
         archive.removeAll(for: endpoint)
         updateReplayExpiries()
         let pending = Set(queue).union(firstAudio.keys).union(cancelledFirstAudio).union(expiredFirstAudio)
@@ -118,12 +122,10 @@ extension ReplyPlaybackController {
 
     var lastKey: ReplyStreamKey? { archive.latest }
     var lastAudio: [AudioPayload] { lastKey.flatMap { archive[$0] } ?? [] }
-
     public func hasReplay(for id: String) -> Bool { archive.key(for: id) != nil }
 
     /// Also identifies an audio-only owner when a visible row offers its controls.
     public var playbackOwnerID: String? { (activeKey ?? queue.first ?? lastKey)?.presentationID }
-
     public var livePlaybackOwnerID: String? { (activeKey ?? queue.first)?.presentationID }
 
     public func ownsPlayback(for id: String) -> Bool {
@@ -161,7 +163,6 @@ extension ReplyPlaybackController {
 
     public func replayLatest() { replay(lastKey, fromRow: false) }
     public func replay(for id: String) { replay(archive.key(for: id), fromRow: true) }
-
     private func replay(_ requested: ReplyStreamKey?, fromRow: Bool) {
         guard !isCaptureSuppressed else {
             status = "Replay available after listening"

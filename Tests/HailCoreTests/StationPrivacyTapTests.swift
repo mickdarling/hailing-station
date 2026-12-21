@@ -68,6 +68,58 @@ import Testing
         await device.close()
     }
 
+    @Test func dockOffersOnlyLocalStopDuringGapAndRemovalRetiresTheVeto() async throws {
+        let device = try StickyAmbientDevice()
+        defer { device.clean() }
+        try await device.connect()
+        let rig = device.rig
+        let old = try device.binding
+        await device.owner.turnOn(for: old)
+        try await rig.drop()
+        let owner = PrivacySettingsFixture(connections: rig.store, host: old.hostID)
+        let gap = StationScreenPrivacy(displayedHost: nil, binding: nil, liveBinding: old,
+                                       settings: owner.privacySettingsState(), reconnecting: old)
+        #expect(gap.dockEnabled && gap.intent == nil)
+        let stop = try #require(gap.localStop)
+        #expect(rig.store.stopForUnconfirmedPrivacy(stop))
+        try await waitUntil { @MainActor in !device.owner.isOn }
+        #expect(!rig.store.stopForUnconfirmedPrivacy(stop))
+        try await rig.reconnect(mode: .duckMode(on: false))
+        #expect(rig.store.privacyBlocksCapture(old.hostID))
+        await rig.store.remove(old.hostID)
+        rig.socket = ScriptedSocket()
+        try await rig.start(listening: false, mode: .duckMode(on: false))
+        #expect(!rig.store.privacyBlocksCapture(old.hostID))
+        await device.close()
+    }
+
+    @Test func privacyDuringFinishDiscardsTalkWithANotice() async throws {
+        let device = try StickyAmbientDevice()
+        defer { device.clean() }
+        try await device.connect()
+        let binding = try device.binding
+        let destination = TalkDestinationID(endpointID: binding.hostID, targetID: binding.targetID)
+        let speech = TapLifecycleTranscriber()
+        await speech.configure(holdStop: true, stopText: "fixture request")
+        let card = TranscriptionLabView(capture: FakeAudioCapture(), playback: PausedReplyRig().controller,
+                                        transcriber: speech)
+        card.destinationID = destination
+        card.route = StationTalkRoute(store: device.rig.store, selected: { destination }, reportRemoval: { _ in })
+        card.onFinalized = { _ in Issue.record("Private text reached delivery") }
+        await card.begin()
+        try #require(card.isRecording && card.recordingDestination != nil)
+        let finish = Task { await card.finish() }
+        try await waitUntil { await speech.stopping }
+        try await device.confirmPrivacy(true)
+        await speech.releaseStop()
+        await finish.value
+        #expect(card.status == "Talk discarded for privacy. Nothing sent.")
+        #expect(card.finalText.isEmpty && card.volatileText.isEmpty && card.sent.isEmpty)
+        let frames = try await device.rig.socket.sentFrames()
+        #expect(!frames.contains { if case .text = $0.payload { true } else { false } })
+        await device.close()
+    }
+
     @Test func reconnectTapStopsLocalCaptureWithoutAddressingTheReplacementSocket() async throws {
         let device = try StickyAmbientDevice()
         defer { device.clean() }

@@ -8,6 +8,7 @@ struct VoiceDockView: View {
     /// The connected station supplies its window's global player for the More menu.
     @Environment(ReplyPlaybackController.self) private var playback: ReplyPlaybackController?
     @Environment(\.stationDockActionIsCurrent) private var isCurrent
+    @Environment(\.stationDockStopsMic) private var stopsMic
     let state: VoiceDockState
     /// The owner's live caption. It shows only while `state.showsCaption`.
     let caption: String?
@@ -72,8 +73,8 @@ struct VoiceDockView: View {
             ViewThatFits(in: .horizontal) {
                 Label(state.label, systemImage: state.symbol)
                 if compactRow {
-                    Label(shortTitle, systemImage: state.symbol)
-                    Text(shortTitle)
+                    Label(state.shortTitle, systemImage: state.symbol)
+                    Text(state.shortTitle)
                         .font(.subheadline.bold())
                         .multilineTextAlignment(.center)
                         .lineLimit(2).minimumScaleFactor(0.65)
@@ -91,15 +92,6 @@ struct VoiceDockView: View {
         .accessibilityIdentifier(talkIdentifier)
     }
 
-    private var shortTitle: String {
-        switch state.primary {
-        case .talk: "Talk"
-        case .finish: state.label == "Finish & send" ? "Send" : state.label
-        case .unavailable: "Unavailable"
-        default: state.label
-        }
-    }
-
     /// Keep four equal targets in compact rows. At accessibility sizes stack full-width controls.
     private var accessories: some View {
         let stacked = typeSize.isAccessibilitySize
@@ -115,8 +107,10 @@ struct VoiceDockView: View {
                            hint: "Discards any recording and sends Escape to the selected target.")
             }
             if state.privacy != .hidden {
-                iconButton(.privacy, symbol: "lock", intent: .privacy, item: state.privacy,
-                           hint: "Requests a privacy change when available, or shows listening details.")
+                iconButton(stopsMic ? .stopMic : .privacy, symbol: stopsMic ? "mic.slash" : "lock",
+                           intent: .privacy, item: state.privacy,
+                           hint: stopsMic ? "Stops local capture. Mac privacy is not confirmed."
+                               : "Requests a privacy change when available, or shows listening details.")
             }
             moreMenu
         }
@@ -170,6 +164,7 @@ private enum AccessoryTitle: String {
     case paste = "Paste"
     case interrupt = "Interrupt"
     case privacy = "Privacy"
+    case stopMic = "Stop mic"
     case more = "More controls"
 
     var compact: String { self == .more ? "More" : rawValue }
