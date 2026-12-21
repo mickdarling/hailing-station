@@ -88,9 +88,14 @@ import Testing
         case .ownerSelection: .ownerReselect
         }
         #expect(rig.controller.listeningState == .stopped(reason))
-        #expect(rig.controller.binding == nil && rig.released == 1)
+        #expect(rig.controller.binding == nil)
+        // Reselection can stop the sender first. An update of an already stopped controller
+        // returns while the sender's teardown still owns the session release.
+        try await waitUntil { await MainActor.run { rig.released == 1 } }
+        #expect(rig.released == 1)
         try await rig.expectNoAdditionalPCM()
         await rig.close()
+        #expect(rig.released == 1)
     }
 }
 
