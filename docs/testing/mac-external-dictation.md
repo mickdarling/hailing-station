@@ -17,13 +17,18 @@ card. The preference is local to the Mac. The detector watches the Core Audio pr
 input-running flag of processes with bundle ID `com.superduper.superwhisper`. The app does not
 request Accessibility or Screen Recording access, read Superwhisper history or monitor the clipboard.
 The detector cannot distinguish dictation from another Superwhisper feature that also runs audio input.
-A missing process, unavailable listener or failed read leaves ordinary listening available.
 
-An input-on notification applies the mask immediately. After input stops, the mask remains for
+The Mac app and host daemon both reread the input flag when Core Audio reports a change in
+input or running state. An app can be running while its microphone is idle. Each monitor also
+polls matched inputs every 100 ms. Every fifth tick it checks for new or replaced processes
+and retries failed listener registrations. A missing process or failed input read can still
+leave ordinary listening available.
+
+The first active input reading applies the mask immediately. After input stops, the mask remains for
 200 ms. A new start cancels that release. During the pause the microphone engine and stream stay
 live. The Mac substitutes silence before local activity checks and echo replacement. Audio already
-forwarded before the first notification cannot be recalled. The indicator reports that pause, not
-microphone shutdown or host-confirmed Privacy.
+forwarded before detection cannot be recalled. The indicator reports the local pause.
+The microphone stays live and Privacy requires separate confirmation from the host.
 
 Privacy stays under the existing host controls, including private in-memory exit recognition.
 Neither the dictation switch nor Send changes Privacy. The local mask can silence a spoken

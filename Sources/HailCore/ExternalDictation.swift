@@ -74,95 +74,69 @@ public final class ExternalDictationMonitor {
 /// each input flag so both an already-running recording and a transition during setup are covered.
 @MainActor
 final class MacDictationProbe: ExternalDictationProbe {
-    private static let system = AudioObjectID(kAudioObjectSystemObject)
-    private static let tools: Set<String> = ["com.superduper.superwhisper"]
+    private struct Watch {
+        var input: AnyObject?
+        var running: AnyObject?
+    }
+
+    private let source: any MacDictationSource
     private var changed: (@MainActor (Bool) -> Void)?
-    private var list: Listener?
-    private var inputs: [AudioObjectID: Listener] = [:]
+    private var cancelPoll: (@MainActor () -> Void)?
+    private var ticks = 0
+    private var list: AnyObject?
+    private var inputs: [AudioObjectID: Watch] = [:]
+
+    init(source: any MacDictationSource = CoreAudioDictationSource()) {
+        self.source = source
+    }
 
     func start(_ changed: @escaping @MainActor (Bool) -> Void) {
+        guard cancelPoll == nil else { return }
         self.changed = changed
-        list = Listener(Self.system, kAudioHardwarePropertyProcessObjectList) { [weak self] in self?.refresh() }
+        cancelPoll = source.poll(every: .milliseconds(100)) { [weak self] in self?.tick() }
         refresh()
     }
 
     func stop() {
         changed = nil
+        cancelPoll?()
+        cancelPoll = nil
+        ticks = 0
         list = nil
         inputs.removeAll()
     }
 
+    isolated deinit { stop() }
+
+    private func tick() {
+        guard cancelPoll != nil else { return }
+        ticks = (ticks + 1) % 5
+        if ticks == 0 { refresh() } else { sample() }
+    }
+
     private func refresh() {
-        guard list != nil else {
-            changed?(false)
-            return
-        }
-        let current = Set(Self.processes().filter { Self.matches($0) })
-        inputs = inputs.filter { current.contains($0.key) }
-        for object in current where inputs[object] == nil {
-            inputs[object] = Listener(object, kAudioProcessPropertyIsRunningInput) { [weak self] in
-                self?.sample()
+        guard cancelPoll != nil else { return }
+        if list == nil {
+            let system = AudioObjectID(kAudioObjectSystemObject)
+            list = source.observe(system, kAudioHardwarePropertyProcessObjectList) { [weak self] in
+                self?.refresh()
             }
+        }
+        let current = Set(source.processes().filter { source.matches($0) })
+        inputs = inputs.filter { current.contains($0.key) }
+        // isRunning can stay true while idle. Both callbacks only prompt a fresh input read.
+        let sampleInput: @MainActor @Sendable () -> Void = { [weak self] in self?.sample() }
+        for object in current {
+            var watch = inputs[object] ?? Watch()
+            watch.input = watch.input ?? source.observe(object, kAudioProcessPropertyIsRunningInput, sampleInput)
+            watch.running = watch.running ?? source.observe(object, kAudioProcessPropertyIsRunning, sampleInput)
+            inputs[object] = watch
         }
         sample()
     }
 
     private func sample() {
-        let recording = inputs.keys.contains { object in
-            var address = Self.address(kAudioProcessPropertyIsRunningInput)
-            var running: UInt32 = 0
-            var size = UInt32(MemoryLayout.size(ofValue: running))
-            return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &running) == noErr && running != 0
-        }
-        changed?(recording)
-    }
-
-    private static func processes() -> [AudioObjectID] {
-        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        let stride = MemoryLayout<AudioObjectID>.stride
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
-              Int(size) >= stride, Int(size).isMultiple(of: stride) else {
-            return []
-        }
-        var objects = [AudioObjectID](repeating: 0, count: Int(size) / stride)
-        let status = objects.withUnsafeMutableBytes { bytes -> OSStatus in
-            guard let base = bytes.baseAddress else { return kAudioHardwareUnspecifiedError }
-            return AudioObjectGetPropertyData(system, &address, 0, nil, &size, base)
-        }
-        return status == noErr ? Array(objects.prefix(Int(size) / stride)) : []
-    }
-
-    private static func matches(_ object: AudioObjectID) -> Bool {
-        var address = Self.address(kAudioProcessPropertyBundleID)
-        var bundle: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout.size(ofValue: bundle))
-        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &bundle) == noErr, let bundle else {
-            return false
-        }
-        return tools.contains(bundle.takeRetainedValue() as String)
-    }
-
-    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-        .init(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    }
-
-    @MainActor private final class Listener {
-        let object: AudioObjectID
-        var property: AudioObjectPropertyAddress
-        let block: AudioObjectPropertyListenerBlock
-
-        init?(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-              onChange: @escaping @MainActor @Sendable () -> Void) {
-            self.object = object
-            property = MacDictationProbe.address(selector)
-            block = { _, _ in MainActor.assumeIsolated { onChange() } }
-            guard AudioObjectAddPropertyListenerBlock(object, &property, .main, block) == noErr else { return nil }
-        }
-
-        isolated deinit {
-            AudioObjectRemovePropertyListenerBlock(object, &property, .main, block)
-        }
+        changed?(inputs.keys.contains { source.runningInput($0) })
     }
 }
 #endif

@@ -3,6 +3,7 @@ import Foundation
 import Synchronization
 import Testing
 @testable import HailDaemonKit
+@testable import HailTestSupport
 
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)), .frozenGuardBudget)

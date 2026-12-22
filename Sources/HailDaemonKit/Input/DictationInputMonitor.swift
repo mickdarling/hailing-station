@@ -36,17 +36,26 @@ protocol DictationInputSource {
     func processes() -> [AudioObjectID]
     func identity(_ object: AudioObjectID) -> (pid: pid_t, bundle: String)?
     func running(_ object: AudioObjectID) -> Bool
-    func observeProcesses(_ changed: @escaping Changed) -> AnyObject?
-    func observeInput(_ object: AudioObjectID, _ changed: @escaping Changed) -> AnyObject?
+    func observe(_ object: AudioObjectID, _ key: AudioObjectPropertySelector,
+                 _ changed: @escaping Changed) -> AnyObject?
+    func poll(every interval: DispatchTimeInterval, _ tick: @escaping Changed) -> @MainActor () -> Void
 }
 
 @MainActor
 final class DictationInputMonitor {
+    private struct Watch {
+        let pid: pid_t
+        var input: AnyObject?
+        var running: AnyObject?
+    }
+
     private let source: any DictationInputSource
     private let bundles: Set<String>
     private let ownPID: pid_t
+    private var cancelPoll: (@MainActor () -> Void)?
+    private var ticks = 0
     private var list: AnyObject?
-    private var inputs: [AudioObjectID: (pid: pid_t, listener: AnyObject)] = [:]
+    private var inputs: [AudioObjectID: Watch] = [:]
     private nonisolated let recording = Mutex(false)
     nonisolated var active: Bool { recording.withLock { $0 } }
 
@@ -67,19 +76,36 @@ final class DictationInputMonitor {
     }
 
     func start() {
-        guard list == nil, !bundles.isEmpty else { return }
-        list = source.observeProcesses { [weak self] in self?.refresh() }
-        refresh()
+        guard cancelPoll == nil, !bundles.isEmpty else { return }
+        cancelPoll = source.poll(every: .milliseconds(100)) { [weak self] in self?.tick() }
+        refresh(starting: true)
     }
 
     func stop() {
+        cancelPoll?()
+        cancelPoll = nil
+        ticks = 0
         list = nil
         inputs.removeAll()
         recording.withLock { $0 = false }
     }
 
-    private func refresh() {
-        guard list != nil else { return }
+    isolated deinit { stop() }
+
+    private func tick() {
+        guard cancelPoll != nil else { return }
+        ticks = (ticks + 1) % 5
+        if ticks == 0 { refresh() } else { sample() }
+    }
+
+    private func refresh(starting: Bool = false) {
+        guard cancelPoll != nil else { return }
+        if list == nil {
+            let system = AudioObjectID(kAudioObjectSystemObject)
+            list = source.observe(system, kAudioHardwarePropertyProcessObjectList) { [weak self] in
+                self?.refresh()
+            }
+        }
         var current: [AudioObjectID: pid_t] = [:]
         for object in source.processes() {
             guard let identity = source.identity(object), identity.pid != ownPID,
@@ -87,86 +113,24 @@ final class DictationInputMonitor {
             current[object] = identity.pid
         }
         inputs = inputs.filter { current[$0.key] == $0.value.pid }
-        for (object, pid) in current where inputs[object] == nil {
-            if let token = source.observeInput(object, { [weak self] in self?.sample() }) {
-                inputs[object] = (pid, token)
-            }
+        // isRunning can stay true while idle. Both callbacks only prompt a fresh input read.
+        let sampleInput: @MainActor @Sendable () -> Void = { [weak self] in self?.sample() }
+        for (object, pid) in current {
+            var watch = inputs[object] ?? Watch(pid: pid)
+            watch.input = watch.input ?? source.observe(object, kAudioProcessPropertyIsRunningInput, sampleInput)
+            watch.running = watch.running ?? source.observe(object, kAudioProcessPropertyIsRunning, sampleInput)
+            inputs[object] = watch
         }
-        sample()
+        sample(starting: starting)
     }
 
-    private func sample() {
-        let active = inputs.keys.contains { source.running($0) }
+    private func sample(starting: Bool = false) {
+        guard cancelPoll != nil else { return }
+        // Sample subscribed processes immediately. Even wholly unobserved matches join the first poll.
+        let active = inputs.contains { object, watch in
+            (!starting || watch.input != nil || watch.running != nil) && source.running(object)
+        }
         recording.withLock { $0 = active }
-    }
-}
-
-/// HAL metadata only. Subscribe before sampling, including when a process is already recording at startup.
-@available(macOS 14.2, *)
-@MainActor
-private struct CoreAudioDictationSource: DictationInputSource {
-    private let system = AudioObjectID(kAudioObjectSystemObject)
-
-    func processes() -> [AudioObjectID] {
-        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
-        var size: UInt32 = 0
-        let stride = MemoryLayout<AudioObjectID>.stride
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
-              size > 0, Int(size).isMultiple(of: stride) else { return [] }
-        var objects = [AudioObjectID](repeating: 0, count: Int(size) / stride)
-        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &objects) == noErr else { return [] }
-        return Array(objects.prefix(Int(size) / stride))
-    }
-
-    func identity(_ object: AudioObjectID) -> (pid: pid_t, bundle: String)? {
-        var pid: pid_t = 0
-        var bundle: Unmanaged<CFString>?
-        guard read(object, kAudioProcessPropertyPID, &pid),
-              read(object, kAudioProcessPropertyBundleID, &bundle), let bundle else { return nil }
-        return (pid, bundle.takeRetainedValue() as String)
-    }
-
-    func running(_ object: AudioObjectID) -> Bool {
-        var input: UInt32 = 0
-        return read(object, kAudioProcessPropertyIsRunningInput, &input) && input != 0
-    }
-
-    private func read<Value>(_ object: AudioObjectID, _ key: AudioObjectPropertySelector,
-                             _ value: inout Value) -> Bool {
-        var address = Self.address(key)
-        var size = UInt32(MemoryLayout<Value>.size)
-        return withUnsafeMutablePointer(to: &value) {
-            AudioObjectGetPropertyData(object, &address, 0, nil, &size, $0) == noErr
-        }
-    }
-
-    func observeProcesses(_ changed: @escaping Changed) -> AnyObject? {
-        Listener(system, kAudioHardwarePropertyProcessObjectList, changed)
-    }
-
-    func observeInput(_ object: AudioObjectID, _ changed: @escaping Changed) -> AnyObject? {
-        Listener(object, kAudioProcessPropertyIsRunningInput, changed)
-    }
-
-    private static func address(_ key: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-        .init(mSelector: key, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-    }
-
-    @MainActor private final class Listener {
-        let object: AudioObjectID
-        var property: AudioObjectPropertyAddress
-        let block: AudioObjectPropertyListenerBlock
-
-        init?(_ object: AudioObjectID, _ key: AudioObjectPropertySelector, _ changed: @escaping Changed) {
-            self.object = object
-            property = CoreAudioDictationSource.address(key)
-            block = { _, _ in MainActor.assumeIsolated { changed() } }
-            guard AudioObjectAddPropertyListenerBlock(object, &property, .main, block) == noErr else { return nil }
-        }
-
-        isolated deinit {
-            AudioObjectRemovePropertyListenerBlock(object, &property, .main, block)
-        }
     }
 }
 #endif

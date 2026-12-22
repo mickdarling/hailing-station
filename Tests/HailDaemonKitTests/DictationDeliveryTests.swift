@@ -3,6 +3,7 @@ import Foundation
 import Synchronization
 import Testing
 @testable import HailDaemonKit
+@testable import HailTestSupport
 
 /// The child consumes all synthetic PCM before emitting any turn. The two fixture spans are
 /// [0, 500) (overheard) and [1000, 2000) (addressed, with the first turn in its formed prompt).
