@@ -3,47 +3,9 @@ import CoreAudio
 import Foundation
 import Testing
 @testable import HailDaemonKit
+@testable import HailTestSupport
 
-/// Inject list changes and input edges synchronously. No real microphone, apps or permissions.
-@MainActor
-final class FakeDictationSource: DictationInputSource {
-    struct Process {
-        var pid: pid_t
-        var bundle: String
-        var running = false
-    }
-
-    @MainActor private final class Token {
-        let cancel: @MainActor () -> Void
-        init(_ cancel: @escaping @MainActor () -> Void) { self.cancel = cancel }
-        isolated deinit { cancel() }
-    }
-
-    var objects: [AudioObjectID: Process] = [:]
-    var list: Changed?
-    var inputs: [AudioObjectID: Changed] = [:]
-    var registrations = 0
-    var unavailable = Set<AudioObjectID>()
-
-    func processes() -> [AudioObjectID] { Array(objects.keys) }
-    func identity(_ object: AudioObjectID) -> (pid: pid_t, bundle: String)? {
-        objects[object].map { ($0.pid, $0.bundle) }
-    }
-    func running(_ object: AudioObjectID) -> Bool { objects[object]?.running == true }
-    func observeProcesses(_ changed: @escaping Changed) -> AnyObject? {
-        list = changed
-        return Token { [weak self] in self?.list = nil }
-    }
-    func observeInput(_ object: AudioObjectID, _ changed: @escaping Changed) -> AnyObject? {
-        guard !unavailable.contains(object) else { return nil }
-        registrations += 1
-        inputs[object] = changed
-        return Token { [weak self] in self?.inputs[object] = nil }
-    }
-    func set(_ active: Bool, object: AudioObjectID = 1) {
-        objects[object]?.running = active
-        inputs[object]?()
-    }
+extension FakeDictationSource: DictationInputSource {
     func monitor() -> DictationInputMonitor {
         objects[1] = Process(pid: 42, bundle: "test.dictation")
         let monitor = DictationInputMonitor(source: self, bundles: ["test.dictation"], ownPID: 99)
@@ -54,6 +16,66 @@ final class FakeDictationSource: DictationInputSource {
 
 @MainActor
 struct DictationInputMonitorTests {
+    @Test(arguments: [false, true])
+    func silentInputListenerTracksBothEdges(usePoll: Bool) throws {
+        let source = FakeDictationSource()
+        let monitor = source.monitor()
+        #expect(source.inputs[1] != nil && !monitor.active)
+        let signal = try #require(usePoll ? source.tick : source.runningChanges[1])
+        signal() // An output-only callback while idle must not activate the hold.
+        #expect(!monitor.active)
+        source.objects[1]?.running = true
+        signal()
+        #expect(monitor.active)
+        source.objects[1]?.running = false
+        signal()
+        #expect(!monitor.active)
+    }
+
+    @Test(arguments: [false, true])
+    func fifthTickFindsNewProcessWithoutListCallback(listUnavailable: Bool) throws {
+        let source = FakeDictationSource()
+        source.listUnavailable = listUnavailable
+        let monitor = DictationInputMonitor(source: source, bundles: ["test.dictation"], ownPID: 99)
+        monitor.start()
+        monitor.start()
+        let tick = try #require(source.tick)
+        source.objects[2] = .init(pid: 2, bundle: "test.dictation", running: true)
+        for _ in 0..<4 { tick() }
+        #expect(!monitor.active && source.inputs.isEmpty)
+        tick()
+        #expect(monitor.active && source.inputs[2] != nil && source.runningChanges[2] != nil)
+        source.listUnavailable = false
+        source.objects[2] = nil
+        for _ in 0..<5 { tick() }
+        #expect(!monitor.active && source.list != nil && source.inputs.isEmpty && source.runningChanges.isEmpty)
+    }
+
+    @Test func pollingSurvivesFailedSubscriptionsAndStopsCleanly() throws {
+        let source = FakeDictationSource()
+        source.unavailable = [1]
+        var monitor: DictationInputMonitor? = source.monitor()
+        let tick = try #require(source.tick)
+        source.objects[1]?.running = true
+        tick()
+        #expect(monitor?.active == true && source.inputs.isEmpty && source.runningChanges.isEmpty)
+        source.unavailable = []
+        for _ in 0..<4 { tick() }
+        let running = try #require(source.runningChanges[1])
+        let input = try #require(source.inputs[1])
+        let list = try #require(source.list)
+        monitor?.stop()
+        for _ in 0..<5 { tick() }
+        list()
+        input()
+        running()
+        #expect(monitor?.active == false && source.tick == nil && source.list == nil)
+        #expect(source.inputs.isEmpty && source.runningChanges.isEmpty && source.registrations == 1)
+        monitor?.start()
+        monitor = nil
+        #expect(source.tick == nil && source.list == nil && source.inputs.isEmpty && source.runningChanges.isEmpty)
+    }
+
     @Test func alreadyRecordingOverlapRemovalAndImmediateResume() {
         let source = FakeDictationSource()
         source.objects = [

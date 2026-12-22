@@ -1,8 +1,15 @@
 #if os(macOS)
+import CoreAudio
 import Foundation
 import HailProtocol
 import Testing
 @testable import HailCore
+@testable import HailTestSupport
+
+extension FakeDictationSource: MacDictationSource {
+    func matches(_ object: AudioObjectID) -> Bool { objects[object]?.bundle == "test.dictation" }
+    func runningInput(_ object: AudioObjectID) -> Bool { running(object) }
+}
 
 @MainActor
 final class DictationFixture: ExternalDictationProbe {
@@ -38,6 +45,71 @@ final class DictationFixture: ExternalDictationProbe {
 
 @MainActor
 struct ExternalDictationTests {
+    @Test(arguments: [false, true])
+    func silentInputListenerTracksBothEdges(usePoll: Bool) throws {
+        let source = FakeDictationSource()
+        source.objects[1] = .init(pid: 42, bundle: "test.dictation")
+        let probe = MacDictationProbe(source: source)
+        var readings: [Bool] = []
+        probe.start { readings.append($0) }
+        #expect(source.inputs[1] != nil && readings == [false])
+        let signal = try #require(usePoll ? source.tick : source.runningChanges[1])
+        signal() // An output-only callback while idle must not activate the hold.
+        source.objects[1]?.running = true
+        signal()
+        source.objects[1]?.running = false
+        signal()
+        #expect(readings == [false, false, true, false])
+    }
+
+    @Test(arguments: [false, true])
+    func fifthTickFindsNewProcessWithoutListCallback(listUnavailable: Bool) throws {
+        let source = FakeDictationSource()
+        source.listUnavailable = listUnavailable
+        let probe = MacDictationProbe(source: source)
+        var recording = false
+        probe.start { recording = $0 }
+        let tick = try #require(source.tick)
+        source.objects[2] = .init(pid: 2, bundle: "test.dictation", running: true)
+        for _ in 0..<4 { tick() }
+        #expect(!recording && source.inputs.isEmpty)
+        tick()
+        #expect(recording && source.inputs[2] != nil && source.runningChanges[2] != nil)
+        source.listUnavailable = false
+        source.objects[2] = nil
+        for _ in 0..<5 { tick() }
+        #expect(!recording && source.list != nil && source.inputs.isEmpty && source.runningChanges.isEmpty)
+    }
+
+    @Test func pollingSurvivesFailedSubscriptionsAndStopsCleanly() throws {
+        let source = FakeDictationSource()
+        source.unavailable = [1]
+        source.objects[1] = .init(pid: 42, bundle: "test.dictation")
+        var probe: MacDictationProbe? = MacDictationProbe(source: source)
+        var readings: [Bool] = []
+        probe?.start { readings.append($0) }
+        let tick = try #require(source.tick)
+        source.objects[1]?.running = true
+        tick()
+        #expect(readings == [false, true] && source.inputs.isEmpty && source.runningChanges.isEmpty)
+        source.unavailable = []
+        for _ in 0..<4 { tick() }
+        let running = try #require(source.runningChanges[1])
+        let input = try #require(source.inputs[1])
+        let list = try #require(source.list)
+        probe?.stop()
+        readings.removeAll()
+        for _ in 0..<5 { tick() }
+        list()
+        input()
+        running()
+        #expect(readings.isEmpty && source.tick == nil && source.list == nil)
+        #expect(source.inputs.isEmpty && source.runningChanges.isEmpty && source.registrations == 1)
+        probe?.start { _ in }
+        probe = nil
+        #expect(source.tick == nil && source.list == nil && source.inputs.isEmpty && source.runningChanges.isEmpty)
+    }
+
     @Test func absentUnreadableOrIdleDoesNotPauseAndDisabledIgnoresStaleCallbacks() throws {
         let probe = DictationFixture()
         let monitor = probe.monitor()
