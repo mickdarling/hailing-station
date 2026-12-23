@@ -3,6 +3,15 @@ import HailCore
 import HailProtocol
 import SwiftUI
 
+extension StationConversationMove {
+    func confirmation(enable: @escaping () -> Void) -> Alert {
+        Alert(title: Text("Turn on Ambient listening here?"),
+              message: Text("This device will use its microphone and play replies."),
+              primaryButton: .default(Text("Turn on and move"), action: enable),
+              secondaryButton: .cancel())
+    }
+}
+
 /// The rail and dock use the same displayed switch, including the stopped-listening exception.
 struct StationScreenPrivacy: Equatable {
     let privacy: RailPrivacy?

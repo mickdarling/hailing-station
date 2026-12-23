@@ -34,6 +34,8 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     fileprivate var heldDuration: Duration = .zero
     private var segmentPaused = false
     private var segmentScheduled = false
+    // Keep each scheduled final in playout order, even if another schedule follows replaceQueue.
+    private var pendingFinals: [(id: UUID, finish: @MainActor @Sendable () -> Void)] = []
     var onSegmentDiscarded: (@MainActor () -> Void)?
     public var onCatchingUpChanged: (@MainActor (Bool) -> Void)?
     public var isCatchingUp: Bool { playout.isCatchingUp }
@@ -66,7 +68,8 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         let wasPlaying = graph.isPlaying && graph.isRunning
         try prepare()
         segmentScheduled = payload.isSegmentEnd
-        schedule(buffers, onPlayed: frameCompletion(for: payload, onPlayed: onPlayed), segmentEnd: payload.isSegmentEnd)
+        schedule(buffers, onPlayed: frameCompletion(for: payload, onPlayed: onPlayed),
+                 segmentEnd: payload.isSegmentEnd, final: payload.isFinal)
         let wasCatchingUp = playout.isCatchingUp
         guard playout.queued(buffers.map { Self.duration(of: [$0]) }, payload: payload) else {
             heldDuration += Self.duration(of: buffers) // Held: a stalled reply plays on once it catches up (#825).
@@ -134,7 +137,7 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
         for (index, payload) in payloads.enumerated() {
             let completion = index == payloads.indices.last ? onPlayed : nil
             let buffers = try PCM16PlaybackBuffers.forPayload(payload)
-            schedule(buffers, onPlayed: completion)
+            schedule(buffers, onPlayed: completion, final: index == payloads.indices.last)
             _ = playout.queued(buffers.map { Self.duration(of: [$0]) }, startsReply: index == 0,
                                endsReply: payload.isFinal)
             gapMeter.scheduled(
@@ -159,7 +162,7 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
                 // A route format change can stop the standalone engine with scheduled buffers still
                 // counted and the node reporting play. Retire that queue before admitting new samples.
                 if pendingBuffers > 0 {
-                    dropPlayout()
+                    dropPlayout(flushingRoute: true)
                     graph.clearNode(reset: false)
                     gapMeter.cleared()
                 }
@@ -193,8 +196,11 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
 extension PCM16AudioPlayer {
     /// Every buffer reports when it has played, so a queue that runs dry mid-reply is seen (#825).
     private func schedule(
-        _ buffers: [AVAudioPCMBuffer], onPlayed: (@MainActor @Sendable () -> Void)?, segmentEnd: Bool = false
+        _ buffers: [AVAudioPCMBuffer], onPlayed: (@MainActor @Sendable () -> Void)?,
+        segmentEnd: Bool = false, final: Bool = false
     ) {
+        let finalID = final && onPlayed != nil ? UUID() : nil
+        if let finalID, let onPlayed { pendingFinals.append((finalID, onPlayed)) }
         pendingBuffers += buffers.count
         for (index, buffer) in buffers.enumerated() {
             let last = index == buffers.indices.last
@@ -202,8 +208,12 @@ extension PCM16AudioPlayer {
             let (duration, generation) = (Self.duration(of: [buffer]), playoutGeneration)
             graph.schedule(buffer) { [weak self] in
                 guard let self else { return }
-                // A flushed marker never opens a voice window. Finals still advance the FIFO on a flush.
-                if segmentEnd && last && generation != playoutGeneration { return }
+                // A flushed marker never opens a voice window. The route flush owns discarded finals.
+                if last && (segmentEnd || final) && generation != playoutGeneration { return }
+                if last, let finalID {
+                    guard let index = pendingFinals.firstIndex(where: { $0.id == finalID }) else { return }
+                    pendingFinals.remove(at: index)
+                }
                 if generation == playoutGeneration { pendingBuffers -= 1 }
                 bufferPlayed(duration, generation: generation, segmentEnd: segmentEnd && last)
                 finished?()
@@ -219,7 +229,7 @@ extension PCM16AudioPlayer {
             return
         }
         idleStop.cancel()
-        dropPlayout()
+        dropPlayout(flushingRoute: true)
         graph.clearNode(reset: false)
         gapMeter.cleared()
         graph.route(through: capture, format: sourceFormat)
@@ -229,7 +239,7 @@ extension PCM16AudioPlayer {
     /// Stop a reply frozen on a capture engine so its normal completion advances the FIFO (#443).
     func captureEngineRestarted(_ capture: AVAudioEngine) {
         guard graph.hasEngine(capture) else { return }
-        dropPlayout()
+        dropPlayout(flushingRoute: true)
         graph.clearNode(reset: false)
         gapMeter.cleared()
     }
@@ -302,7 +312,15 @@ extension PCM16AudioPlayer {
     }
 
     /// The queue is dropped: completions from before never count, and nothing is held.
-    func dropPlayout() {
+    func dropPlayout(flushingRoute: Bool = false) {
+        // A detached node may never call dataPlayedBack. Settle its FIFO turns after the graph change,
+        // never re-entering schedule here. Stop and Replay invalidate their own controller generations.
+        if flushingRoute, !pendingFinals.isEmpty {
+            Task { @MainActor [pendingFinals] in
+                for pending in pendingFinals { pending.finish() }
+            }
+        }
+        pendingFinals.removeAll()
         let discardedSegment = segmentScheduled
         segmentScheduled = false
         let wasCatchingUp = playout.isCatchingUp

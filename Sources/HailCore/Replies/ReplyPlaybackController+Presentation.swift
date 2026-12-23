@@ -46,6 +46,15 @@ extension ReplyPlaybackController {
             }
         }
     }
+    /// Privacy already discarded the paused reply. Resuming its empty player during capture teardown
+    /// can fail and strand every subsequent reply. Let the next scheduled buffer prepare its own route.
+    func releaseRetiredPause() {
+        guard isPaused, activeKey == nil else { return }
+        isPaused = false
+        status = isCaptureSuppressed ? "Paused while listening" : (isMuted ? "Muted" : "Ready for replies")
+        drain()
+    }
+
     public func togglePause() {
         defer { syncIdleHold() }
         if isCaptureSuppressed {
