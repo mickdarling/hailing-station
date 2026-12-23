@@ -47,16 +47,13 @@ extension RootView {
         let host = RailHost(store: connections, privacy: privacy.privacy, availability: stationAvailability)
         let rail = StationListeningRail(listening: listeningPhase, talk: talk, host: host)
         let binding = destination == nil ? nil : ambientDestinationBinding
-        let controller = connections.ambientController
-        let canMove = binding.map { controller?.canMoveConversation(to: $0) == true } == true
+        let move = StationConversationMove(controller: connections.ambientController, binding: binding)
         return StationCaptureRail(rail: rail, ambientEngine: echoGuard.ambientInputEngineState,
                                   listeningDevice: rail.capture == .ambient ? localDeviceTitle : nil,
-                                  details: details, privacy: privacy, canMove: canMove, move: {
-            guard let controller, let binding, canMove else { return }
+                                  details: details, privacy: privacy, move: move, perform: { request, enabling in
             Task {
-                guard scenePhase == .active, destination != nil, ambientDestinationBinding == binding,
-                      connections.ambientController === controller else { return }
-                await controller.moveConversationHere(for: binding)
+                guard scenePhase == .active, destination != nil else { return }
+                await request.perform(in: connections, at: ambientDestinationBinding, enabling: enabling)
             }
         }, activatePrivacy: { activateStationPrivacy(privacy) })
         .padding(.horizontal, 8)
@@ -112,8 +109,9 @@ private struct StationCaptureRail: View {
     let listeningDevice: String?
     @Binding var details: Bool
     let privacy: StationScreenPrivacy
-    let canMove: Bool
-    let move: () -> Void
+    let move: StationConversationMove?
+    let perform: (StationConversationMove, Bool) -> Void
+    @State private var confirmation: StationConversationMove?
     let activatePrivacy: () -> Void
     @StationTranscriptionView.WindowTalk var talkSession
 
@@ -130,10 +128,13 @@ private struct StationCaptureRail: View {
 
     var body: some View {
         let (state, style) = rail.presentation(engine: engine)
-        StationListeningControls(state: state, barStyle: style, listeningDevice: listeningDevice,
-                                 details: $details, canMove: canMove, move: move,
-                                 privacy: privacy.localStop == nil ? privacy.label : .stop,
-                                 activatePrivacy: activatePrivacy)
+        StationListeningControls(
+            state: state, barStyle: style, listeningDevice: listeningDevice, details: $details, canMove: move != nil,
+            move: {
+                guard let move else { return }
+                if move.requiresEnable { confirmation = move } else { perform(move, false) }
+            }, privacy: privacy.localStop == nil ? privacy.label : .stop, activatePrivacy: activatePrivacy)
+            .alert(item: $confirmation) { request in request.confirmation { perform(request, true) } }
             .preference(key: StationRailDetailKey.self, value: state.detail)
     }
 }

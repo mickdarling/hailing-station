@@ -107,10 +107,11 @@ public final class HostConnectionStore {
             for host in replyPrivacyHolds.symmetricDifference(oldValue) {
                 ownerAtPrivacy[host] = nil
                 pendingPrivacyStop.remove(host)
-                pausedAtPrivacy[host] = nil
                 deferredPlaybackOff.remove(host)
                 if replyPrivacyHolds.contains(host) { rememberPrivacyOwner(host) }
                 resetReplyAudio(host)
+                // An Off notice can settle Privacy even when the Stop never arrived on this socket.
+                if !replyPrivacyHolds.contains(host) { releasePrivacyPause(host) }
             }
         }
     }
@@ -208,6 +209,7 @@ public final class HostConnectionStore {
 
 extension HostConnectionStore {
     public func wireReplyPlayback(_ playback: ReplyPlaybackController) {
+        if replyPlayback !== playback { pausedAtPrivacy.removeAll() }
         replyPlayback = playback
         playback.privateEndpoints = replyPrivacyHolds
         for host in replyPrivacyHolds {
@@ -686,6 +688,12 @@ extension HostConnectionStore {
         }
     }
 
+    private func releasePrivacyPause(_ host: HostEndpoint.Identifier) {
+        guard let revision = pausedAtPrivacy.removeValue(forKey: host),
+              let replyPlayback, replyPlayback.pauseRevision == revision else { return }
+        replyPlayback.releaseRetiredPause()
+    }
+
     private func consumePrivatePlayback(_ event: HostReplyEvent) -> Bool {
         let host = event.endpointID
         guard replyPrivacyHolds.contains(host), let replyPlayback else { return false }
@@ -708,10 +716,7 @@ extension HostConnectionStore {
                     replyPlayback.stopPlayback(from: host)
                 }
                 resetReplyAudio(host)
-                // Release only the pause that belonged to the reply already retired on entry.
-                if pausedAtPrivacy.removeValue(forKey: host) == replyPlayback.pauseRevision, replyPlayback.isPaused {
-                    replyPlayback.togglePause()
-                }
+                releasePrivacyPause(host)
                 authorizePrivateClips(host)
             }
             return true
@@ -932,7 +937,7 @@ extension HostConnectionStore {
         deferredPlaybackOff.remove(id)
         pendingPrivacyStop.remove(id)
         ownerAtPrivacy[id] = nil
-        pausedAtPrivacy[id] = nil
+        // Keep the retired pause revision with the device's hold across a replacement socket.
         releaseSnapshotPlayback(id)
         if replyPrivacyHolds.contains(id) { resetReplyAudio(id) }
         snapshotMediaDeadlines[id] = nil

@@ -3,6 +3,39 @@ import HailCore
 import HailProtocol
 import SwiftUI
 
+/// A saved Off requires an explicit choice to enable Ambient. It doesn't make the rail a dead end.
+@MainActor
+struct StationConversationMove: Identifiable {
+    let binding: AmbientAudioBinding
+    nonisolated var id: AmbientAudioBinding { binding }
+    private let controller: AmbientListeningController
+    let requiresEnable: Bool
+
+    init?(controller: AmbientListeningController?, binding: AmbientAudioBinding?) {
+        guard let controller, let binding, controller.canStart(binding) else { return nil }
+        self.controller = controller
+        self.binding = binding
+        requiresEnable = !controller.canMoveConversation(to: binding)
+    }
+
+    func perform(in store: HostConnectionStore, at current: AmbientAudioBinding?, enabling: Bool) async {
+        guard current == binding, store.ambientController === controller, enabling == requiresEnable,
+              controller.canStart(binding) else { return }
+        if enabling {
+            await controller.turnOn(for: binding)
+        } else {
+            await controller.moveConversationHere(for: binding)
+        }
+    }
+
+    func confirmation(enable: @escaping () -> Void) -> Alert {
+        Alert(title: Text("Turn on Ambient listening here?"),
+              message: Text("This device will use its microphone and play replies."),
+              primaryButton: .default(Text("Turn on and move"), action: enable),
+              secondaryButton: .cancel())
+    }
+}
+
 /// The rail and dock use the same displayed switch, including the stopped-listening exception.
 struct StationScreenPrivacy: Equatable {
     let privacy: RailPrivacy?
