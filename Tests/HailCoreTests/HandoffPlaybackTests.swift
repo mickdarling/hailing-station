@@ -125,7 +125,7 @@ import Testing
     }
 }
 
-private final class HandoffGraph: ReplyAudioRenderingResource, PCM16PlaybackGraph {
+final class HandoffGraph: ReplyAudioRenderingResource, PCM16PlaybackGraph {
     @MainActor var borrowed = false
     @MainActor var retiring = false
     @MainActor var isStandalone: Bool { !borrowed }
@@ -143,6 +143,9 @@ private final class HandoffGraph: ReplyAudioRenderingResource, PCM16PlaybackGrap
     @MainActor func route(through capture: AVAudioEngine?, format: AVAudioFormat) { borrowed = capture != nil }
     @MainActor func schedule(_ buffer: AVAudioPCMBuffer, played: @escaping @MainActor @Sendable () -> Void) {
         pending.append(played)
+    }
+    @MainActor func playFirst(_ count: Int) {
+        for _ in 0..<count { pending.removeFirst()() }
     }
     @MainActor func drain() {
         #expect(isPlaying && volume > 0)

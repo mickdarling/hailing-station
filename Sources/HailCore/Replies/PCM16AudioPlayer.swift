@@ -34,8 +34,8 @@ public final class PCM16AudioPlayer: ReplyAudioPlaying {
     fileprivate var heldDuration: Duration = .zero
     private var segmentPaused = false
     private var segmentScheduled = false
-    // Only the FIFO head can have a final buffer in the graph, including during Replay.
-    private var pendingFinal: (@MainActor @Sendable () -> Void)?
+    // Keep each scheduled final in playout order, even if another schedule follows replaceQueue.
+    private var pendingFinals: [(id: UUID, finish: @MainActor @Sendable () -> Void)] = []
     var onSegmentDiscarded: (@MainActor () -> Void)?
     public var onCatchingUpChanged: (@MainActor (Bool) -> Void)?
     public var isCatchingUp: Bool { playout.isCatchingUp }
@@ -199,7 +199,8 @@ extension PCM16AudioPlayer {
         _ buffers: [AVAudioPCMBuffer], onPlayed: (@MainActor @Sendable () -> Void)?,
         segmentEnd: Bool = false, final: Bool = false
     ) {
-        if final { pendingFinal = onPlayed }
+        let finalID = final && onPlayed != nil ? UUID() : nil
+        if let finalID, let onPlayed { pendingFinals.append((finalID, onPlayed)) }
         pendingBuffers += buffers.count
         for (index, buffer) in buffers.enumerated() {
             let last = index == buffers.indices.last
@@ -209,7 +210,10 @@ extension PCM16AudioPlayer {
                 guard let self else { return }
                 // A flushed marker never opens a voice window. The route flush owns discarded finals.
                 if last && (segmentEnd || final) && generation != playoutGeneration { return }
-                if last && final { pendingFinal = nil }
+                if last, let finalID {
+                    guard let index = pendingFinals.firstIndex(where: { $0.id == finalID }) else { return }
+                    pendingFinals.remove(at: index)
+                }
                 if generation == playoutGeneration { pendingBuffers -= 1 }
                 bufferPlayed(duration, generation: generation, segmentEnd: segmentEnd && last)
                 finished?()
@@ -309,10 +313,14 @@ extension PCM16AudioPlayer {
 
     /// The queue is dropped: completions from before never count, and nothing is held.
     func dropPlayout(flushingRoute: Bool = false) {
-        // A detached node may never call dataPlayedBack. Settle its FIFO turn after the graph change,
+        // A detached node may never call dataPlayedBack. Settle its FIFO turns after the graph change,
         // never re-entering schedule here. Stop and Replay invalidate their own controller generations.
-        if flushingRoute, let pendingFinal { Task { @MainActor in pendingFinal() } }
-        pendingFinal = nil
+        if flushingRoute, !pendingFinals.isEmpty {
+            Task { @MainActor [pendingFinals] in
+                for pending in pendingFinals { pending.finish() }
+            }
+        }
+        pendingFinals.removeAll()
         let discardedSegment = segmentScheduled
         segmentScheduled = false
         let wasCatchingUp = playout.isCatchingUp
