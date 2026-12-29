@@ -115,7 +115,9 @@ struct DictationInputMonitorTests {
         monitor = nil
         #expect(source.tick == nil && source.list == nil && source.inputs.isEmpty && source.runningChanges.isEmpty)
     }
+}
 
+extension DictationInputMonitorTests {
     @Test func alreadyRecordingOverlapRemovalAndImmediateResume() {
         let source = FakeDictationSource()
         source.objects = [
