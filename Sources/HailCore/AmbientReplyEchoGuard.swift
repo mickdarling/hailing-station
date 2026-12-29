@@ -193,7 +193,9 @@ public final class AmbientReplyEchoGuard: Sendable {
     static let replyDucking = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
         enableAdvancedDucking: ObjCBool(false), duckingLevel: .min
     )
+}
 
+extension AmbientReplyEchoGuard {
     /// Lowers masking, after the tail, when `playback` stops being audible. Only the first call takes effect.
     @MainActor
     public func follow(_ playback: ReplyPlaybackController) {
@@ -212,6 +214,21 @@ public final class AmbientReplyEchoGuard: Sendable {
         playback.setHold(.externalDictation, active: state.withLock { $0.dictating })
         #endif
         track(playback)
+    }
+
+    /// Observes every input of the busy flag, past its short-circuit, so masking never outlasts an idle tail.
+    @MainActor
+    private func track(_ playback: ReplyPlaybackController) {
+        let audible = withObservationTracking {
+            _ = (playback.activeKey, playback.isPaused, playback.isMuted, playback.isCaptureSuppressed)
+            return playback.isReplyAudioOutputBusy
+        } onChange: { [weak self, weak playback] in
+            Task { @MainActor in
+                guard let self, let playback else { return }
+                self.track(playback)
+            }
+        }
+        setReplyAudible(audible)
     }
 }
 
@@ -320,21 +337,6 @@ extension AmbientReplyEchoGuard {
             let capture = Self.watchingForStalls(input, routing)
             return EchoMaskedCapture(capture: capture, echoGuard: self, routing: routing)
         }
-    }
-
-    /// Observes every input of the busy flag, past its short-circuit, so masking never outlasts an idle tail.
-    @MainActor
-    private func track(_ playback: ReplyPlaybackController) {
-        let audible = withObservationTracking {
-            _ = (playback.activeKey, playback.isPaused, playback.isMuted, playback.isCaptureSuppressed)
-            return playback.isReplyAudioOutputBusy
-        } onChange: { [weak self, weak playback] in
-            Task { @MainActor in
-                guard let self, let playback else { return }
-                self.track(playback)
-            }
-        }
-        setReplyAudible(audible)
     }
 }
 
@@ -881,18 +883,10 @@ final class EchoMaskedCapture: AudioCapturing {
             var ingress = staging
             #endif
             for await buffer in source {
-                #if os(macOS)
-                // Preserve stream cadence without exposing these samples to activity, onset or AEC.
-                if echoGuard.withholdForDictation(buffer.capturedAt) {
-                    AmbientReplyEchoGuard.silence(buffer.pcmBuffer)
+                guard Self.prepareForMasking(buffer, guard: echoGuard, capture: captureToken) else {
                     continuation.yield(buffer)
                     continue
                 }
-                #endif
-                echoGuard.proactiveActivity.observe(buffer.pcmBuffer, capturedAt: buffer.capturedAt,
-                                                    capture: captureToken)
-                echoGuard.observeSpeech(buffer, capture: captureToken)
-                echoGuard.observeSegmentOnset(buffer.pcmBuffer)
                 #if os(macOS)
                 if let forwarded = ingress?.maskAndStage(buffer, guard: echoGuard, capture: captureToken) {
                     continuation.yield(forwarded)
@@ -914,6 +908,36 @@ final class EchoMaskedCapture: AudioCapturing {
             await routing?.detach()
             continuation.finish()
         }
+    }
+
+    @MainActor
+    func stop() {
+        if let proactiveToken {
+            echoGuard.proactiveActivity.endCapture(proactiveToken)
+            echoGuard.speechActivity.end(proactiveToken)
+            echoGuard.endMaskingReport(proactiveToken)
+        }
+        proactiveToken = nil
+        capture.stop()
+        routing?.detach()
+    }
+}
+
+private extension EchoMaskedCapture {
+    static func prepareForMasking(
+        _ buffer: AudioCaptureBuffer, guard echoGuard: AmbientReplyEchoGuard, capture: UUID
+    ) -> Bool {
+        #if os(macOS)
+        // Preserve stream cadence without exposing these samples to activity, onset or AEC.
+        if echoGuard.withholdForDictation(buffer.capturedAt) {
+            AmbientReplyEchoGuard.silence(buffer.pcmBuffer)
+            return false
+        }
+        #endif
+        echoGuard.proactiveActivity.observe(buffer.pcmBuffer, capturedAt: buffer.capturedAt, capture: capture)
+        echoGuard.observeSpeech(buffer, capture: capture)
+        echoGuard.observeSegmentOnset(buffer.pcmBuffer)
+        return true
     }
 
     #if os(macOS)
@@ -978,18 +1002,6 @@ final class EchoMaskedCapture: AudioCapturing {
         }
     }
     #endif
-
-    @MainActor
-    func stop() {
-        if let proactiveToken {
-            echoGuard.proactiveActivity.endCapture(proactiveToken)
-            echoGuard.speechActivity.end(proactiveToken)
-            echoGuard.endMaskingReport(proactiveToken)
-        }
-        proactiveToken = nil
-        capture.stop()
-        routing?.detach()
-    }
 }
 
 private struct ReplySegmentOnsetTap: Sendable {

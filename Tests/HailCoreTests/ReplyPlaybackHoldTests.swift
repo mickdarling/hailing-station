@@ -93,6 +93,30 @@ struct ReplyPlaybackHoldTests {
         #expect(playback.isPaused && rig.player.paused && rig.player.resumeCount == 1)
     }
 
+    @Test func stackedTalkUpdatesStatusImmediately() {
+        let rig = IdleRig(), playback = rig.controller
+        playback.setHold(.ownerAmbientSpeech, active: true)
+        playback.beginCaptureSuppression()
+        #expect(playback.status == "Paused while listening")
+        playback.endCaptureSuppression()
+        #expect(playback.status == "Waiting for you to finish")
+    }
+
+    @Test func stopRetiresHeldAudioAndTextEvenAfterTheTimerWakes() {
+        let rig = IdleRig(), playback = rig.controller
+        let stopped = idleReply(), pending = idleReply()
+        playback.setHold(.externalDictation, active: true)
+        playback.ingest(firstAudioText(pending))
+        playback.ingest(idleAudio(stopped, sequence: 0, final: false, byte: 1))
+        playback.stopPlayback(from: nil)
+        rig.advance(by: .seconds(130))
+        playback.ingest(idleAudio(stopped, sequence: 1, final: true, byte: 2))
+        playback.ingest(idleAudio(pending, sequence: 0, final: true, byte: 3))
+        #expect(rig.player.scheduled.isEmpty && rig.abandoned == 0)
+    }
+}
+
+extension ReplyPlaybackHoldTests {
     @Test(arguments: [false, true])
     func deliberateReplayDoesNotReleaseTheHeldFIFO(segmented: Bool) throws {
         let rig = IdleRig(), playback = rig.controller
@@ -159,27 +183,5 @@ struct ReplyPlaybackHoldTests {
         #expect(playback.isCaptureSuppressed)
         rig.advance(by: .seconds(120))
         #expect(playback.holds.isEmpty && rig.liveDeadlineCount == 0)
-    }
-
-    @Test func stackedTalkUpdatesStatusImmediately() {
-        let rig = IdleRig(), playback = rig.controller
-        playback.setHold(.ownerAmbientSpeech, active: true)
-        playback.beginCaptureSuppression()
-        #expect(playback.status == "Paused while listening")
-        playback.endCaptureSuppression()
-        #expect(playback.status == "Waiting for you to finish")
-    }
-
-    @Test func stopRetiresHeldAudioAndTextEvenAfterTheTimerWakes() {
-        let rig = IdleRig(), playback = rig.controller
-        let stopped = idleReply(), pending = idleReply()
-        playback.setHold(.externalDictation, active: true)
-        playback.ingest(firstAudioText(pending))
-        playback.ingest(idleAudio(stopped, sequence: 0, final: false, byte: 1))
-        playback.stopPlayback(from: nil)
-        rig.advance(by: .seconds(130))
-        playback.ingest(idleAudio(stopped, sequence: 1, final: true, byte: 2))
-        playback.ingest(idleAudio(pending, sequence: 0, final: true, byte: 3))
-        #expect(rig.player.scheduled.isEmpty && rig.abandoned == 0)
     }
 }
