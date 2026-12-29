@@ -30,6 +30,11 @@ public struct ConversationEntry: Identifiable, Equatable, Sendable {
     var ambientHeard = false
     /// Content-free correlation, memory only, bounded by the chat history and cleared with its connection.
     var heardTurn: UUID?
+    /// Display identity is independent of refusal correlation, which is consumed on refusal.
+    var ambientID: UUID?
+    var ambientStream: UUID?
+    var ambientPosition: Int?
+    var ambientRequest = false
     /// The known guest who said an overheard turn (#434), from the host's `name`. Nil for an unnamed speaker.
     /// Never the owner's, never logged.
     public var name: String?
@@ -152,6 +157,9 @@ public final class ConversationLog {
     func forgetHeardTurns(_ endpointID: HostEndpoint.Identifier) {
         for index in entries.indices where entries[index].endpointID == endpointID {
             entries[index].heardTurn = nil
+            entries[index].ambientID = nil
+            entries[index].ambientStream = nil
+            entries[index].ambientPosition = nil
         }
     }
 
@@ -234,17 +242,58 @@ extension ConversationLog {
     /// A turn the ambient stream heard but did not send (#398), as the owner's or someone else's, with a known
     /// guest's `name` when the host bound one (#434). A name is kept only for someone else's turn.
     func noteOverheard(
-        _ text: String, owner: Bool, name: String? = nil, endpointID: HostEndpoint.Identifier, targetID: String
+        _ text: String, owner: Bool, name: String? = nil, endpointID: HostEndpoint.Identifier, targetID: String,
+        frameID: UUID? = nil
     ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let frameID, entries.contains(where: {
+            $0.belongs(endpointID: endpointID, targetID: targetID) && $0.ambientID == frameID
+        }) { return }
         var entry = ConversationEntry(
             id: "heard|\(UUID().uuidString.lowercased())", speaker: owner ? .you : .someone, text: trimmed,
             endpointID: endpointID, targetID: targetID, date: now()
         )
         entry.overheard = true
+        entry.ambientID = frameID
         entry.name = owner ? nil : AmbientOverheard.name(name)
         append(entry)
+    }
+
+    /// A successful handoff can reveal a prior turn after the request and even after a reply.
+    /// Insert relative to this stream's finals only. A scoped overheard row keeps its SwiftUI identity.
+    func noteFinal(_ final: AmbientFinal, targetID: String, event: HostReplyEvent) -> Bool {
+        let endpoint = event.endpointID
+        let text = final.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return false }
+        let request = final.kind == .request
+        var prior: ConversationEntry?
+        if let index = entries.firstIndex(where: {
+            $0.belongs(endpointID: endpoint, targetID: targetID) && $0.ambientID == final.utterance
+                && ($0.overheard || $0.ambientStream == final.stream)
+        }) {
+            guard entries[index].overheard || (request && !entries[index].ambientRequest) else { return false }
+            prior = entries.remove(at: index)
+        }
+        let index = entries.firstIndex {
+            $0.belongs(endpointID: endpoint, targetID: targetID) && $0.ambientStream == final.stream
+                && ($0.ambientPosition ?? 0) > final.position
+        } ?? entries.endIndex
+        let date = index < entries.endIndex ? entries[index].date : now()
+        var entry = ConversationEntry(
+            id: prior?.id ?? "final|\(UUID().uuidString.lowercased())",
+            speaker: final.kind == .otherContext ? .someone : .you, text: text,
+            endpointID: endpoint, targetID: targetID, date: prior?.date ?? date
+        )
+        entry.name = entry.speaker == .someone ? prior?.name : nil
+        entry.ambientHeard = true
+        entry.ambientID = final.utterance
+        entry.ambientStream = final.stream
+        entry.ambientPosition = final.position
+        entry.ambientRequest = request
+        entry.heardTurn = request ? event.frame.id : nil
+        insert(entry, at: index)
+        return true
     }
 
     /// A reply's text frame. The id matches `ReplyPresentation.id`, so the chat can show that reply's playback. A reply
@@ -316,7 +365,11 @@ extension ConversationLog {
     }
 
     private func append(_ entry: ConversationEntry) {
-        entries.append(entry)
+        insert(entry, at: entries.endIndex)
+    }
+
+    private func insert(_ entry: ConversationEntry, at index: Int) {
+        entries.insert(entry, at: index)
         if entries.count > Self.limit { entries.removeFirst(entries.count - Self.limit) }
     }
 }
