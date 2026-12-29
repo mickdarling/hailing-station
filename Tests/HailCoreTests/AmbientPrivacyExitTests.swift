@@ -7,6 +7,20 @@ import Testing
 /// #1644. Scripted loopback transport and two synthetic inputs. No microphone or installed daemon.
 @MainActor
 @Suite(.serialized) struct AmbientPrivacyExitTests {
+    private func establishLiveStream(on device: StickyAmbientDevice) async throws -> AudioPayload {
+        let first = try await device.nextSegment()
+        let socket = device.rig.socket
+        // ScriptedSocket records a frame before send returns. The serial sender cannot write the next
+        // segment until transportSent has recorded the first one on the controller.
+        try await waitUntil {
+            try await audioFrames(socket).contains { frame in
+                guard case .audio(let audio) = frame.payload else { return false }
+                return audio.streamID == first.streamID && audio.sequence > first.sequence
+            }
+        }
+        return first
+    }
+
     @Test func onlyConfirmedExitAudioContinuesTheLiveMacStream() async throws {
         let device = try StickyAmbientDevice(), exit = FakeAudioCapture()
         defer { device.clean() }
@@ -16,7 +30,7 @@ import Testing
         let binding = try device.binding, host = binding.hostID
         let store = device.rig.store, socket = device.rig.socket
         await device.owner.turnOn(for: binding)
-        let first = try await device.nextSegment()
+        let first = try await establishLiveStream(on: device)
         try await store.setPrivacy(on: true, host: host)
         #expect(device.capture.stopCount > 0 && exit.startCount == 0)
         try await device.confirmPrivacy(true)
@@ -43,6 +57,35 @@ import Testing
         await device.close()
     }
 
+    @Test func privacyWhileTheFirstSendIsPendingCannotArmExitAudio() async throws {
+        let device = try StickyAmbientDevice(), exit = FakeAudioCapture()
+        defer { device.clean() }
+        let rig = device.rig, socket = rig.socket
+        rig.capabilities.append(AudioPayload.privacyExitCapability)
+        try await device.connect()
+        device.owner.privacyExit.makeCapture = { exit }
+        await device.owner.turnOn(for: try device.binding)
+        await socket.holdSends()
+        do {
+            _ = try await device.nextSegment()
+            let request = Task { try await rig.store.setPrivacy(on: true, host: rig.endpoint.id) }
+            try await waitUntil {
+                try await socket.sentFrames().contains { $0.payload == .control(.setPrivacy(on: true)) }
+            }
+            await socket.releaseSends()
+            try await request.value
+        } catch {
+            await socket.releaseSends()
+            throw error
+        }
+        try await device.confirmPrivacy(true)
+        try await waitUntil { @MainActor in !device.owner.isOn }
+        #expect(exit.startCount == 0 && device.owner.captureBinding == nil)
+        #expect(rig.store.privacyBlocksCapture(rig.endpoint.id))
+        #expect(rig.store.privacySwitch(rig.endpoint.id, listening: false).shown == .privateListeningUnavailable)
+        await device.close()
+    }
+
     @Test(arguments: [false, true])
     func noExitInputWithoutBothCapabilityAndLiveStream(capable: Bool) async throws {
         let device = try StickyAmbientDevice(), exit = FakeAudioCapture()
@@ -51,7 +94,7 @@ import Testing
         try await device.connect()
         device.owner.privacyExit.makeCapture = { exit }
         await device.owner.turnOn(for: try device.binding)
-        if !capable { _ = try await device.nextSegment() }
+        if !capable { _ = try await establishLiveStream(on: device) }
         try await device.rig.store.setPrivacy(on: true, host: device.rig.endpoint.id)
         try await device.confirmPrivacy(true)
         try await waitUntil { @MainActor in !device.owner.isOn }
@@ -76,7 +119,7 @@ import Testing
         try await rig.select(restoring: false)
         device.owner.privacyExit.makeCapture = { exit }
         await device.owner.turnOn(for: try device.binding)
-        _ = try await device.nextSegment()
+        _ = try await establishLiveStream(on: device)
         try await rig.confirmInitialPrivacy()
         try await waitUntil { @MainActor in !device.owner.isOn }
         #expect(exit.startCount == 0 && device.capture.stopCount > 0)
@@ -91,7 +134,7 @@ import Testing
         try await device.connect()
         device.owner.privacyExit.makeCapture = { exit }
         await device.owner.turnOn(for: try device.binding)
-        _ = try await device.nextSegment()
+        _ = try await establishLiveStream(on: device)
         try await device.rig.confirmInitialPrivacy()
         try #require(exit.startCount == 1)
         switch stop {
