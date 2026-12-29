@@ -75,6 +75,7 @@ public final class ExternalDictationMonitor {
 @MainActor
 final class MacDictationProbe: ExternalDictationProbe {
     private struct Watch {
+        let pid: pid_t
         var input: AnyObject?
         var running: AnyObject?
     }
@@ -93,8 +94,7 @@ final class MacDictationProbe: ExternalDictationProbe {
     func start(_ changed: @escaping @MainActor (Bool) -> Void) {
         guard cancelPoll == nil else { return }
         self.changed = changed
-        cancelPoll = source.poll(every: .milliseconds(100)) { [weak self] in self?.tick() }
-        refresh()
+        refresh(starting: true)
     }
 
     func stop() {
@@ -114,28 +114,39 @@ final class MacDictationProbe: ExternalDictationProbe {
         if ticks == 0 { refresh() } else { sample() }
     }
 
-    private func refresh() {
-        guard cancelPoll != nil else { return }
+    private func refresh(starting: Bool = false) {
+        guard starting || cancelPoll != nil else { return }
+        let wasEmpty = inputs.isEmpty
         if list == nil {
             let system = AudioObjectID(kAudioObjectSystemObject)
             list = source.observe(system, kAudioHardwarePropertyProcessObjectList) { [weak self] in
                 self?.refresh()
             }
         }
-        let current = Set(source.processes().filter { source.matches($0) })
-        inputs = inputs.filter { current.contains($0.key) }
+        var current: [AudioObjectID: pid_t] = [:]
+        for object in source.processes() {
+            current[object] = source.matchingPID(object)
+        }
+        inputs = inputs.filter { current[$0.key] == $0.value.pid }
         // isRunning can stay true while idle. Both callbacks only prompt a fresh input read.
         let sampleInput: @MainActor @Sendable () -> Void = { [weak self] in self?.sample() }
-        for object in current {
-            var watch = inputs[object] ?? Watch()
+        for (object, pid) in current {
+            var watch = inputs[object] ?? Watch(pid: pid)
             watch.input = watch.input ?? source.observe(object, kAudioProcessPropertyIsRunningInput, sampleInput)
             watch.running = watch.running ?? source.observe(object, kAudioProcessPropertyIsRunning, sampleInput)
             inputs[object] = watch
+        }
+        // Keep the fifth-tick rescan even if HAL misses a launch. Only relax leeway without matches.
+        if starting || wasEmpty != inputs.isEmpty {
+            cancelPoll?()
+            let leeway = DispatchTimeInterval.milliseconds(inputs.isEmpty ? 20 : 5)
+            cancelPoll = source.poll(every: .milliseconds(100), leeway: leeway) { [weak self] in self?.tick() }
         }
         sample()
     }
 
     private func sample() {
+        guard cancelPoll != nil else { return }
         changed?(inputs.keys.contains { source.runningInput($0) })
     }
 }

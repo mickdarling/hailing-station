@@ -38,7 +38,8 @@ protocol DictationInputSource {
     func running(_ object: AudioObjectID) -> Bool
     func observe(_ object: AudioObjectID, _ key: AudioObjectPropertySelector,
                  _ changed: @escaping Changed) -> AnyObject?
-    func poll(every interval: DispatchTimeInterval, _ tick: @escaping Changed) -> @MainActor () -> Void
+    func poll(every interval: DispatchTimeInterval, leeway: DispatchTimeInterval,
+              _ tick: @escaping Changed) -> @MainActor () -> Void
 }
 
 @MainActor
@@ -77,7 +78,6 @@ final class DictationInputMonitor {
 
     func start() {
         guard cancelPoll == nil, !bundles.isEmpty else { return }
-        cancelPoll = source.poll(every: .milliseconds(100)) { [weak self] in self?.tick() }
         refresh(starting: true)
     }
 
@@ -99,7 +99,8 @@ final class DictationInputMonitor {
     }
 
     private func refresh(starting: Bool = false) {
-        guard cancelPoll != nil else { return }
+        guard starting || cancelPoll != nil else { return }
+        let wasEmpty = inputs.isEmpty
         if list == nil {
             let system = AudioObjectID(kAudioObjectSystemObject)
             list = source.observe(system, kAudioHardwarePropertyProcessObjectList) { [weak self] in
@@ -120,6 +121,12 @@ final class DictationInputMonitor {
             watch.input = watch.input ?? source.observe(object, kAudioProcessPropertyIsRunningInput, sampleInput)
             watch.running = watch.running ?? source.observe(object, kAudioProcessPropertyIsRunning, sampleInput)
             inputs[object] = watch
+        }
+        // Keep the fifth-tick rescan even if HAL misses a launch. Only relax leeway without matches.
+        if starting || wasEmpty != inputs.isEmpty {
+            cancelPoll?()
+            let leeway = DispatchTimeInterval.milliseconds(inputs.isEmpty ? 20 : 5)
+            cancelPoll = source.poll(every: .milliseconds(100), leeway: leeway) { [weak self] in self?.tick() }
         }
         sample(starting: starting)
     }

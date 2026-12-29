@@ -16,6 +16,45 @@ extension FakeDictationSource: DictationInputSource {
 
 @MainActor
 struct DictationInputMonitorTests {
+    @Test func onlySuccessfulListenerRegistrationIsRemoved() {
+        typealias Listener = CoreAudioDictationSource.Listener
+        var removals: [AudioObjectID] = []
+        let remove: Listener.Operation = { object, address, _, _ in
+            #expect(address.pointee.mSelector == kAudioProcessPropertyIsRunningInput)
+            removals.append(object)
+            return noErr
+        }
+        for status in [kAudioHardwareUnspecifiedError, kAudioHardwareUnspecifiedError, noErr] {
+            var token = Listener(7, kAudioProcessPropertyIsRunningInput, {},
+                                 add: { _, _, _, _ in status }, remove: remove)
+            #expect((token != nil) == (status == noErr))
+            #expect(removals.isEmpty)
+            token = nil
+        }
+        #expect(removals == [7])
+    }
+
+    @Test func onlyUnmatchedProcessesAllowWiderPollLeeway() throws {
+        let source = FakeDictationSource()
+        source.objects[1] = .init(pid: 10, bundle: "other", running: true)
+        let monitor = DictationInputMonitor(source: source, bundles: ["test.dictation"], ownPID: 99)
+        monitor.start()
+        let refresh = try #require(source.list)
+        #expect(source.pollLeeways == [.milliseconds(20)])
+        source.objects[2] = .init(pid: 20, bundle: "test.dictation")
+        refresh()
+        #expect(source.pollLeeways == [.milliseconds(20), .milliseconds(5)])
+        #expect(!monitor.active)
+        source.objects[2]?.running = true
+        source.tick?()
+        #expect(monitor.active)
+        refresh()
+        source.objects[2] = nil
+        refresh()
+        #expect(!monitor.active)
+        #expect(source.pollLeeways == [.milliseconds(20), .milliseconds(5), .milliseconds(20)])
+    }
+
     @Test(arguments: [false, true])
     func silentInputListenerTracksBothEdges(usePoll: Bool) throws {
         let source = FakeDictationSource()
@@ -44,6 +83,7 @@ struct DictationInputMonitorTests {
         for _ in 0..<4 { tick() }
         #expect(!monitor.active && source.inputs.isEmpty)
         tick()
+        #expect(source.pollLeeways == [.milliseconds(20), .milliseconds(5)])
         #expect(monitor.active && source.inputs[2] != nil && source.runningChanges[2] != nil)
         source.listUnavailable = false
         source.objects[2] = nil
