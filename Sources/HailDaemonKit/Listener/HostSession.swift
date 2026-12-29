@@ -221,6 +221,10 @@ public actor HostSession {
     var peerCapabilities: Set<String> = []
     /// The device class its hello gave (#366), already checked against `AmbientTakeOver.deviceKinds`; or nil.
     var peerDeviceKind: String?
+    private var permitsPrivacyExitAudio: Bool {
+        peerDeviceKind == "mac" && peerCapabilities.contains(DuckMode.capability)
+            && authorizer.ambientAudio?.supportsPrivacyExitAudio == true
+    }
     private(set) var peerDeviceID: UUID?
     // Every ledger write includes an audio admission (even final-only audio) or a retirement. A stop snapshots
     // the revision after its own retirement, so subsequent audio cannot hide inside the duplicate-stop window.
@@ -315,7 +319,9 @@ public actor HostSession {
                 ))
             }
             return await admitPaste(pasted, spoken: text.text, frame: frame, device: device, version: version)
-        case .audio(let audio): return .audio(audio, target: frame.target)
+        case .audio(let audio):
+            guard !audio.privacyExitOnly || permitsPrivacyExitAudio else { return .unsupported }
+            return .audio(audio, target: frame.target)
         default: return .unsupported
         }
     }
@@ -442,6 +448,7 @@ extension HostSession {
         let info = HelloInfo(
             versions: VersionNegotiation.supported,
             capabilities: authorizer.capabilities + [ReplySegments.capability, ModeSnapshot.capability]
+                + (permitsPrivacyExitAudio ? [AudioPayload.privacyExitCapability] : [])
                 + (sessionUpdatesEnabled ? [SessionUpdateCard.capability, SessionUpdateCard.audioCapability] : [])
                 + (deviceVoiceStop != nil && authorizer.ambientAudio != nil ? [DeviceVoiceStop.capability] : []),
             deviceName: hostName

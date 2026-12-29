@@ -208,6 +208,9 @@ public enum AudioCodec: String, Codable, Sendable {
 
 /// One short audio segment. `bytes` is base64 in JSON; a binary sidecar is a later decision inside #2.
 public struct AudioPayload: Codable, Sendable, Equatable {
+    /// A marked continuation can reach only the private exit recognizer, even if Off overtakes it.
+    public static let privacyExitCapability = "privacy_exit_audio"
+
     public var codec: AudioCodec
     public var sampleRate: Int
     public var channels: Int
@@ -225,6 +228,8 @@ public struct AudioPayload: Codable, Sendable, Equatable {
     public var isResume: Bool
     /// Ends a non-final spoken reply segment (#932). Only `true` or absent on the wire; capability gated.
     public var isSegmentEnd: Bool
+    /// Mac loopback only (#1644). Never open a stream or fall back to public processing.
+    public var privacyExitOnly = false
 
     public init(
         codec: AudioCodec, sampleRate: Int, channels: Int, sequence: Int,
@@ -275,6 +280,14 @@ public struct AudioPayload: Codable, Sendable, Equatable {
         }
         isSegmentEnd = try Self.segmentEnd(from: decoder, reply: reply, stream: streamID,
                                            final: isFinal, resume: isResume)
+        if container.contains(.privacyExitOnly) {
+            guard try container.decode(Bool.self, forKey: .privacyExitOnly),
+                  sequence > 0, streamID != nil, reply == nil, !isFinal else {
+                throw DecodingError.dataCorruptedError(forKey: .privacyExitOnly, in: container,
+                    debugDescription: "privacyExitOnly requires an ambient continuation")
+            }
+            privacyExitOnly = true
+        }
     }
 
     private static func segmentEnd(
@@ -302,11 +315,12 @@ public struct AudioPayload: Codable, Sendable, Equatable {
         try container.encodeIfPresent(reply, forKey: .reply)
         if isResume { try container.encode(true, forKey: .isResume) }
         if isSegmentEnd { try container.encode(true, forKey: .isSegmentEnd) }
+        if privacyExitOnly { try container.encode(true, forKey: .privacyExitOnly) }
     }
 
     private enum CodingKeys: String, CodingKey {
         case codec, sampleRate, channels, sequence, streamID = "streamId", isFinal = "final", bytes, reply
-        case isResume = "resume", isSegmentEnd = "segmentEnd"
+        case isResume = "resume", isSegmentEnd = "segmentEnd", privacyExitOnly
     }
 }
 

@@ -88,6 +88,11 @@ public protocol AmbientAudioSink: Sendable {
     func ambientPrivacyPreArmRefused(connection: UUID, reason: String)
 }
 
+/// Only a sink with a private admission check can take exit audio. No public fallback.
+protocol PrivacyExitAudioSink: AmbientAudioSink {
+    func privacyExitAudio(_ event: AmbientAudioEvent)
+}
+
 extension AmbientAudioSink {
     public func ambientInputRoute(_ route: String, connection: UUID) {}
     public func ambientPrivacy(_ on: Bool, connection: UUID) {}
@@ -166,6 +171,7 @@ public actor AmbientAudioGate {
     /// Ends a stream opened before the owner selected away and back (#636).
     static let reselectedMessage = "ambient stopped: the destination was selected again"
     private let sink: any AmbientAudioSink
+    nonisolated var supportsPrivacyExitAudio: Bool { sink is any PrivacyExitAudioSink }
     /// Gate state commits under the generation lock; callbacks run after it releases (#1028).
     private var admissionEvents: [AmbientAudioEvent]?
     /// Each live connection's last reported input route kind (rightyo#164), dropped when it disconnects.
@@ -409,7 +415,8 @@ extension AmbientAudioGate {
             let refusal = refuse(.notAllowed, message, connection: connection)
             result = .refused(refusal.0, refusal.1)
         }
-        return publishAdmission(result, expected: expected, stream: audio.streamID, connection: connection)
+        return publishAdmission(result, expected: expected, stream: audio.streamID, connection: connection,
+                                privacyExitOnly: audio.privacyExitOnly)
     }
 
     private func emit(_ event: AmbientAudioEvent) {
@@ -417,7 +424,8 @@ extension AmbientAudioGate {
     }
 
     private func publishAdmission(
-        _ result: AmbientAdmission, expected: TargetPolicyGeneration?, stream: UUID?, connection: UUID
+        _ result: AmbientAdmission, expected: TargetPolicyGeneration?, stream: UUID?, connection: UUID,
+        privacyExitOnly: Bool = false
     ) -> AmbientAdmission {
         let events = admissionEvents ?? []
         admissionEvents = nil
@@ -441,7 +449,11 @@ extension AmbientAudioGate {
                     }
                 }
             }
-            sink.ambientAudio(event)
+            if privacyExitOnly, case .segment = event {
+                (sink as? any PrivacyExitAudioSink)?.privacyExitAudio(event)
+            } else {
+                sink.ambientAudio(event)
+            }
         }
         return result
     }
@@ -598,7 +610,10 @@ extension AmbientAudioGate {
 
     // Shared with admission without adding window-only restrictions to starts or final segments.
     nonisolated static func hasAmbientShape(_ audio: AudioPayload) -> Bool {
-        audio.codec == .pcm16 && audio.sampleRate == sampleRate && audio.channels == 1
+        if audio.privacyExitOnly, audio.sequence <= 0 || audio.isFinal || audio.isResume || audio.isSegmentEnd {
+            return false
+        }
+        return audio.codec == .pcm16 && audio.sampleRate == sampleRate && audio.channels == 1
             && audio.reply == nil && audio.streamID != nil && wholeSamples(audio.bytes.count)
     }
 }

@@ -308,6 +308,9 @@ struct AmbientListeningCardContent: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.orange)
                     .accessibilityIdentifier("station.ambient-reconnecting")
+            } else if controller.isListeningForPrivacyExit, controller.captureBinding == binding {
+                Label("Listening locally for the privacy exit phrase", systemImage: "lock.fill")
+                    .font(.subheadline.weight(.semibold))
             } else if controller.isListening, dictationPaused {
                 Label("Paused for dictation", systemImage: "pause.circle.fill")
                     .font(.subheadline.bold())
@@ -398,7 +401,7 @@ extension AmbientListeningCardContent {
         // on but the host stopped listening, so it can be turned off.
         if connections.showsPrivacySwitch(binding.hostID, listening: controller.isListening) {
             PrivacySwitchView(connections: connections, hostID: binding.hostID,
-                              listening: controller.isListening)
+                              listening: controller.isListening || controller.isListeningForPrivacyExit)
         }
         if controller.isListening, let handoff = controller.handoff, case .movedHere = handoff {
             // This device took listening over (#366): a brief, calm confirmation.

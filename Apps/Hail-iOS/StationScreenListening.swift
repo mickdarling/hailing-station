@@ -13,7 +13,7 @@ extension RootView {
     }
 
     func stationPrivacy(at date: Date = .now) -> StationScreenPrivacy {
-        let live = connections.ambientController?.binding
+        let live = connections.ambientController?.captureBinding
         let binding = ambientDestinationBinding
         let gap = connections.ambientController?.isOn == true
             && live?.hostID == selectedHostID && live?.targetID == selectedTargetID
