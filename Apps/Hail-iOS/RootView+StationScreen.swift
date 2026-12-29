@@ -17,7 +17,6 @@ extension RootView {
                     ambientListeningSurface.stationCollapsed(!details)
                     StationConversationPane(hasThread: chatThread != nil,
                         needsSetup: stationAvailability == .unconfigured,
-                        playbackHeld: selectedPlaybackHeld,
                         chat: stationDocument.id(chatThread.map { [$0.hostID, $0.targetID] }),
                         fallback: { if destination == nil { conversationSurface } }, tools: { stationTools },
                         openDevices: openDevices, showsTools: details || destination == nil,
@@ -77,11 +76,6 @@ extension RootView {
     }
 
     private func openDevices() { navigation.apply(.select(.devices)) }
-
-    private var selectedPlaybackHeld: Bool {
-        guard playback.isPaused, let reply = playback.presentationForControls, let destination else { return false }
-        return replyPresentation(for: destination)?.id == reply.id
-    }
 
     private var needsStationRecovery: Bool {
         if hasListeningRecovery { return true }

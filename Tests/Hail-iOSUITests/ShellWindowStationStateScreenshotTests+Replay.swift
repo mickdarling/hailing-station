@@ -3,6 +3,23 @@ import XCTest
 
 extension ShellWindowStationStateScreenshotTests {
     @MainActor
+    func testGlobalResumeIsHittableWithoutAnAudioRow() {
+        let app = seeded("held")
+        confirmFixtureDestination(in: app)
+        let held = element("station.playback-held", in: app)
+        XCTAssertTrue(held.waitForExistence(timeout: 8))
+        let resume = app.buttons["station.playback-resume"]
+        waitUntilHittable(resume)
+        XCTAssertTrue(resume.isEnabled)
+        XCTAssertGreaterThanOrEqual(resume.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(resume.frame.height, 44)
+        XCTAssertFalse(element("station.chat", in: app).buttons["station.playback-resume"].exists)
+        activate(resume)
+        XCTAssertTrue(held.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(resume.exists)
+    }
+
+    @MainActor
     func testConnectedDockReplaysGlobalAudioAndTogglesMute() {
         let app = seeded("replayable")
         confirmFixtureDestination(in: app)
