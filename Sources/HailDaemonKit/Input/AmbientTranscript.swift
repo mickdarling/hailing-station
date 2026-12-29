@@ -47,11 +47,17 @@ struct AmbientTranscript {
     }
 
     /// Only after handoff. The same exclusion set is used to filter the prompt for dictation.
-    mutating func context(_ event: RightyoInputEvent, excluding withheld: Set<String>) -> [AmbientFinal] {
+    mutating func context(_ event: RightyoInputEvent, excluding withheld: Set<String>,
+                          suppressEcho: (RightyoInputEvent.Turn) -> Bool) -> [AmbientFinal] {
         var result: [AmbientFinal] = []
         for turn in event.context?.turns ?? [] {
             let id = turn.utteranceId
             guard let record = records[id], !record.shown, !withheld.contains(id) else { continue }
+            // Context can precede attention. Keep a match excluded even after the echo window closes.
+            if suppressEcho(turn) {
+                records[id] = nil
+                continue
+            }
             records[id]?.shown = true
             let owner = record.owner && turn.role == "owner"
             result.append(AmbientFinal(text: turn.text, stream: stream, position: record.position,

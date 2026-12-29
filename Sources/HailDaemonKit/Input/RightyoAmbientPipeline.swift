@@ -360,7 +360,8 @@ extension RightyoAmbientPipeline {
         transcript.admit(event)
         if await overheard.observe(event, id: transcript.overheardID(event)) { transcript.exclude(event) }
         if sent, event.type == "request", !duck.active, dictation?.active != true {
-            await heard.showContext(transcript.context(event, excluding: gate.withheld))
+            let context = transcript.context(event, excluding: gate.withheld, suppressEcho: overheard.suppressEcho)
+            await heard.showContext(context)
         }
     }
 
@@ -1661,10 +1662,17 @@ final class AmbientOverheardRelay: Sendable {
         self.scoped = scoped
     }
 
+    /// Discard any held copy too, so late attention cannot announce an echo already filtered from context.
+    func suppressEcho(_ turn: RightyoInputEvent.Turn) -> Bool {
+        guard isEcho?(turn.text) == true else { return false }
+        _ = take(turn.utteranceId)
+        return true
+    }
+
     /// True for a suppressed echo, so a subsequent request cannot reveal it as context.
     @discardableResult
     func observe(_ event: RightyoInputEvent, id: UUID? = nil) async -> Bool {
-        guard onOverheard != nil || scoped != nil else { return false }
+        guard onOverheard != nil || scoped != nil || isEcho != nil else { return false }
         switch event.type {
         case "session":
             if event.phase == "started" { state.withLock { $0.naming = Self.advertisesNames(event.speakerNames) } }

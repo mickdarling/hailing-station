@@ -8,9 +8,8 @@ import Testing
 /// Synthetic JSONL only. The bridge has no request, no speaker ID and an unknown role.
 @Suite(.serialized, .timeLimit(.minutes(1)), .frozenGuardBudget)
 struct AmbientFinalRelayTests {
-    private func events() throws -> Data {
-        var lines = Data()
-        var sequence = 0
+    private func events(delayBridgeAttention: Bool = false) throws -> Data {
+        var lines = Data(), sequence = 0
         func emit(_ type: String, _ fields: [String: Any]) throws {
             sequence += 1
             var event = fields
@@ -25,7 +24,7 @@ struct AmbientFinalRelayTests {
         try emit("session", ["phase": "started", "conversation": ["version": 1], "capabilities": [
             "activation": "finalized-turn", "partials": false, "speakers": "enrolled", "context": true
         ]])
-        var context: [[String: Any]] = []
+        var context: [[String: Any]] = [], delayed: [String: Any]?
         for index in 0..<5 {
             let start = 500 * index, key = "part-\(index)", bridge = index == 2
             var turn = RightyoInputConsumerTests().turn(key, start: start, end: start + 430)
@@ -40,15 +39,39 @@ struct AmbientFinalRelayTests {
             ]
             var attention: [String: Any] = ["decision": decision, "utterance_id": key]
             if !bridge { attention["request_id"] = "tool-demo:\(key)" }
-            try emit("attention", attention)
+            if bridge && delayBridgeAttention { delayed = attention } else { try emit("attention", attention) }
             if !bridge {
                 try emit("request", ["turn": turn, "request_id": "tool-demo:\(key)", "decision": decision,
                                      "context": ["turns": context], "decision_at_ms": 2_900, "acknowledge": false])
             }
             context.append(turn)
         }
+        if let delayed { try emit("attention", delayed) }
         try emit("session", ["phase": "stopped"])
         return lines
+    }
+
+    @Test func contextEchoBeforeAttentionStaysExcludedAfterTheEchoWindowCloses() async throws {
+        let fake = try FakeRightyo(RightyoAmbientPipelineTests.echoFixture)
+        defer { fake.cleanUp() }
+        try events(delayBridgeAttention: true).write(to: fake.directory.appendingPathComponent("events.jsonl"))
+        let checks = Mutex(0)
+        var settings = RightyoAmbientPipeline.Configuration(
+            executable: fake.executable, config: fake.config, target: "tmux:demo", binding: "pinned",
+            connection: UUID(), allowSynthetic: true, timing: .init(eofGrace: 20, termGrace: 20),
+            isEcho: { text in
+                guard text == "Bridge" else { return false }
+                return checks.withLock { $0 += 1; return $0 == 1 }
+            }
+        )
+        settings.heardRequests = AmbientHeardRequests(show: { _, _ in }, finish: { _, _ in }, context: { _ in
+            Issue.record("The echo appeared in request context")
+        })
+        settings.onOverheard = { _, _, _ in Issue.record("Late attention replayed the echo") }
+        let pipeline = try RightyoAmbientPipeline(configuration: settings, dispatcher: RecordingAmbientDispatcher())
+        pipeline.finishInput()
+        #expect(try await pipeline.run().delivered == 4)
+        #expect(checks.withLock { $0 } == 1)
     }
 
     @Test func rapidFollowUpsShowEachDeliveredFinalOnceAcrossOverlappingContext() async throws {
