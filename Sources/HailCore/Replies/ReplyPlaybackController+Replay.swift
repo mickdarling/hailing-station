@@ -1,8 +1,7 @@
 import Foundation
 import HailProtocol
 
-/// Completion order, independent of which reply is being replayed. Live streams own their own
-/// buffers. Only complete, contiguous replies enter this in-memory archive.
+/// Stores complete, contiguous replies in completion order, independent of replay order.
 struct ReplyReplayArchive {
     private struct Entry {
         let key: ReplyStreamKey
@@ -64,8 +63,7 @@ extension ReplyPlaybackController {
         updateReplayExpiries()
     }
 
-    // Capture can stall silently after the active player watchdog has stopped. One timer
-    // covers all completed updates, including the case where quiet buffers keep arriving.
+    // One timer expires completed updates even if capture stalls or stays quiet after playback.
     func updateReplayExpiries() {
         cancelReplayExpiry?()
         cancelReplayExpiry = nil
@@ -84,8 +82,7 @@ extension ReplyPlaybackController {
         }
     }
 
-    /// Retire the entire endpoint synchronously. Leave other endpoints' FIFO turns alone and
-    /// keep completed keys so late frames cannot restart them.
+    /// Retire only this endpoint synchronously. Keep completed keys so late frames cannot restart playback.
     func resetPlayback(for endpoint: HostEndpoint.Identifier) {
         privateClips[endpoint] = nil
         // An idle Pause loses its only Resume control with the latest row.

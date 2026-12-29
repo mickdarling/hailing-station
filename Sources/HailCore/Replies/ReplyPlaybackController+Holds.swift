@@ -49,7 +49,7 @@ extension ReplyPlaybackController {
         holds.remove(reason)
         if !resuming, activeKey != nil || hasQueuedPlayback { isPaused = true }
         guard holds.isEmpty else {
-            status = holdStatus
+            if suppressed { status = holdStatus }
             return
         }
         replayOverride = nil
@@ -57,8 +57,7 @@ extension ReplyPlaybackController {
         if suppressed { resumeAfterCapture() }
     }
 
-    /// Start budgeting only when there's something to delay. A long take before the first reply
-    /// must still protect that reply. Expiry ignores the stuck level until a real falling edge.
+    /// Start the timer only when playback could be delayed. Ignore expired holds until their source clears.
     func armHoldLimits() {
         guard !holds.isEmpty, activeKey != nil || hasQueuedPlayback || !firstAudio.isEmpty else { return }
         for reason in holds where reason != .tapToTalk && holdState.limits[reason] == nil {
@@ -97,8 +96,7 @@ extension ReplyPlaybackController {
         }
     }
 
-    /// Read the producer's current deadline even if its main-actor notification has not run yet.
-    /// A single wake rechecks extensions instead of allocating a Task per microphone buffer.
+    /// Check the live deadline before notification arrives. One scheduled wake handles extensions.
     func checkSpeechOnset() {
         guard !holds.contains(.ownerAmbientSpeech), holdState.speech?.speechUntil != nil else { return }
         refreshAmbientHold()
@@ -124,8 +122,7 @@ extension ReplyPlaybackController {
     }
 }
 
-/// A local energy estimate, never speaker identification. Only the ordinary public capture
-/// forwarder feeds this detector. No samples or diagnostics leave the tap.
+/// Measures public audio energy only, without identifying speakers. Samples and diagnostics stay on the tap.
 final class AmbientSpeechActivity: Sendable {
     private struct State {
         var capture: UUID?
@@ -170,8 +167,7 @@ final class AmbientSpeechActivity: Sendable {
         let count = Int(buffer.frameLength)
         let seconds = Double(count) / rate
         guard seconds <= AmbientAudioFormat.maxPendingCaptureSeconds else { return }
-        // Same -35 dBFS onset floor as the segment detector. Use short RMS intervals so an
-        // isolated click in a large tap buffer cannot count as 40 ms of sustained voice.
+        // Short RMS windows at the segment detector's -35 dBFS floor keep clicks from counting as 40 ms of voice.
         let step = max(1, Int(rate * 0.01))
         let notify = state.withLock { state -> (@Sendable () -> Void)? in
             guard state.allowed, state.capture == capture else { return nil }
