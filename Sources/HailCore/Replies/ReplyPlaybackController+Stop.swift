@@ -81,12 +81,12 @@ extension ReplyPlaybackController {
         let watch = ReplyIdleWatch(key: key, bufferedUntil: now, lastFrameAt: now, aheadUntil: now)
         firstAudio[key] = watch
         firstAudioByEndpoint[key.endpointID, default: []].insert(key)
-        armFirstAudio(for: key)
+        if holds.isEmpty { armFirstAudio(for: key) } else { armHoldLimits() }
     }
     func noteEndpointAudio(_ endpointID: HostEndpoint.Identifier) {
         for key in firstAudioByEndpoint[endpointID] ?? [] {
             firstAudio[key]?.lastFrameAt = idleNow()
-            armFirstAudio(for: key)
+            if holds.isEmpty { armFirstAudio(for: key) }
         }
     }
     func cancelFirstAudio(for keys: Set<ReplyStreamKey>) {
@@ -116,7 +116,8 @@ extension ReplyPlaybackController {
         cancelledFirstAudio.subtract(retired)
     }
     func firstAudioDeadlinePassed(for key: ReplyStreamKey) {
-        guard let watch = firstAudio[key], idleNow() >= firstAudioDeadline(watch) else { return }
+        checkSpeechOnset()
+        guard holds.isEmpty, let watch = firstAudio[key], idleNow() >= firstAudioDeadline(watch) else { return }
         cancelFirstAudio(for: [key])
         guard streams[key] == nil, !completed.contains(key), !isMuted, pendingMuteAfter == nil else { return }
         // The host turn may belong to another device: claim silence once, but let late audio play (#825 / #851).

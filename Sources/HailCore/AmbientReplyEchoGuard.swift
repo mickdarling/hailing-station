@@ -46,6 +46,7 @@ public final class AmbientReplyEchoGuard: Sendable {
     /// P4b1 is opt-in and inert: P4b2 must supply fresh flags/window and handle the content-free signal.
     public let segmentOnsetGate: ReplySegmentOnsetGate
     let proactiveActivity: ProactiveAudioActivity
+    let speechActivity = AmbientSpeechActivity()
     private let onsetTap = Mutex<ReplySegmentOnsetTap?>(nil)
     private let state = Mutex(State())
     private let route = ReplyRoute()
@@ -55,6 +56,7 @@ public final class AmbientReplyEchoGuard: Sendable {
     #if os(macOS)
     /// The station owns this observer across route changes, reconnects and card replacements.
     @MainActor private var dictationMonitor: ExternalDictationMonitor?
+    @MainActor private weak var dictationPlayback: ReplyPlaybackController?
     #endif
     @MainActor fileprivate weak var ambientInput: AVAudioEngineCapture?
 
@@ -201,6 +203,14 @@ public final class AmbientReplyEchoGuard: Sendable {
         }) else { return }
         (playback.player as? EchoGuardedReplyPlayer)?.playback = playback
         playback.wireProactiveActivity(self)
+        playback.holdState.speech = speechActivity
+        speechActivity.onChange { [weak playback] in
+            Task { @MainActor in playback?.refreshAmbientHold() }
+        }
+        #if os(macOS)
+        dictationPlayback = playback
+        playback.setHold(.externalDictation, active: state.withLock { $0.dictating })
+        #endif
         track(playback)
     }
 }
@@ -228,7 +238,7 @@ extension AmbientReplyEchoGuard {
         return monitor
     }
 
-    func setDictating(_ active: Bool) {
+    @MainActor func setDictating(_ active: Bool) {
         let instant = now()
         state.withLock { state in
             guard state.dictating != active else { return }
@@ -237,6 +247,7 @@ extension AmbientReplyEchoGuard {
             // even if the capture forwarder first sees it after the settle timer fired.
             if active { state.hardMaskRevision &+= 1 } else { state.discardThrough = instant }
         }
+        dictationPlayback?.setHold(.externalDictation, active: active)
     }
 
     fileprivate func withholdForDictation(_ capturedAt: ContinuousClock.Instant) -> Bool {
@@ -419,6 +430,16 @@ private struct MaskingReport: Sendable {
 }
 
 extension AmbientReplyEchoGuard {
+    /// Never infer a new turn from our own output or its acoustic tail, even with VPIO.
+    fileprivate func observeSpeech(_ buffer: AudioCaptureBuffer, capture: UUID) {
+        let instant = buffer.capturedAt
+        guard (.zero..<ProactiveAudioActivity.freshness).contains(now() - instant), state.withLock({ state in
+            !state.audible && state.quietAt.map { instant < $0 } != true
+                && !state.tapActive && state.tapQuietAt.map { instant < $0 } != true
+        }) else { return }
+        speechActivity.observe(buffer.pcmBuffer, capturedAt: instant, capture: capture)
+    }
+
     /// True while either masking reason or its tail holds.
     public var isMasking: Bool {
         let instant = now()
@@ -824,6 +845,7 @@ final class EchoMaskedCapture: AudioCapturing {
         let source = try capture.start()
         echoGuard.ambientInput = capture as? AVAudioEngineCapture
         let captureToken = echoGuard.proactiveActivity.beginCapture()
+        echoGuard.speechActivity.begin(captureToken)
         proactiveToken = captureToken
         routing?.attach()
         #if os(macOS)
@@ -869,6 +891,7 @@ final class EchoMaskedCapture: AudioCapturing {
                 #endif
                 echoGuard.proactiveActivity.observe(buffer.pcmBuffer, capturedAt: buffer.capturedAt,
                                                     capture: captureToken)
+                echoGuard.observeSpeech(buffer, capture: captureToken)
                 echoGuard.observeSegmentOnset(buffer.pcmBuffer)
                 #if os(macOS)
                 if let forwarded = ingress?.maskAndStage(buffer, guard: echoGuard, capture: captureToken) {
@@ -886,6 +909,7 @@ final class EchoMaskedCapture: AudioCapturing {
             }
             #endif
             echoGuard.proactiveActivity.endCapture(captureToken)
+            echoGuard.speechActivity.end(captureToken)
             await echoGuard.endMaskingReport(captureToken)
             await routing?.detach()
             continuation.finish()
@@ -959,6 +983,7 @@ final class EchoMaskedCapture: AudioCapturing {
     func stop() {
         if let proactiveToken {
             echoGuard.proactiveActivity.endCapture(proactiveToken)
+            echoGuard.speechActivity.end(proactiveToken)
             echoGuard.endMaskingReport(proactiveToken)
         }
         proactiveToken = nil
@@ -1225,7 +1250,9 @@ private extension ReplySegmentOnsetGate {
     }
 
     static func dbfs(_ power: Double) -> Double { power > 0 ? 10 * log10(power) : -.infinity }
+}
 
+extension ReplySegmentOnsetGate {
     /// Normalized RMS power, including every channel. Unsupported or nonfinite PCM fails closed.
     static func power(_ buffer: AVAudioPCMBuffer, frames: Range<Int>) -> Double? {
         guard !frames.isEmpty else { return nil }
@@ -1244,7 +1271,7 @@ private extension ReplySegmentOnsetGate {
         return samples > 0 ? sum / Double(samples) : nil
     }
 
-    static func sample(_ data: UnsafeMutableRawPointer, index: Int, format: AVAudioCommonFormat) -> Double? {
+    private static func sample(_ data: UnsafeMutableRawPointer, index: Int, format: AVAudioCommonFormat) -> Double? {
         switch format {
         case .pcmFormatFloat32: return Double(data.assumingMemoryBound(to: Float.self)[index])
         case .pcmFormatFloat64: return data.assumingMemoryBound(to: Double.self)[index]

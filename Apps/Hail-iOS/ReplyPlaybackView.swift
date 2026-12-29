@@ -115,7 +115,7 @@ struct ReplyPlaybackView: View {
             Label("Replay", systemImage: "arrow.counterclockwise")
                 .frame(maxWidth: .infinity)
         }
-        .disabled(playback.isCaptureSuppressed)
+        .disabled(!playback.canReplayLatest)
         Button {
             playback.toggleMute()
         } label: {

@@ -17,7 +17,9 @@ protocol MacDictationSource {
 @MainActor
 struct CoreAudioDictationSource: MacDictationSource {
     private let system = AudioObjectID(kAudioObjectSystemObject)
-    private let tools: Set<String> = ["com.superduper.superwhisper"]
+    // Station-local configuration. The daemon's independently configured filter may be on another Mac.
+    private let tools = Set(UserDefaults.standard.stringArray(forKey: "ambient.dictationBundleIDs")
+        ?? ["com.superduper.superwhisper"])
 
     func runningInput(_ object: AudioObjectID) -> Bool {
         var address = Self.address(kAudioProcessPropertyIsRunningInput)
