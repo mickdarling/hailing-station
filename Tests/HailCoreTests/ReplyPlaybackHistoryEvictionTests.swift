@@ -54,15 +54,18 @@ struct ReplyPlaybackHistoryEvictionTests {
         #expect(rig.player.played.map(\.bytes.first) == [1, 2])
     }
 
+    private func playbackWithRouteFailure(_ graph: HandoffGraph) -> ReplyPlaybackController {
+        let player = PCM16AudioPlayer(retiring: graph, activate: {
+            guard graph.retiring else { return }
+            graph.retiring = false
+            throw CancellationError()
+        })
+        return ReplyPlaybackController(player: player)
+    }
+
     @Test func failedRouteReactivationCannotLeaveTheQueuePaused() throws {
         let graph = HandoffGraph(), log = ConversationLog(), first = idleReply(), next = idleReply()
-        let player = PCM16AudioPlayer(retiring: graph, activate: {
-            if graph.retiring {
-                graph.retiring = false
-                throw CancellationError()
-            }
-        })
-        let playback = ReplyPlaybackController(player: player)
+        let playback = playbackWithRouteFailure(graph)
         log.noteReply(firstAudioText(first))
         playback.ingest(idleAudio(first, sequence: 0, final: true, byte: 1))
         let original = try #require(playback.latest)
@@ -80,6 +83,33 @@ struct ReplyPlaybackHistoryEvictionTests {
         #expect(playback.activeKey?.replyID == next.id)
         graph.drain()
         #expect(playback.queue.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func failedResumeReportsOnlyLostLiveAudioAndPlaysNextReply(replay: Bool) throws {
+        let graph = HandoffGraph(), first = idleReply(), next = idleReply()
+        let playback = playbackWithRouteFailure(graph)
+        playback.ingest(idleAudio(first, sequence: 0, final: false, byte: 1))
+        let reply = try #require(playback.latest)
+        playback.ingest(idleAudio(first, sequence: 1, final: replay, byte: 2))
+        if replay {
+            graph.drain()
+            try #require(playback.status(for: reply) == "Played")
+            playback.replay(for: reply.id)
+        }
+        try #require(graph.pending.count > 1)
+        graph.playFirst(graph.pending.count - 1)
+        playback.togglePause()
+        playback.ingest(idleAudio(next, sequence: 0, final: true, byte: 3))
+        let queued = try #require(playback.latest)
+        graph.retiring = true
+        playback.resumePlayback()
+        #expect(!playback.isPaused && playback.activeKey?.replyID == next.id)
+        graph.drain()
+        #expect(playback.queue.isEmpty && playback.status(for: queued) == "Played")
+        #expect(playback.hasReplay(for: reply.id) == replay)
+        #expect(playback.status(for: reply) == (replay ? "Playback could not resume" : "Playback failed"))
+        #expect(playback.audioProblem(replyID: reply.id) == (replay ? nil : ReplyPlaybackController.audioCouldNotPlay))
     }
 
     @Test func resumingDuringCaptureClearsOnlyTheUserPause() async throws {

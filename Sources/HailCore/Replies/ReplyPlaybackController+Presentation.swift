@@ -84,7 +84,10 @@ extension ReplyPlaybackController {
             // A failed route must not hold later turns behind a buffer that can no longer play.
             isPaused = false
             failPlayback(for: key)
-            setPresentationStatus("Playback could not resume", for: key)
+            // Keep "Playback failed" visible in the conversation when an incomplete stream is lost.
+            if replayFailed(for: key.presentationID) {
+                setPresentationStatus("Playback could not resume", for: key)
+            }
         }
         drain()
     }
