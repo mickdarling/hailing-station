@@ -1721,7 +1721,6 @@ extension AmbientRightyoRouter {
         settings.onGapFill = { [weak self] in self?.reportGap($0) }
         (settings.replyControl, settings.onAcknowledgementSkipped) = (configuration.replyControl, skipped())
         settings.heardRequests = heardRequests(on: connection, target: target, listener: listener, notices: notices)
-        settings.onOverheard = overheard(on: connection, target: target, listener: listener)
         settings.onVoiceMute = voiceMuted(on: connection, target: target, listener: listener)
         settings.onVoiceMedia = voiceMedia(on: connection, target: target, listener: listener)
         settings.onTaskProgressOwner = taskProgressControls(connection: connection, stream: stream, listener: listener)
@@ -1898,25 +1897,19 @@ extension AmbientRightyoRouter {
         on connection: UUID, target: String, listener: WebSocketListener, notices: AmbientRefusalNotices
     ) -> AmbientHeardRequests {
         let refused = deliveryRefused(on: connection, target: target, listener: listener, notices: notices)
-        return AmbientHeardRequests(show: { [weak listener] request, text in
-            await listener?.showAmbientHeard(connection: connection, target: target, text: text, request: request)
+        return AmbientHeardRequests(show: { [weak listener] request, final in
+            await listener?.showAmbientFinals([final], connection: connection, target: target, request: request)
         }, finish: { [weak listener] request, refusal in
             if let refusal { _ = refused(request, refusal) } else if let request {
                 await listener?.finishHeardRequest(request, connection: connection)
             }
-        })
-    }
-
-    /// Shows the phone that heard a turn RightyO did not send (#398), within the scope that phone asked for, with a
-    /// known guest's name (#434) when it can show one. Nothing is logged: text and name are transcript content.
-    private func overheard(
-        on connection: UUID, target: String, listener: WebSocketListener
-    ) -> @Sendable (String, Bool, String?) async -> Void {
-        return { [weak listener] text, owner, name in
+        }, context: { [weak listener] finals in
+            await listener?.showAmbientFinals(finals, connection: connection, target: target)
+        }, overheard: { [weak listener] id, text, owner, name in
             await listener?.showAmbientOverheard(
-                connection: connection, target: target, text: text, owner: owner, name: name
+                connection: connection, target: target, text: text, owner: owner, name: name, id: id
             )
-        }
+        })
     }
 
     /// A request RightyO marked not to acknowledge (rightyo#132) plays nothing; its skip is logged with labels and

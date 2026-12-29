@@ -269,7 +269,7 @@ public final class RightyoAmbientPipeline: Sendable {
         onVoiceDestination = configuration.onVoiceDestination
         (onVoiceRouteRefused, onDeliveryRefused) = (configuration.onVoiceRouteRefused, configuration.onDeliveryRefused)
         (acknowledgement, self.heard) = (relay, heard)
-        overheard = AmbientOverheardRelay(onOverheard: configuration.onOverheard, isEcho: configuration.isEcho)
+        overheard = AmbientOverheardRelay(configuration)
         ownerVoice = AmbientOwnerVoiceRelay(onOwnerVoice: configuration.onOwnerVoice)
     }
 
@@ -316,16 +316,17 @@ extension RightyoAmbientPipeline {
             ackDeadlines.close()
             requestOutcomes.close()
         }
-        var delivered = 0, gate = DictationDelivery()
+        var delivered = 0, gate = DictationDelivery(), transcript = AmbientTranscript()
         do {
             for try await line in child.lines {
                 let event = try RightyoInputEvent.decode(line)
-                let hold = gate.suppress(event, active: dictation?.active == true, spans: child.input.dictation)
-                let relayed = !hold && observeBeforeConsuming(event)
+                let privateWords = duck.active && Self.carriesWords(event)
+                let hold = gate.suppress(event, active: privateWords || dictation?.active == true,
+                                         spans: child.input.dictation)
+                let relayed = !hold && observeBeforeConsuming(event, transcript: &transcript)
                 let sent = try await consumeRequestOutcome(event, hold: hold, gate: &gate)
                 if sent, event.type == "request" { delivered += 1 }
-                // Only after the consumer admitted the line: an invalid one has already ended the stream.
-                if relayed { await overheard.observe(event) }
+                await relayFinals(event, transcript: &transcript, gate: gate, relayed: relayed, sent: sent)
                 ownerVoice.observe(event)
                 try await observeStarted(event, line: line)
                 // A newly admitted `dismiss` delivers nothing and leaves its receipt; a replayed one leaves none.
@@ -349,6 +350,21 @@ extension RightyoAmbientPipeline {
 
 /// Privacy mode (#735) in the event loop, beside the type so its body stays within the length limit.
 extension RightyoAmbientPipeline {
+    /// Only admitted public records can supply the order or content of a displayed turn.
+    private func relayFinals(_ event: RightyoInputEvent, transcript: inout AmbientTranscript,
+                             gate: DictationDelivery, relayed: Bool, sent: Bool) async {
+        guard relayed, !duck.active else {
+            if !gate.replay, Self.carriesWords(event) { transcript.exclude(event) }
+            return
+        }
+        transcript.admit(event)
+        if await overheard.observe(event, id: transcript.overheardID(event)) { transcript.exclude(event) }
+        if sent, event.type == "request", !duck.active, dictation?.active != true {
+            let context = transcript.context(event, excluding: gate.withheld, suppressEcho: overheard.suppressEcho)
+            await heard.showContext(context)
+        }
+    }
+
     /// A capable child can close its own engagement on a failed outcome. The host also rejects follow-ups
     /// locally, including with a legacy child or a full control pipe.
     private func consumeRequestOutcome(
@@ -534,10 +550,12 @@ extension RightyoAmbientPipeline {
     /// Hands `event` to the acknowledgement and heard relays; false, relaying nothing, for words that still arrive
     /// while privacy is on (#735: the child has not read the line yet). Those reach only the consumer, which keeps
     /// hashes and holds every request; the overheard relay must then skip them too.
-    private func observeBeforeConsuming(_ event: RightyoInputEvent) -> Bool {
+    private func observeBeforeConsuming(_ event: RightyoInputEvent, transcript: inout AmbientTranscript) -> Bool {
         guard !(duck.active && Self.carriesWords(event)) else { return false }
+        let final = transcript.request(event)
+        guard event.type != "request" || final != nil else { return false }
         acknowledgement.observe(event, readAt: .now)
-        heard.observe(event)
+        heard.observe(event, final: final)
         return true
     }
 
@@ -931,8 +949,10 @@ final class AmbientAckRelay: Sendable {
 
 /// Host-only heard and completion callbacks, paired by a fresh local request key (#923).
 struct AmbientHeardRequests: Sendable {
-    let show: @Sendable (UUID, String) async -> Void
+    let show: @Sendable (UUID, AmbientFinal) async -> Void
     let finish: @Sendable (UUID?, LocalDispatchRefusal?) async -> Void
+    var context: (@Sendable ([AmbientFinal]) async -> Void)?
+    var overheard: (@Sendable (UUID, String, Bool, String?) async -> Void)?
 }
 
 /// The admitted request's heard text (#318), taken once at delivery. A separate content-free request key (#923)
@@ -940,7 +960,7 @@ struct AmbientHeardRequests: Sendable {
 /// never reach delivery. Neither text nor keys are logged.
 final class AmbientHeardRelay: Sendable {
     private struct State {
-        var text: String?
+        var final: AmbientFinal?
         var request: UUID?
     }
     private let held = Mutex(State())
@@ -951,30 +971,37 @@ final class AmbientHeardRelay: Sendable {
         (self.onHeard, self.requests) = (onHeard, requests)
     }
 
-    func observe(_ event: RightyoInputEvent) {
+    func observe(_ event: RightyoInputEvent, final: AmbientFinal? = nil) {
         guard onHeard != nil || requests != nil else { return }
         held.withLock { state in
-            state.text = event.type == "request" ? event.turn?.text : nil
+            state.final = final
+            if event.type == "request", final == nil, let text = event.turn?.text {
+                state.final = AmbientFinal(text: text, stream: UUID(), position: 1, utterance: UUID(), kind: .request)
+            }
             if event.type == "request" { state.request = nil }
         }
     }
 
     func deliver() async {
-        let (request, text) = held.withLock { state in
-            let request = state.text == nil ? nil : UUID()
+        let (request, final) = held.withLock { state in
+            let request = state.final == nil ? nil : UUID()
             state.request = request
-            defer { state.text = nil }
-            return (request, state.text)
+            defer { state.final = nil }
+            return (request, state.final)
         }
-        if let request, let text {
-            await onHeard?(text)
-            await requests?.show(request, text)
+        if let request, let final {
+            await onHeard?(final.text)
+            await requests?.show(request, final)
         }
+    }
+
+    func showContext(_ finals: [AmbientFinal]) async {
+        if !finals.isEmpty { await requests?.context?(finals) }
     }
 
     func finish(refusal: LocalDispatchRefusal? = nil) async {
         let request = held.withLock { state in
-            defer { state.request = nil; state.text = nil }
+            defer { state.request = nil; state.final = nil }
             return state.request
         }
         // Refusals are notices even when delivery never supplied a heard request key.
@@ -1621,33 +1648,57 @@ final class AmbientOverheardRelay: Sendable {
     }
     private let state = Mutex(State())
     private let onOverheard: (@Sendable (String, Bool, String?) async -> Void)?
+    private let scoped: (@Sendable (UUID, String, Bool, String?) async -> Void)?
     private let isEcho: (@Sendable (String) -> Bool)?
 
-    init(onOverheard: (@Sendable (String, Bool, String?) async -> Void)?, isEcho: (@Sendable (String) -> Bool)?) {
-        (self.onOverheard, self.isEcho) = (onOverheard, isEcho)
+    convenience init(_ configuration: RightyoAmbientPipeline.Configuration) {
+        self.init(onOverheard: configuration.onOverheard, isEcho: configuration.isEcho,
+                  scoped: configuration.heardRequests?.overheard)
     }
 
-    func observe(_ event: RightyoInputEvent) async {
-        guard let onOverheard else { return }
+    init(onOverheard: (@Sendable (String, Bool, String?) async -> Void)?, isEcho: (@Sendable (String) -> Bool)?,
+         scoped: (@Sendable (UUID, String, Bool, String?) async -> Void)? = nil) {
+        (self.onOverheard, self.isEcho) = (onOverheard, isEcho)
+        self.scoped = scoped
+    }
+
+    /// Discard any held copy too, so late attention cannot announce an echo already filtered from context.
+    func suppressEcho(_ turn: RightyoInputEvent.Turn) -> Bool {
+        guard isEcho?(turn.text) == true else { return false }
+        _ = take(turn.utteranceId)
+        return true
+    }
+
+    /// True for a suppressed echo, so a subsequent request cannot reveal it as context.
+    @discardableResult
+    func observe(_ event: RightyoInputEvent, id: UUID? = nil) async -> Bool {
+        guard onOverheard != nil || scoped != nil || isEcho != nil else { return false }
         switch event.type {
         case "session":
             if event.phase == "started" { state.withLock { $0.naming = Self.advertisesNames(event.speakerNames) } }
         case "transcript":
-            guard let turn = event.turn else { return }
-            state.withLock { state in
-                guard !state.held.contains(where: { $0.0 == turn.utteranceId }) else { return }
-                let owner = turn.role == "owner"
-                let name = state.naming && !owner ? Self.guestName(event.speakerName) : nil
-                state.held.append((turn.utteranceId, Held(text: turn.text, owner: owner, name: name)))
-                if state.held.count > Self.maxHeld { state.held.removeFirst(state.held.count - Self.maxHeld) }
-            }
+            remember(event)
         case "attention", "request":
             guard let utterance = event.utteranceId ?? event.turn?.utteranceId,
-                  let turn = take(utterance), event.type == "attention", event.requestId == nil,
-                  isEcho?(turn.text) != true else { return }
+                  let turn = take(utterance), event.type == "attention", event.requestId == nil else { return false }
+            if isEcho?(turn.text) == true { return true }
             let (owner, decidedOwner) = (turn.owner && event.decision?.role == "owner", event.decision?.role == "owner")
-            await onOverheard(turn.text, owner, owner || decidedOwner ? nil : turn.name)
+            let name = owner || decidedOwner ? nil : turn.name
+            await onOverheard?(turn.text, owner, name)
+            if let id { await scoped?(id, turn.text, owner, name) }
         default: break
+        }
+        return false
+    }
+
+    private func remember(_ event: RightyoInputEvent) {
+        guard let turn = event.turn else { return }
+        state.withLock { state in
+            guard !state.held.contains(where: { $0.0 == turn.utteranceId }) else { return }
+            let owner = turn.role == "owner"
+            let name = state.naming && !owner ? Self.guestName(event.speakerName) : nil
+            state.held.append((turn.utteranceId, Held(text: turn.text, owner: owner, name: name)))
+            if state.held.count > Self.maxHeld { state.held.removeFirst(state.held.count - Self.maxHeld) }
         }
     }
 

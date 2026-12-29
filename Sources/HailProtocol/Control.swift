@@ -152,6 +152,8 @@ public enum ControlPayload: Sendable, Equatable {
     /// request is typed, and only when it advertises `AmbientHeard.capability`. It grants no authority.
     /// `turn` (#923) is content-free and sent only with `HeardTurns.capability`; nil keeps the old wire shape.
     case ambientHeard(targetID: String, text: String, turn: UUID? = nil)
+    /// Host to capable terminal only. Context is display-only and never signals a new request (#1646).
+    case ambientFinal(targetID: String, final: AmbientFinal)
     /// Host to device (#398): a turn this connection's ambient stream heard but did not send to `targetID`, by the
     /// owner or by someone else, within the scope the device asked for with `overheardScope`. Sent only to the device
     /// that heard it, only when it advertises `AmbientOverheard.capability`. It grants no authority.
@@ -208,12 +210,14 @@ extension ControlPayload: Codable {
         case command, hello, targets, targetID = "target", nonce, code, message, events, from, text, speaker, scope
         case muted, name, state, route, update, session, priority, card, on, reason, expires, report, turn
         case reply, segment, latencyMs = "latency_ms"
+        case stream, position, utterance, kind
     }
 
     private enum Command: String, Codable {
         case hello, listTargets = "list_targets", targets, select, subscribe, unsubscribe, escape, ping, pong, error
         case diagnostic, stopPlayback = "stop_playback", ambientMovedHere = "ambient_moved_here"
         case ambientHeard = "ambient_heard", ambientOverheard = "ambient_overheard", overheardScope = "overheard_scope"
+        case ambientFinal = "ambient_final"
         case setReplyMute = "set_reply_mute", ownerVoice = "owner_voice", ambientInput = "ambient_input"
         case voiceStopped = "voice_stopped"
         case replyYield = "reply_yield", sessionUpdate = "session_update"
@@ -252,6 +256,7 @@ extension ControlPayload: Codable {
         case .replyYield: self = try Self.replyYield(from: decoder)
         case .ambientMovedHere: self = try Self.ambientMovedHere(from: decoder)
         case .ambientHeard: self = try Self.ambientHeard(from: decoder, turn: turn)
+        case .ambientFinal: self = try Self.ambientFinal(from: decoder)
         case .ambientOverheard: self = try Self.ambientOverheard(from: decoder)
         case .overheardScope: self = try Self.overheardScope(from: decoder)
         case .setReplyMute: self = try Self.setReplyMute(from: decoder)
@@ -458,6 +463,24 @@ extension ControlPayload: Codable {
         return .ambientHeard(targetID: target, text: text, turn: turn)
     }
 
+    private static func ambientFinal(from decoder: any Decoder) throws -> ControlPayload {
+        try requireOnly(["command", "target", "text", "stream", "position", "utterance", "kind"],
+                        "ambient_final", decoder)
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let target = try fields.decode(String.self, forKey: .targetID)
+        let final = try AmbientFinal(
+            text: fields.decode(String.self, forKey: .text), stream: fields.decode(UUID.self, forKey: .stream),
+            position: fields.decode(Int.self, forKey: .position),
+            utterance: fields.decode(UUID.self, forKey: .utterance),
+            kind: fields.decode(AmbientFinal.Kind.self, forKey: .kind)
+        )
+        guard final.valid(for: target) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                    debugDescription: "invalid ambient_final bounds"))
+        }
+        return .ambientFinal(targetID: target, final: final)
+    }
+
     /// #923: absent keeps legacy decoding; present must be a UUID on a heard-turn frame.
     /// #1120 also permits request_held.
     private static func heardTurn(from decoder: any Decoder) throws -> UUID? {
@@ -561,6 +584,8 @@ extension ControlPayload: Codable {
             try container.encode(Command.ambientHeard, forKey: .command)
             try container.encode(id, forKey: .targetID)
             try container.encode(text, forKey: .text)
+        case .ambientFinal(let target, let final):
+            try Self.encodeFinal(final, target: target, to: encoder)
         case .ambientOverheard(let id, let text, let speaker, let name):
             try container.encode(Command.ambientOverheard, forKey: .command)
             try container.encode(id, forKey: .targetID)
@@ -766,6 +791,54 @@ public enum DuckMode {
 /// a host never sends `ambient_heard` to a device without it, because an older device refuses an unknown command.
 public enum AmbientHeard {
     public static let capability = "ambient_heard"
+}
+
+/// A finalized turn in one ambient stream (#1646). IDs are random and local to the stream.
+/// The utterance matches the frame ID of an earlier scoped overheard notice, if any.
+/// Only a request's frame ID may correlate a later refusal.
+public struct AmbientFinal: Equatable, Sendable {
+    public static let capability = "ambient_final"
+    public static let maxTextBytes = 16_000
+    public static let positions = 1...1_000
+    public enum Kind: String, Codable, CaseIterable, Sendable {
+        case request, ownerContext = "owner_context", otherContext = "other_context"
+    }
+
+    public let text: String
+    public let stream: UUID
+    public let position: Int
+    public let utterance: UUID
+    public let kind: Kind
+
+    public init(text: String, stream: UUID, position: Int, utterance: UUID, kind: Kind) {
+        self.text = text
+        self.stream = stream
+        self.position = position
+        self.utterance = utterance
+        self.kind = kind
+    }
+
+    fileprivate func valid(for target: String) -> Bool {
+        Self.positions.contains(position) && (1...Self.maxTextBytes).contains(text.utf8.count)
+            && (1...PayloadLimits.maxTextBytes).contains(target.utf8.count)
+    }
+}
+
+extension ControlPayload {
+    private static func encodeFinal(_ final: AmbientFinal, target: String, to encoder: any Encoder) throws {
+        guard final.valid(for: target) else {
+            throw EncodingError.invalidValue(final.position, .init(codingPath: encoder.codingPath,
+                                                                   debugDescription: "invalid ambient_final bounds"))
+        }
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(Command.ambientFinal, forKey: .command)
+        try fields.encode(target, forKey: .targetID)
+        try fields.encode(final.text, forKey: .text)
+        try fields.encode(final.stream, forKey: .stream)
+        try fields.encode(final.position, forKey: .position)
+        try fields.encode(final.utterance, forKey: .utterance)
+        try fields.encode(final.kind, forKey: .kind)
+    }
 }
 
 /// #923: permits an optional content-free UUID `turn` on `ambient_heard` and `voice_route_refused` only.

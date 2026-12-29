@@ -304,6 +304,23 @@ public enum Schema {
         ])
     ]
 
+    private static let ambientFinalPayloadRule: JSONValue = .object([
+        "if": .object(["properties": .object(["command": .object(["const": .string("ambient_final")])])]),
+        "then": .object([
+            "required": .array(["target", "text", "stream", "position", "utterance", "kind"].map(JSONValue.string)),
+            "additionalProperties": .bool(false),
+            "properties": .object([
+                "command": .object([:]), "stream": helloUUID, "utterance": helloUUID,
+                "position": integer(AmbientFinal.positions),
+                "kind": .object(["enum": .array(AmbientFinal.Kind.allCases.map { .string($0.rawValue) })]),
+                "target": .object(["type": .string("string"), "minLength": .integer(1),
+                                   "maxLength": .integer(Int64(PayloadLimits.maxTextBytes))]),
+                "text": .object(["type": .string("string"), "minLength": .integer(1),
+                                 "maxLength": .integer(Int64(AmbientFinal.maxTextBytes))])
+            ])
+        ])
+    ])
+
     private static let control: JSONValue = .object([
         "type": .string("object"), "required": .array([.string("command")]),
         "properties": .object([
@@ -311,7 +328,8 @@ public enum Schema {
                 [
                     "hello", "list_targets", "targets", "select", "subscribe", "unsubscribe", "escape", "ping", "pong",
                     "error", "diagnostic", "stop_playback", "voice_stopped", "ambient_moved_here", "ambient_heard",
-                    "ambient_overheard", "overheard_scope", "set_reply_mute", "owner_voice", "ambient_input",
+                    "ambient_final", "ambient_overheard", "overheard_scope", "set_reply_mute", "owner_voice",
+                    "ambient_input",
                     "session_update", "session_update_cancel", "health", "health_report", "media_mode",
                     "duck_mode", "set_privacy", "reply_yield", "request_held", "held_decision", "held_resolution"
                 ]
@@ -380,6 +398,7 @@ public enum Schema {
             replyYieldPayloadRule,
             ambientMovedHerePayloadRule,
             ambientHeardPayloadRule,
+            ambientFinalPayloadRule,
             heardTurnPayloadRule,
             ambientOverheardPayloadRule,
             overheardScopePayloadRule,

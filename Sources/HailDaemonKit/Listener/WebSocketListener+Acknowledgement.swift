@@ -107,13 +107,14 @@ extension WebSocketListener {
     /// is told, within its own scope; the text is never logged. Returns whether the frame was queued.
     @discardableResult
     func showAmbientOverheard(
-        connection: UUID, target: String, text: String, owner: Bool, name: String? = nil
+        connection: UUID, target: String, text: String, owner: Bool, name: String? = nil, id: UUID = UUID()
     ) async -> Bool {
         guard !stopped, let peer = peers.values.first(where: { $0.session.connectionID == connection }),
-              let frame = await peer.session.overheardFrame(text, owner: owner, name: name, target: target) else {
+              var frame = await peer.session.overheardFrame(text, owner: owner, name: name, target: target) else {
             return false
         }
-        return await peer.post(frame)
+        frame.id = id
+        return await peer.postTranscript(frame, hold: replyHold)
     }
 }
 
@@ -129,7 +130,7 @@ extension WebSocketListener {
         }
         let records = heardTurns[connection] ?? HeardTurnRecords()
         heardTurns[connection] = records
-        return await peer.postAmbientHeard(text, target: target, request: request, records: records)
+        return await peer.postAmbientHeard(text, target: target, request: request, records: records, hold: replyHold)
     }
 
     func finishHeardRequest(_ request: UUID, connection: UUID) {
@@ -140,13 +141,14 @@ extension WebSocketListener {
 extension WebSocketPeer {
     /// Mint at the enqueue boundary, without suspension between minting, successful post and recording. A failed
     /// queue records nothing. The session's existing ambient-heard gate still applies, independently of heard_turns.
-    func postAmbientHeard(_ text: String, target: String, request: UUID, records: HeardTurnRecords) async -> Bool {
+    func postAmbientHeard(_ text: String, target: String, request: UUID, records: HeardTurnRecords,
+                          hold: PrivateReplyHold = PrivateReplyHold()) async -> Bool {
         guard var frame = await session.heardFrame(text, target: target) else { return false }
         let capable = await session.peerCapabilities.contains(HeardTurns.capability)
         guard isLive else { return false }
         let turn = capable ? UUID() : nil
         frame.payload = .control(.ambientHeard(targetID: target, text: text, turn: turn))
-        guard post(frame) else { return false }
+        guard postTranscript(frame, hold: hold) else { return false }
         if let turn { records.record(request, turn: turn) }
         return true
     }

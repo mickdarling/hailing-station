@@ -22,7 +22,8 @@ extension HostConnection {
                                AmbientOverheard.namesCapability, OwnerVoice.capability, MediaMode.capability,
                                RequestRefusals.capability, HeardTurns.capability, ReplySegments.capability,
                                DuckMode.capability, ModeSnapshot.capability,
-                               SessionUpdateCard.capability, SessionUpdateCard.audioCapability],
+                               SessionUpdateCard.capability, SessionUpdateCard.audioCapability]
+                    + Self.transcriptCapabilities,
                 // The device's class only (#366), so a host can say "moved to iPad"; never its name.
                 deviceName: deviceName, deviceKind: AmbientHandoff.localDeviceKind,
                 deviceID: TerminalInstallIdentity.current
@@ -45,6 +46,14 @@ extension HostConnection {
             guard isCurrent(token), wantsConnection else { throw CancellationError() }
         }
         return (version, info.capabilities)
+    }
+
+    private static var transcriptCapabilities: [String] {
+        #if os(macOS)
+        [AmbientFinal.capability]
+        #else
+        []
+        #endif
     }
 
     private func receiveModeSnapshot(on opened: any WebSocketTransport, version: Int, token: UInt64) async throws {
@@ -91,6 +100,8 @@ extension HostConnection {
             throw HostConnectionFailure.incompatibleVersion
         }
         switch frame.payload {
+        case .control(.ambientFinal) where Self.transcriptCapabilities.contains(AmbientFinal.capability):
+            await publishNotice(frame, streamID: nil)
         case .control(.stopPlayback), .control(.setReplyMute), .control(.ambientMovedHere), .control(.ambientHeard),
              .control(.ambientOverheard), .control(.ownerVoice), .control(.mediaMode), .control(.healthReport),
              .control(.duckMode):

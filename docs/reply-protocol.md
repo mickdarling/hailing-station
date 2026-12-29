@@ -339,6 +339,27 @@ payload's cap. Besides the optional `turn` below, the decoder and the schema ref
 no authority, and a host refuses it from a device. A device advertises `ambient_heard` (`AmbientHeard.capability`) in
 its `hello` when it can show the text, and a host never sends the command to a device that did not. The host never logs the text.
 
+### Ordered ambient finals on macOS (#1646)
+
+The Mac advertises `ambient_final` alongside `ambient_heard` and `heard_turns`. With all three capabilities,
+`haild` sends `ambient_final` in place of `ambient_heard` to the speaking connection while it selects the
+stream target. Older peers keep the original exchange and its 8 KiB limit. Both ends need the update
+to display turns that appear only in the delivered context.
+
+Each notice contains `command`, `target`, `text` (1 to 16,000 UTF-8 bytes), `stream` and `utterance` (random
+host UUIDs), `position` (1 through 1,000 in finalized transcript order) and `kind`. No producer identifiers,
+audio timestamps, formed summaries or prompt envelopes go on the wire.
+
+- `request` keeps the original acknowledgement and dispatch timing. The host uses the frame ID for
+  refusal correlation. Only a new request can open a reply address or signal request admission.
+- After a successful handoff, `owner_context` and `other_context` fill in previously unseen public finals
+  from the validated context. Both the transcript and decision must say owner for `owner_context`.
+  Unattributed turns remain visible as Unknown. Private, dictation-withheld and echo-suppressed turns
+  are excluded. Context carries no refusal correlation or playback authority.
+- If a scoped `ambient_overheard` frame already showed the same utterance, its frame ID matches
+  `utterance`. The Mac promotes that row to Heard, preserving its identity. Remarks that never reach a
+  request stay subject to the overheard setting. The existing 200-entry in-memory history limit applies.
+
 ### Optional heard-turn correlation (#923)
 
 The protocol accepts an optional `turn` UUID string on `ambient_heard` and on an `error` with code

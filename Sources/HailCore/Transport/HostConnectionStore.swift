@@ -562,12 +562,24 @@ extension HostConnectionStore {
 
 /// Ambient notices are not replies: neither joins the reply list.
 extension HostConnectionStore {
+    private func receiveFinal(_ final: AmbientFinal, targetID: String, event: HostReplyEvent) {
+        let endpoint = event.endpointID
+        guard !privacyBlocksCapture(endpoint) else { return }
+        let inserted = conversation.noteFinal(final, targetID: targetID, event: event)
+        guard inserted, final.kind == .request else { return }
+        conversation.address(final.text, endpointID: endpoint, targetID: targetID,
+                             targets: snapshots[endpoint]?.targets ?? [], scope: addressScope(endpoint))
+        segmentWiring?.ambientRequestAdmitted(from: endpoint)
+    }
+
     /// True when `event` was an ambient notice, now handled. A take-over notice (#366) goes to ambient listening; the
     /// user's own ambient request (#318) joins the chat as theirs, like a tap-to-talk send.
     func receiveAmbientNotice(_ event: HostReplyEvent) -> Bool {
         switch event.frame.payload {
         case .control(.ambientMovedHere(let from)):
             onAmbientMovedHere?(event.endpointID, from)
+        case .control(.ambientFinal(let targetID, let final)):
+            receiveFinal(final, targetID: targetID, event: event)
         case .control(.ambientHeard(let targetID, let text, let turn)):
             let entryID = conversation.noteSent(
                 text, endpointID: event.endpointID, targetID: targetID,
@@ -576,9 +588,8 @@ extension HostConnectionStore {
             conversation.recordHeardTurn(turn, for: entryID)
             segmentWiring?.ambientRequestAdmitted(from: event.endpointID)
         case .control(.ambientOverheard(let targetID, let text, let speaker, let name)):
-            conversation.noteOverheard(
-                text, owner: speaker == "owner", name: name, endpointID: event.endpointID, targetID: targetID
-            )
+            conversation.noteOverheard(text, owner: speaker == "owner", name: name, endpointID: event.endpointID,
+                                       targetID: targetID, frameID: event.frame.id)
         case .control(.healthReport(let report)):
             let generation = snapshots[event.endpointID]?.connectionGeneration
             health[event.endpointID] = HostHealthReading(report: report, connectionGeneration: generation)
