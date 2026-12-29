@@ -6,11 +6,12 @@ import Foundation
 protocol MacDictationSource {
     typealias Changed = @MainActor @Sendable () -> Void
     func processes() -> [AudioObjectID]
-    func matches(_ object: AudioObjectID) -> Bool
+    func matchingPID(_ object: AudioObjectID) -> pid_t?
     func runningInput(_ object: AudioObjectID) -> Bool
     func observe(_ object: AudioObjectID, _ key: AudioObjectPropertySelector,
                  _ changed: @escaping Changed) -> AnyObject?
-    func poll(every interval: DispatchTimeInterval, _ tick: @escaping Changed) -> @MainActor () -> Void
+    func poll(every interval: DispatchTimeInterval, leeway: DispatchTimeInterval,
+              _ tick: @escaping Changed) -> @MainActor () -> Void
 }
 
 @MainActor
@@ -30,9 +31,10 @@ struct CoreAudioDictationSource: MacDictationSource {
         Listener(object, key, changed)
     }
 
-    func poll(every interval: DispatchTimeInterval, _ tick: @escaping Changed) -> @MainActor () -> Void {
+    func poll(every interval: DispatchTimeInterval, leeway: DispatchTimeInterval,
+              _ tick: @escaping Changed) -> @MainActor () -> Void {
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(5))
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: leeway)
         timer.setEventHandler { MainActor.assumeIsolated { tick() } }
         timer.activate()
         return { timer.cancel() }
@@ -54,35 +56,50 @@ struct CoreAudioDictationSource: MacDictationSource {
         return status == noErr ? Array(objects.prefix(Int(size) / stride)) : []
     }
 
-    func matches(_ object: AudioObjectID) -> Bool {
+    func matchingPID(_ object: AudioObjectID) -> pid_t? {
         var address = Self.address(kAudioProcessPropertyBundleID)
         var bundle: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout.size(ofValue: bundle))
         guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &bundle) == noErr, let bundle else {
-            return false
+            return nil
         }
-        return tools.contains(bundle.takeRetainedValue() as String)
+        guard tools.contains(bundle.takeRetainedValue() as String) else { return nil }
+
+        address = Self.address(kAudioProcessPropertyPID)
+        var pid: pid_t = 0
+        size = UInt32(MemoryLayout.size(ofValue: pid))
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &pid) == noErr else { return nil }
+        return pid
     }
 
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         .init(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
     }
 
-    @MainActor private final class Listener {
-        let object: AudioObjectID
-        var property: AudioObjectPropertyAddress
-        let block: AudioObjectPropertyListenerBlock
+    @MainActor final class Listener {
+        typealias Operation = @MainActor (AudioObjectID, UnsafePointer<AudioObjectPropertyAddress>,
+                                          DispatchQueue?, @escaping AudioObjectPropertyListenerBlock) -> OSStatus
 
-        init?(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-              _ onChange: @escaping Changed) {
+        private let object: AudioObjectID
+        private var property: AudioObjectPropertyAddress
+        private let block: AudioObjectPropertyListenerBlock
+        private let remove: Operation
+        private var registered = false
+
+        init?(_ object: AudioObjectID, _ key: AudioObjectPropertySelector, _ changed: @escaping Changed,
+              add: Operation = AudioObjectAddPropertyListenerBlock,
+              remove: @escaping Operation = AudioObjectRemovePropertyListenerBlock) {
             self.object = object
-            property = CoreAudioDictationSource.address(selector)
-            block = { _, _ in MainActor.assumeIsolated { onChange() } }
-            guard AudioObjectAddPropertyListenerBlock(object, &property, .main, block) == noErr else { return nil }
+            self.remove = remove
+            property = CoreAudioDictationSource.address(key)
+            block = { _, _ in MainActor.assumeIsolated { changed() } }
+            guard add(object, &property, .main, block) == noErr else { return nil }
+            registered = true
         }
 
         isolated deinit {
-            AudioObjectRemovePropertyListenerBlock(object, &property, .main, block)
+            guard registered else { return }
+            _ = remove(object, &property, .main, block)
         }
     }
 }

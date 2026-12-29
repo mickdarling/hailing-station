@@ -24,8 +24,10 @@ final class FakeDictationSource {
     var list: Changed?
     var inputs: [AudioObjectID: Changed] = [:]
     var listUnavailable = false
+    var notifyOnInputRegistration = false
     var runningChanges: [AudioObjectID: Changed] = [:]
     var tick: Changed?
+    private(set) var pollLeeways: [DispatchTimeInterval] = []
     var registrations = 0
     var unavailable = Set<AudioObjectID>()
 
@@ -34,8 +36,10 @@ final class FakeDictationSource {
         objects[object].map { ($0.pid, $0.bundle) }
     }
     func running(_ object: AudioObjectID) -> Bool { objects[object]?.running == true }
-    func poll(every interval: DispatchTimeInterval, _ tick: @escaping Changed) -> @MainActor () -> Void {
+    func poll(every interval: DispatchTimeInterval, leeway: DispatchTimeInterval,
+              _ tick: @escaping Changed) -> @MainActor () -> Void {
         #expect(interval == .milliseconds(100) && self.tick == nil)
+        pollLeeways.append(leeway)
         self.tick = tick
         return { [weak self] in self?.tick = nil }
     }
@@ -55,6 +59,7 @@ final class FakeDictationSource {
         #expect(key == kAudioProcessPropertyIsRunningInput)
         registrations += 1
         inputs[object] = changed
+        if notifyOnInputRegistration { changed() }
         return Token { [weak self] in self?.inputs[object] = nil }
     }
     func set(_ active: Bool, object: AudioObjectID = 1) {

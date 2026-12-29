@@ -1,15 +1,9 @@
 #if os(macOS)
-import CoreAudio
 import Foundation
 import HailProtocol
 import Testing
 @testable import HailCore
 @testable import HailTestSupport
-
-extension FakeDictationSource: MacDictationSource {
-    func matches(_ object: AudioObjectID) -> Bool { objects[object]?.bundle == "test.dictation" }
-    func runningInput(_ object: AudioObjectID) -> Bool { running(object) }
-}
 
 @MainActor
 final class DictationFixture: ExternalDictationProbe {
@@ -74,6 +68,7 @@ struct ExternalDictationTests {
         for _ in 0..<4 { tick() }
         #expect(!recording && source.inputs.isEmpty)
         tick()
+        #expect(source.pollLeeways == [.milliseconds(20), .milliseconds(5)])
         #expect(recording && source.inputs[2] != nil && source.runningChanges[2] != nil)
         source.listUnavailable = false
         source.objects[2] = nil
