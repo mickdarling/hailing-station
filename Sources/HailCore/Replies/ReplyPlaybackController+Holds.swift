@@ -36,7 +36,7 @@ extension ReplyPlaybackController {
             replayOverride = nil
             holds.insert(reason)
             if holds.count == 1 { freezeFirstAudio() }
-            if !suppressed { pauseForCapture() }
+            if suppressed { status = holdStatus } else { pauseForCapture() }
             armHoldLimits()
         } else {
             releaseHold(reason, resuming: resuming)
@@ -48,7 +48,10 @@ extension ReplyPlaybackController {
         let suppressed = isCaptureSuppressed
         holds.remove(reason)
         if !resuming, activeKey != nil || hasQueuedPlayback { isPaused = true }
-        guard holds.isEmpty else { return }
+        guard holds.isEmpty else {
+            status = holdStatus
+            return
+        }
         replayOverride = nil
         thawFirstAudio()
         if suppressed { resumeAfterCapture() }
@@ -57,7 +60,7 @@ extension ReplyPlaybackController {
     /// Start budgeting only when there's something to delay. A long take before the first reply
     /// must still protect that reply. Expiry ignores the stuck level until a real falling edge.
     func armHoldLimits() {
-        guard !holds.isEmpty, !queue.isEmpty || !firstAudio.isEmpty else { return }
+        guard !holds.isEmpty, activeKey != nil || hasQueuedPlayback || !firstAudio.isEmpty else { return }
         for reason in holds where reason != .tapToTalk && holdState.limits[reason] == nil {
             guard !holdState.expired.contains(reason) else { continue }
             let id = UUID()

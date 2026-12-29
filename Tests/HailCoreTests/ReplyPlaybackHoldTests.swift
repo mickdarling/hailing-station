@@ -125,6 +125,51 @@ struct ReplyPlaybackHoldTests {
         #expect(rig.player.scheduled.last?.bytes.first == 3)
     }
 
+    @Test(arguments: [false, true])
+    func automaticHoldResumesArchivedReplayAt120Seconds(keepReservation: Bool) async throws {
+        let clock = IdleRig(), rig = PausedReplyRig(), reply = idleReply()
+        let playback = rig.controller
+        playback.idleNow = clock.controller.idleNow
+        playback.idleScheduler = clock.controller.idleScheduler
+        rig.ingest(reply, byte: 1)
+        try await rig.player.playNext()
+        playback.replayLatest()
+        try #require(playback.activeKey?.replyID == reply.id)
+        // Replay normally reserves the FIFO head. Its failsafe must also work with only the player active.
+        if !keepReservation { playback.queue.removeAll() }
+        playback.setHold(.externalDictation, active: true)
+        #expect(rig.player.paused && clock.liveDeadlineCount == 1)
+        clock.advance(by: .seconds(119))
+        #expect(rig.player.paused && rig.player.resumeCount == 0)
+        clock.advance(by: .seconds(1))
+        #expect(playback.holds.isEmpty && rig.player.resumeCount == 1)
+        try await rig.player.playNext()
+        #expect(playback.activeKey == nil && clock.liveDeadlineCount == 0)
+    }
+
+    @Test func archivedReplayDuringAmbientHoldArmsLimitWithoutBlockingReplay() {
+        let rig = IdleRig(), playback = rig.controller
+        playback.ingest(idleAudio(idleReply(), sequence: 0, final: true, byte: 1))
+        rig.player.completeReply()
+        playback.setHold(.ownerAmbientSpeech, active: true)
+        #expect(rig.liveDeadlineCount == 0)
+        playback.replayLatest()
+        #expect(playback.isReplyAudioOutputBusy && rig.liveDeadlineCount == 1)
+        rig.player.completeReply()
+        #expect(playback.isCaptureSuppressed)
+        rig.advance(by: .seconds(120))
+        #expect(playback.holds.isEmpty && rig.liveDeadlineCount == 0)
+    }
+
+    @Test func stackedTalkUpdatesStatusImmediately() {
+        let rig = IdleRig(), playback = rig.controller
+        playback.setHold(.ownerAmbientSpeech, active: true)
+        playback.beginCaptureSuppression()
+        #expect(playback.status == "Paused while listening")
+        playback.endCaptureSuppression()
+        #expect(playback.status == "Waiting for you to finish")
+    }
+
     @Test func stopRetiresHeldAudioAndTextEvenAfterTheTimerWakes() {
         let rig = IdleRig(), playback = rig.controller
         let stopped = idleReply(), pending = idleReply()

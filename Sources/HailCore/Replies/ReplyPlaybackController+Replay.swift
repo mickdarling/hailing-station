@@ -188,6 +188,7 @@ extension ReplyPlaybackController {
                 self?.playbackFinished(key, generation: generation)
             }
             noteReplay(audio)
+            armHoldLimits()
             setPresentationStatus(nil, for: key)
             isPaused = false
             syncIdleHold()
