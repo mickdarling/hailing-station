@@ -46,8 +46,8 @@ extension ReplyPlaybackController {
             }
         }
     }
-    /// Privacy already discarded the paused reply. Resuming its empty player during capture teardown
-    /// can fail and strand every subsequent reply. Let the next scheduled buffer prepare its own route.
+    /// An idle pause or a retired reply (including privacy teardown) has no buffer to resume.
+    /// Let the next scheduled buffer prepare its own route.
     func releaseRetiredPause() {
         guard isPaused, activeKey == nil else { return }
         isPaused = false
@@ -56,27 +56,40 @@ extension ReplyPlaybackController {
     }
 
     public func togglePause() {
+        if isPaused { return resumePlayback() }
+        if !isCaptureSuppressed, activeKey != nil { player.pause() }
+        isPaused = true
+        status = "Paused"
+        syncIdleHold()
+    }
+
+    /// Resume is global and idempotent, even if the row or playback owner changed before the tap.
+    public func resumePlayback() {
+        guard isPaused else { return }
         defer { syncIdleHold() }
         if isCaptureSuppressed {
-            isPaused.toggle()
-            status = isPaused ? "Paused" : "Paused while listening"
+            isPaused = false
+            status = "Paused while listening"
             return
         }
-        if isPaused {
-            if !prepareProactiveAudibility() { isPaused = false; drain(); return }
-            do {
-                try player.resume()
-                isPaused = false
-                status = playingStatus
-                drain()
-            } catch {
-                status = "Playback could not resume"
-            }
-        } else {
-            player.pause()
-            isPaused = true
-            status = "Paused"
+        guard let key = activeKey, prepareProactiveAudibility() else {
+            releaseRetiredPause()
+            return
         }
+        do {
+            try player.resume()
+            isPaused = false
+            status = playingStatus
+        } catch {
+            // A failed route must not hold later turns behind a buffer that can no longer play.
+            isPaused = false
+            failPlayback(for: key)
+            // Keep "Playback failed" visible in the conversation when an incomplete stream is lost.
+            if replayFailed(for: key.presentationID) {
+                setPresentationStatus("Playback could not resume", for: key)
+            }
+        }
+        drain()
     }
     public func toggleMute() {
         let canUnmute = !isMuted || prepareProactiveAudibility()

@@ -64,6 +64,7 @@ struct StationDisplayFixture: View {
                     .padding(.trailing, 12)
             }
         }, listening: { _, details in
+            if state == .held { StationPlaybackResumeBar(resume: {}) }
             let rail = state.rail(on: device)
             let capture = StationListeningCapture(listening: state.listeningPhase, talk: state.talkPhase)
             let style = capture.barStyle(engine: state.inputEngine, rail: rail, privacy: .status(state.privacy))
@@ -75,7 +76,7 @@ struct StationDisplayFixture: View {
                 .padding(.horizontal, 8)
                 .preference(key: StationRailDetailKey.self, value: rail.detail)
         }, pane: { _, _, _ in
-            StationConversationPane(hasThread: true, needsSetup: false, playbackHeld: state == .held,
+            StationConversationPane(hasThread: true, needsSetup: false,
                                     chat: document, fallback: { scrollControls }, tools: { EmptyView() },
                                     openDevices: {}, showsTools: false, showsRecovery: false, reviewRecovery: {})
         }, dock: { _, _, _ in

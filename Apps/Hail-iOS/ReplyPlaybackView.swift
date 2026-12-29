@@ -1,6 +1,41 @@
 import HailCore
 import SwiftUI
 
+/// Pinned above either Station layout, independent of the selected thread and its scroll position.
+struct StationPlaybackResumeBar: View {
+    let resume: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                Label("Playback paused", systemImage: "pause.circle.fill")
+                Text("Paused")
+                Image(systemName: "pause.circle.fill")
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Reply playback is paused")
+            .accessibilityIdentifier("station.playback-held")
+            Spacer(minLength: 0)
+            Button(action: resume) {
+                Label("Resume", systemImage: "play.fill")
+                    .fontWeight(.semibold)
+                    .padding(.horizontal, 12)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.tint)
+            .layoutPriority(1)
+            .accessibilityLabel("Resume reply playback")
+            .accessibilityIdentifier("station.playback-resume")
+        }
+        .font(.callout)
+        .padding(.leading, 16)
+        .padding(.trailing, 4)
+        .background(.regularMaterial)
+    }
+}
+
 struct ReplyPlaybackView: View {
     let reply: ReplyPresentation
     @Bindable var playback: ReplyPlaybackController
@@ -70,8 +105,10 @@ struct ReplyPlaybackView: View {
             playback.togglePause()
         } label: {
             Label(playback.isPaused ? "Resume" : "Pause", systemImage: playback.isPaused ? "play.fill" : "pause.fill")
-                .frame(maxWidth: .infinity)
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityIdentifier("station.reply.pause")
         Button {
             playback.replayLatest()
         } label: {

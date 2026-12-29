@@ -5,7 +5,6 @@ import SwiftUI
 struct StationConversationPane<Chat: View, Fallback: View, Tools: View>: View {
     let hasThread: Bool
     let needsSetup: Bool
-    let playbackHeld: Bool
     let chat: Chat
     @ViewBuilder let fallback: () -> Fallback
     @ViewBuilder let tools: () -> Tools
@@ -23,12 +22,6 @@ struct StationConversationPane<Chat: View, Fallback: View, Tools: View>: View {
                 onboarding
             } else {
                 fallback()
-            }
-            if playbackHeld {
-                Label("Reply playback is paused", systemImage: "pause.circle")
-                    .font(.callout).padding(10)
-                    .background(palette[.surface], in: .rect(cornerRadius: 8))
-                    .accessibilityIdentifier("station.playback-held")
             }
             if showsRecovery {
                 Button("Review recovery options", systemImage: "exclamationmark.triangle", action: reviewRecovery)

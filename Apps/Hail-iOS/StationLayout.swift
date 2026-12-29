@@ -20,15 +20,15 @@ struct StationFit {
 }
 
 extension RootView {
-    @ViewBuilder var stationPresentation: some View {
-        if StationRedesignLaunch.flags.isOn(.shell) { redesignedStation } else { classicStation }
-    }
     var content: some View {
         resetStationStateForUITestingIfRequested()
+        let stationPresentation = VStack(spacing: 0) {
+            if playback.isPaused { StationPlaybackResumeBar(resume: playback.resumePlayback) }
+            if StationRedesignLaunch.flags.isOn(.shell) { redesignedStation } else { classicStation }
+        }
         return stationPresentation
             .onAppear {
-                // Weak, and never cleared on disappear: a pushed tool screen hides this view while its heals still count,
-                // and a scene that goes without `onDisappear` leaves nothing alive here (#763 review).
+                // Keep the weak observer across tool pushes so the hidden Station still reports heals (#763).
                 CapturePlaybackSuppression.reportHeals(for: playback) { [weak diagnostics] in
                     Self.logHeal($0, to: diagnostics)
                 }
