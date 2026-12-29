@@ -154,6 +154,7 @@ public enum Schema {
             "bytes": bytesField(max: PayloadLimits.maxAudioBytes),
             "reply": .object(["$ref": .string("#/$defs/reply")]),
             "resume": .object(["const": .bool(true)]), // #373: only on a first segment (below)
+            "privacyExitOnly": .object(["const": .bool(true)]),
             "segmentEnd": .object(["type": .string("boolean"), "const": .bool(true)])
         ]),
         "allOf": .array([
@@ -161,6 +162,14 @@ public enum Schema {
                 "if": .object(["required": .array([.string("reply")])]),
                 "then": .object(["required": .array([.string("streamId"), .string("final")])])
             ]),
+            .object(["if": .object(["required": .array([.string("privacyExitOnly")])]), "then": .object([
+                "required": .array(["streamId", "final"].map(JSONValue.string)),
+                "not": .object(["required": .array([.string("reply")])]),
+                "properties": .object([
+                    "final": .object(["const": .bool(false)]),
+                    "sequence": .object(["minimum": .integer(1)])
+                ])
+            ])]),
             .object(["if": .object(["required": .array([.string("segmentEnd")])]), "then": .object([
                 "required": .array(["reply", "streamId", "final"].map(JSONValue.string)),
                 "properties": .object([

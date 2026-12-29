@@ -447,7 +447,11 @@ stopping device disconnects once the stop has reached the listener, so the rest 
 `stop_playback` is sent that command to cancel its player at once and drop queued reply audio
 ([reply-protocol.md](reply-protocol.md)). The `playback` token says what happened: `stopped` (the device was told),
 `cut` (frames refused only: an older device, or the send failed), `idle` (nothing mid-stream and no device stop),
-`no_connection`, or `none` when the scope did not ask. A reply whose audio had not started yet is not stopped.
+`no_connection`, or `none` when the scope did not ask.
+With playback alone and zero withdrawn or already-delivered IDs (#1644), the stop cuts queued and playing
+audio but keeps the recipient of an outstanding request. A later `haild reply --request` can still deliver
+that request's reply. A playback stop that includes `pending_request` or lists withdrawn IDs still cancels
+earlier request recipients on the connection. Device stops and privacy holds keep their existing rules.
 `engagement` changes nothing because the host has no engaged state beyond ambient listening; RightyO applies the
 cool-down itself. The CLI prints no receipt for a `dismiss`.
 An `attention` with `label: attend` and no `request_id` is admitted on any session and records nothing, so no
@@ -914,6 +918,15 @@ With ambient listening on, `haild` advertises `set_privacy` (`docs/reply-protoco
 - **Only a change.** Except for the snapshot-capable owner-off above, a switch to the state already held does nothing: nothing is logged, written, played or sent back. A switch applies only to the privacy arming it read, matched under the lock that changes privacy, so if the owner's voice changed it first, the switch does nothing more.
 - **Answered only by the notice.** No reply frame; the app shows privacy only once the `duck_mode` notice says so.
 - **Logs:** state tokens only: `ambient_duck on=… reason=device reported=…` and `ambient_duck_confirmed on=… reason=device … confirm=…`.
+
+**Mac voice exit (#1644).** Station stops ordinary capture immediately on entry (#1615). If the Mac was
+already streaming to its loopback host and the host advertised `privacy_exit_audio`, a live device or voice
+On notice enables a separate input for local exit recognition. It skips activity scoring and sends only
+marked continuations of that stream. The host drops the audio until the child proves privacy (#735 S-8).
+Only the ducked recognizer may use it in memory. Nothing is saved or sent to an agent. The input stops on
+Off, owner stop, lost destination or connection. A startup snapshot, a remote host or an older host cannot
+open it. Normal listening still requires confirmed Off. The 30-second idle timeout still ends a silent
+transport. The regression tests use synthetic buffers and a fake child, with no physical microphone proof.
 
 **The switch on the station card.** On a host that advertises `set_privacy`, the switch appears while listening and stays available to leave confirmed privacy after listening stops. It follows the host's `duck_mode` notice on this connection (`station.privacy-switch`, with `station.privacy-status` and `station.privacy-pending`).
 

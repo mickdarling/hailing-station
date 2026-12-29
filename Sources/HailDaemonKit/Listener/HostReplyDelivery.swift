@@ -33,7 +33,7 @@ enum ReplyConnectionStopGate {
             return state.position
         }
     }
-    /// A transport barrier; mute orders playback without accepting a request cutoff.
+    /// Mute and playback-only dismissals order playback without accepting a request cutoff.
     static func captureControl(_ connection: UUID, cancellingRequests: Bool = true) -> Control {
         state.withLock { state in
             let control = Control(connection: connection, cutoff: cancellingRequests ? state.position : nil)
@@ -143,7 +143,7 @@ final class ReplyAudioQueue: Sendable {
         let id = UUID()
         let connection: UUID
         let position: UInt64
-        let requestCutoff: UInt64
+        let requestCutoff: UInt64?
         let control: ReplyConnectionStopGate.Control?
         var targets: Set<String>
         var associationsCaptured = false
@@ -220,17 +220,29 @@ final class ReplyAudioQueue: Sendable {
                                          releaseKey: state.jobs.last?.releaseKey)
         }
     }
+    /// Playback alone cannot cancel an outstanding request (#1644). Preserve the cutoff for an
+    /// explicit pending_request stop or withdrawal, including one already dispatched.
+    func captureDismissal(_ receipt: RightyoDismissReceipt, connection: UUID) -> Stop? {
+        guard receipt.stopsPlayback else { return nil }
+        let cancel = receipt.scope.contains("pending_request")
+            || receipt.withdrawn > 0 || receipt.alreadyDelivered > 0
+        return captureStop(connection, orderingControl: true, cancellingRequests: cancel)
+    }
+
     /// Acceptance and the cutoff share the final-enqueue lock. A vanished connection accepts nothing.
-    @discardableResult func captureStop(_ connection: UUID, orderingControl: Bool = false) -> Stop? {
+    @discardableResult func captureStop(
+        _ connection: UUID, orderingControl: Bool = false, cancellingRequests: Bool = true
+    ) -> Stop? {
         let stop = state.withLock { state -> Stop? in
             guard state.connections.contains(connection) else { return nil }
             let selection = state.selections[connection]
             let destinations = Self.destinationTargets(connection, in: state)
             let targets = Set(selection?.target.map { [$0] } ?? []).union(destinations)
-            let control = orderingControl ? ReplyConnectionStopGate.captureControl(connection) : nil
+            let control = orderingControl
+                ? ReplyConnectionStopGate.captureControl(connection, cancellingRequests: cancellingRequests) : nil
+            let cutoff = cancellingRequests ? (control?.cutoff ?? ReplyConnectionStopGate.accept(connection)) : nil
             let stop = Stop(connection: connection, position: state.position,
-                            requestCutoff: control?.cutoff ?? ReplyConnectionStopGate.accept(connection),
-                            control: control, targets: targets,
+                            requestCutoff: cutoff, control: control, targets: targets,
                             beforeSnapshot: ReplyAudioEnqueueTesting.beforeStopSnapshot)
             state.pending[stop.id] = stop
             Self.mark(connection, targets: destinations, through: stop.position, in: &state)
@@ -1275,7 +1287,11 @@ extension HostSession {
         let targets = queuedAudioStopTargets(queue, stop: stop)
         // Mute retires in-flight playback only. Its control barrier prevents any newer flight until the stop.
         var laterReplies: Set<UUID> = []
-        if !preservingRequests {
+        if let stop, stop.requestCutoff == nil {
+            // Playback only (#1644). Keep the normal stopped-reply ledger and queued audio marks,
+            // but a recipient still waiting for its first audio has nothing playing to cancel.
+            laterReplies = queue?.repliesIssued(after: stop) ?? []
+        } else if !preservingRequests {
             // Acceptance precedes this actor hop. Preserve later requests, even without tickets/descriptors.
             let cutoff = stop?.requestCutoff ?? requestCutoff ?? ReplyConnectionStopGate.accept(connectionID)
             let laterRequests = replyRequests.values.filter { $0.admissionPosition > cutoff }

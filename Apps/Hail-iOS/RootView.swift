@@ -185,7 +185,7 @@ extension AmbientDestinationOwner {
     }
 
     func reconcileAmbientDestination() async {
-        guard let controller = connections.ambientController, controller.isOn else { return }
+        guard let controller = connections.ambientController, controller.canStopListening else { return }
         if controller.reconnect.isPending {
             // A transport gap alone preserves capture. An owner change must veto the pending restore
             // and retain the destination-loss cause and visible stop reason.
@@ -194,7 +194,7 @@ extension AmbientDestinationOwner {
             await controller.ownerChangedDestination()
             return
         }
-        guard controller.binding != ambientDestinationBinding else { return }
+        guard controller.captureBinding != ambientDestinationBinding else { return }
         await controller.destinationLost()
     }
 }

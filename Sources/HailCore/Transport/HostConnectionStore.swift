@@ -42,6 +42,7 @@ public final class HostConnectionStore {
     /// Retained through card disappearance; recovery is inert until the app attaches its controller (#904).
     public var ambientController: AmbientListeningController? {
         didSet {
+            if oldValue !== ambientController { oldValue?.privacyExit.stop() }
             ambientController?.reconnect.controller = ambientController
             ambientController?.reconnect.store = self
         }
@@ -405,6 +406,7 @@ extension HostConnectionStore {
     }
     /// Every selection change, endpoint change or removal invalidates outstanding bindings for the host.
     private func forgetSelection(_ id: HostEndpoint.Identifier, stop: AmbientListeningState.StopReason) {
+        ambientController?.privacyExit.stop(on: id)
         ambientController?.attributeSelectionLoss(host: id, serial: selectionSerials[id, default: 0], stop: stop)
         invalidateTalkSelection(host: id)
         selectionSerials[id, default: 0] &+= 1
@@ -434,6 +436,7 @@ extension HostConnectionStore {
         let old = snapshots[snapshot.id]
         let generationChanged = old?.connectionGeneration != snapshot.connectionGeneration
         if snapshot.state != .ready || generationChanged {
+            ambientController?.privacyExit.stop(on: snapshot.id)
             revokeProactiveSpeech(snapshot.id)
         }
         retireUnavailableProactiveTargets(snapshot)
@@ -596,6 +599,8 @@ extension HostConnectionStore {
         case .control(.error(let code, let message, let turn)) where code.isRequestRefusal:
             receiveRequestRefusal(code, message: message, turn: turn, from: event.endpointID)
         case .control(.error(let code, let message, _)) where message.hasPrefix("ambient"):
+            ambientController?.privacyExit.refused(on: event.endpointID, generation: HostNoticeOrigin.generation,
+                                                    stream: HostNoticeOrigin.streamID)
             ambientController?.receiveAmbientRefusal(
                 HostConnectionFailure.remote("\(code.rawValue): \(message)"), host: event.endpointID,
                 generation: HostNoticeOrigin.generation, streamID: HostNoticeOrigin.streamID,
@@ -777,7 +782,7 @@ extension HostConnectionStore {
                 holdDevicePlayback(host)
             }
             if status.isOn() { localPrivacyStops.remove(host) }
-            ambientController?.holdForPrivacy(host: host)
+            ambientController?.holdForPrivacy(host: host, allowExit: !fromSnapshot && status.reason == "voice")
         } else if !localPrivacyStops.contains(host) {
             privacyHolds.remove(host)
             releaseSnapshotPlayback(host)
@@ -793,6 +798,9 @@ extension HostConnectionStore {
 
     private func receiveDuckMode(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
         updatePrivacyHold(status, fromSnapshot: fromSnapshot, host: host)
+        if !fromSnapshot {
+            ambientController?.privacyExit.receive(status, host: host, store: self, connection: connections[host])
+        }
         // A host's connect state cannot create local restore intent or confirm a privacy request.
         if fromSnapshot {
             snapshotPrivacyHosts.insert(host)
@@ -945,6 +953,7 @@ extension HostConnectionStore {
     /// A host keeps media mode, privacy and a switch's request per connection: forgotten together when it stops being
     /// ready or the host is removed, so nothing confirmed outlives the connection it was confirmed on.
     func forgetModes(_ id: HostEndpoint.Identifier) {
+        ambientController?.privacyExit.stop(on: id)
         deferredPlaybackOff.remove(id)
         pendingPrivacyStop.remove(id)
         ownerAtPrivacy[id] = nil
@@ -1050,7 +1059,8 @@ extension HostConnectionStore {
                               now: Date = Date()) -> PrivacySwitchStatus {
         let local = privacyLocal[id]
         let duck = snapshotPrivacyAwaitingNotice.contains(id) ? nil : duckMode[id]
-        let stopped = local?.listeningStopped == true || localCaptureStopped(id)
+        let stopped = local?.listeningStopped == true
+            || (localCaptureStopped(id) && ambientController?.privacyExit.listening(on: id) != true)
         return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duck, requested: local?.request,
                                    listeningStopped: !listening && stopped, now: now)
     }
@@ -1082,7 +1092,9 @@ extension HostConnectionStore {
             discardDrainingAudio(on: id)
             privacyHolds.insert(id)
             holdDevicePlayback(id)
-            ambientController?.holdForPrivacy(host: id)
+            ambientController?.holdForPrivacy(host: id, allowExit: true)
+        } else {
+            ambientController?.privacyExit.stop(on: id)
         }
         // A healthy switch request becomes pre-drop state only when THIS host confirms it. It is not a veto
         // yet; drop() blocks an unsettled request. Gap taps and failed sends latch until an owner start.
@@ -1096,7 +1108,10 @@ extension HostConnectionStore {
             try await sendPrivacy(on: on, host: id)
         } catch {
             ambientController?.reconnect.veto(.privacy, host: id, stop: .legacy(.privacySendFailed))
-            if privacyLocal[id]?.request == request { privacyLocal[id]?.request = nil }
+            if privacyLocal[id]?.request == request {
+                ambientController?.privacyExit.stop(on: id)
+                privacyLocal[id]?.request = nil
+            }
             throw error
         }
     }
@@ -1368,6 +1383,12 @@ public final class AmbientListeningController {
     /// Live owner intent, including a pending start or interruption. Never inferred from the saved switch.
     public var isOn: Bool { listeningState.intent != nil }
     fileprivate let preference: AmbientListeningPreference?
+    let privacyExit = AmbientPrivacyExit()
+    @ObservationIgnored private var sentStream: UUID?
+    /// Destination ownership and the user's Stop action include an armed or active exit recognizer.
+    public var captureBinding: AmbientAudioBinding? { binding ?? privacyExit.binding }
+    public var canStopListening: Bool { isOn || privacyExit.binding != nil }
+    public var isListeningForPrivacyExit: Bool { privacyExit.isListening }
     public var ambientEnabled: Bool { preference?.enabled ?? isOn }
     @ObservationIgnored private var automaticStart = false
     private let listeningOwner = AmbientListeningOwner()
@@ -1471,6 +1492,8 @@ public final class AmbientListeningController {
     }
 
     private func beginListening(for binding: AmbientAudioBinding, automatic: Bool) async {
+        privacyExit.stop()
+        sentStream = nil
         automaticStart = automatic
         reconnect.ownerStarted()
         let current = UUID()
@@ -1775,6 +1798,7 @@ extension AmbientListeningController {
     /// with. A running stream survives the background (#282). A microphone pause also survives a new socket
     /// generation for the same host, target and owner selection; a changed or lost destination ends it.
     public func update(binding current: AmbientAudioBinding?, scene: AmbientScene) async {
+        privacyExit.reconcile(current)
         let previous = self.scene
         self.scene = scene
         guard isOn else {
@@ -1879,6 +1903,7 @@ extension AmbientListeningController {
     /// The card went away because the connection or destination did, not because the user turned listening off:
     /// it is reported like any other unexpected stop (#287).
     public func destinationLost() async {
+        privacyExit.stop()
         guard !reconnect.isPending else { return }
         // The root reports loss without passing its new binding. An invalidated original or replacement
         // has its own loss reason even when another host previously confirmed a selection.
@@ -1962,8 +1987,12 @@ extension AmbientListeningController {
         stopImmediately(reason, stop: .policyDenied)
     }
 
-    fileprivate func holdForPrivacy(host: HostEndpoint.Identifier) {
-        guard preference != nil, binding?.hostID == host, isOn else { return }
+    fileprivate func holdForPrivacy(host: HostEndpoint.Identifier, allowExit: Bool = false) {
+        guard preference != nil, let binding, binding.hostID == host, isOn else { return }
+        if allowExit, isListening, pausedReason == nil, !reconnect.isPending, sendFailure == nil,
+           let sentStream, streamer?.streamID == sentStream, let store = reconnect.store {
+            privacyExit.arm(binding, stream: sentStream, store: store)
+        }
         stopImmediately(.privacy, stop: .privacyStop)
     }
 
@@ -2187,6 +2216,7 @@ extension AmbientListeningController {
     }
 
     private func stopListening(reason stop: StopReason) async {
+        privacyExit.stop()
         reconnect.block(.ownerStop, stop: stop)
         await end(session, reason: nil, cause: "user", stop: stop)
     }
@@ -2246,6 +2276,7 @@ extension AmbientListeningController {
     private func transportSent(_ audio: AudioPayload, binding: AmbientAudioBinding) {
         if AmbientSendAdmission.isCurrent, sendFailure == nil, isOn, self.binding == binding,
            streamer?.streamID == audio.streamID {
+            sentStream = audio.streamID
             reconnect.sent(audio)
         }
     }

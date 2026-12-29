@@ -116,14 +116,15 @@ extension PrivacySettingsOwner {
 
     func privacySettingsState(now: Date = Date()) -> PrivacySettingsState {
         let host = selectedHostID.flatMap { connections.snapshots[$0] }
-        let listening = connections.ambientController?.binding?.hostID == host?.id
-            && connections.ambientController?.isListening == true
+        let controller = connections.ambientController
+        let listening = controller?.captureBinding?.hostID == host?.id
+            && (controller?.isListening == true || controller?.isListeningForPrivacyExit == true)
         let privacy = host.map { connections.privacySwitch($0.id, listening: listening, now: now) }
             ?? PrivacySwitchStatus(ready: false, duck: nil, requested: nil, now: now)
         return PrivacySettingsState(
             host: host, privacy: privacy, isListeningToHost: listening,
             unavailableReason: privacyUnavailableReason(host: host, listening: listening, now: now),
-            canStopListening: connections.ambientController?.isOn == true,
+            canStopListening: controller?.canStopListening == true,
             showOverheard: settingsShowOverheard, whoseOverheard: settingsWhoseOverheard,
             requestedScope: connections.overheardScope, failure: privacySettingsRequest.failure,
             overheardFailure: privacySettingsRequest.overheardFailure)
@@ -155,7 +156,7 @@ extension PrivacySettingsOwner {
             connections.setOverheardScope(settingsShowOverheard ? whose : "off")
             privacySettingsRequest.overheardFailure = nil
         case .stopListening:
-            if let controller = connections.ambientController, controller.isOn {
+            if let controller = connections.ambientController, controller.canStopListening {
                 Task { await controller.turnOff() }
             }
         }

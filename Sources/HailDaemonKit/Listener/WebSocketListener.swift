@@ -739,7 +739,7 @@ import Synchronization
 /// and an in-flight dispatch finishes typing before its run returns. Any failure (a refused start, a run that
 /// throws, a child that ends while its stream is open) ends the stream at the gate and sends the peer an
 /// `ambient`-prefixed error. Audio and transcripts are never logged.
-public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring {
+public final class AmbientRightyoRouter: PrivacyExitAudioSink, AmbientListenerWiring {
     public struct Configuration: Sendable {
         public var executable: URL
         public var config: URL
@@ -1028,12 +1028,16 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
         }
     }
 
+    public func ambientAudio(_ event: AmbientAudioEvent) { admitAudio(event, privacyExitOnly: false) }
+
+    func privacyExitAudio(_ event: AmbientAudioEvent) { admitAudio(event, privacyExitOnly: true) }
+
     /// Called in order from the gate's actor; only spawns, enqueues or signals, never awaits. A start that finds
     /// every child slot taken goes to the worker, which forces the oldest retired child out first (#366); until it
     /// is done, every later event queues behind it. A rare late start after a closed mark is pruned can re-add
     /// `latest` (and a child-admitted target). The gate's bounded ended-connection ring is the real backstop;
     /// the gate never starts streams for torn-down peers while their ids remain in that ring.
-    public func ambientAudio(_ event: AmbientAudioEvent) {
+    private func admitAudio(_ event: AmbientAudioEvent, privacyExitOnly: Bool) {
         let inline = state.withLock { state -> AdmittedAudio? in
             if case .started(let stream, let connection, _) = event {
                 state.latest[connection] = stream
@@ -1052,6 +1056,9 @@ public final class AmbientRightyoRouter: AmbientAudioSink, AmbientListenerWiring
             // Stamp input before the bounded reload/start queue. It may drain after dictation stops.
             let admission = AudioAdmission(startID: state.newestStartID, privacy: state.privateAdmission(event),
                                            dictating: configuration.dictation?.active == true)
+            // Off can win before this segment arrives. After admission, sendPrivate checks the same
+            // period again at handoff, and the pipeline requires the child's #735 proof.
+            if privacyExitOnly && admission.privacy == nil { return nil }
             let admitted = (event: event, admission: admission)
             // Shutting down: nothing more is queued (starts are refused inline as stopping).
             if state.shuttingDown { return admitted }
@@ -1929,11 +1936,11 @@ extension AmbientRightyoRouter {
                 self?.emit("ambient_dismissed", detail: Self.describe(receipt, playback: "none"))
                 return
             }
-            let position = listener?.replyAudioQueue.captureStop(connection, orderingControl: true)
+            let position = listener?.replyAudioQueue.captureDismissal(receipt, connection: connection)
             Task { [weak self] in
-                let playback = await listener?.stopReplyPlayback(
-                    connection: connection, markQueuedAudio: true, queueStop: position
-                ) ?? "no_connection"
+                let playback = if let position, let listener {
+                    await listener.stopReplyPlayback(connection: connection, markQueuedAudio: true, queueStop: position)
+                } else { "no_connection" }
                 self?.emit("ambient_dismissed", detail: Self.describe(receipt, playback: playback))
                 await self?.confirmStop(receipt, playback: playback, on: connection, target: target, listener: listener)
             }

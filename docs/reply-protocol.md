@@ -313,6 +313,12 @@ The wire carries two things for this, and each names a device only by its class 
 - After the 30-second idle timeout, a continuation of that stream from its original connection gets
   `not_allowed` with `ambient stopped: stream idle` while the gate remembers the ended ID. Sequence
   zero cannot reopen an ended stream. Both hints use the existing transient refusal vocabulary.
+- A host with the RightyO privacy gate advertises `privacy_exit_audio` to a Mac advertising `duck_mode`
+  (#1644). Only a Mac connected over loopback uses it, after a live privacy On notice. The optional
+  `privacyExitOnly` audio field accepts only `true` on a non-final ambient continuation with a
+  `streamId`, positive sequence and no reply, resume or segment boundary. The gate applies normal stream
+  and rate checks. Marked audio can only reach the private recognizer. A chunk arriving after Off is
+  discarded even if it was already on the socket when the owner spoke the exit phrase.
 
 ### The host's launch (#735 S-7a0)
 
