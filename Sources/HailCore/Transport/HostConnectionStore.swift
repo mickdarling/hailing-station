@@ -832,7 +832,9 @@ extension HostConnectionStore {
                 reportedDuckMode[host] = DuckModeStatus(on: true, reason: status.reason)
                 markSnapshotPrivacyUnconfirmed(host: host)
             }
-            if privacyLocal[host]?.request?.on == false { privacyLocal[host]?.request = nil }
+            guard privacyLocal[host]?.request?.on == false else { return }
+            privacyLocal[host]?.heldElsewhere = true
+            privacyLocal[host]?.request = nil
             return
         }
         if status.on {
@@ -1079,7 +1081,8 @@ extension HostConnectionStore {
         let stopped = local?.listeningStopped == true
             || (localCaptureStopped(id) && ambientController?.privacyExit.listening(on: id) != true)
         return PrivacySwitchStatus(ready: snapshots[id]?.state == .ready, duck: duck, requested: local?.request,
-                                   listeningStopped: !listening && stopped, now: now)
+                                   listeningStopped: !listening && stopped,
+                                   heldElsewhere: local?.heldElsewhere == true, now: now)
     }
 
     public func privacyBlocksCapture(_ id: HostEndpoint.Identifier) -> Bool {

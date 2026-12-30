@@ -1,6 +1,30 @@
 import HailCore
 import SwiftUI
 
+/// An unconfirmed switch reads Off. After a refused Off, flipping that toggle would pre-arm this device.
+struct PrivacySwitchControl<Title: View>: View {
+    let status: PrivacySwitchStatus
+    let request: @MainActor (Bool) -> Void
+    @ViewBuilder let title: () -> Title
+
+    var body: some View {
+        if status.heldElsewhere {
+            Button("Retry Privacy Off") { request(false) }
+                .disabled(status.pending)
+                .accessibilityHint(status.detail)
+        } else {
+            Toggle(isOn: Binding(get: { status.isPrivate }, set: { on in
+                guard !status.pending, status.nextRequestOn == on else { return }
+                request(on)
+            }), label: title)
+            .disabled(status.pending)
+            .accessibilityLabel("Privacy")
+            .accessibilityValue(status.title)
+            .accessibilityHint("Shows private only after the Mac confirms.")
+        }
+    }
+}
+
 enum PrivacySettingsIntent: Equatable {
     case privacy(Bool, host: HostEndpoint.Identifier, generation: UUID)
     case showOverheard(Bool)
@@ -42,7 +66,7 @@ struct PrivacySettingsState {
         return rows
     }
     var privacyDetail: String {
-        guard !isListeningToHost else { return privacy.detail }
+        guard !isListeningToHost, !privacy.heldElsewhere else { return privacy.detail }
         switch privacy.shown {
         case .confirmedPrivate:
             return "The Mac confirmed privacy on. Ambient audio is not currently streaming to this Mac."
@@ -120,16 +144,13 @@ struct PrivacySettingsView: View {
     }
 
     private var privacyControl: some View {
-        Toggle(isOn: Binding(get: { state.privacy.isPrivate }, set: { on in
+        PrivacySwitchControl(status: state.privacy, request: { on in
             guard let host = state.host else { return }
             send(.privacy(on, host: host.id, generation: host.connectionGeneration))
-        })) {
+        }, title: {
             Text(state.privacy.title).fixedSize(horizontal: false, vertical: true)
-        }
+        })
         .disabled(!state.canRequestPrivacy)
-        .accessibilityLabel("Privacy")
-        .accessibilityValue(state.privacy.title)
-        .accessibilityHint("Shows private only after the Mac confirms.")
         .accessibilityIdentifier("settings.privacy.switch")
     }
 

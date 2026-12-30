@@ -169,7 +169,7 @@ extension PrivacySettingsOwner {
         privacySettingsRequest.id = request
         let name = connections.snapshots[host]?.endpoint.name ?? "the previously selected Mac"
         guard current.host?.id == host, current.host?.connectionGeneration == generation,
-              current.canRequestPrivacy else {
+              current.canRequestPrivacy, current.privacy.nextRequestOn == on else {
             if privacySettingsRequest.id == request {
                 privacySettingsRequest.failure = "Privacy request for \(name) was not sent. Review its current state."
             }
