@@ -295,12 +295,9 @@ struct AmbientListeningCardContent: View {
                 .accessibilityHint("Sends silence while a reply plays, instead of relying on echo cancellation")
                 .accessibilityIdentifier("station.ambient-mask-toggle")
             #if os(macOS)
-            Toggle("Pause ambient listening during Superwhisper input", isOn: $pauseForSuperwhisper)
+            Toggle("Pause listening and replies during Superwhisper input", isOn: $pauseForSuperwhisper)
                 .font(.subheadline)
                 .accessibilityIdentifier("station.ambient.superwhisper")
-                .onChange(of: pauseForSuperwhisper, initial: true) { _, enabled in
-                    echoGuard.dictation.setEnabled(enabled)
-                }
             #endif
             OverheardSettingsView(connections: connections)
             if let status = controller.reconnect.status {
@@ -755,6 +752,7 @@ struct MacSessionComposer: View {
     let destination: Destination?
     let store: HostConnectionStore
     let dictation: ExternalDictationMonitor
+    @AppStorage("ambient.pauseForSuperwhisper") private var pauseForSuperwhisper = true
     @State private var draft = MacSessionDraft()
 
     private var binding: TalkDestinationBinding? {
@@ -781,7 +779,7 @@ struct MacSessionComposer: View {
                 .accessibilityIdentifier("station.message.target")
                 .disabled(target == nil)
                 Spacer()
-                if store.ambientStreaming, dictation.isPaused {
+                if dictation.isPaused {
                     Label("Paused for dictation", systemImage: "pause.circle.fill")
                 }
                 if let host = destination?.hostID, store.privacySwitch(host).isPrivate {
@@ -808,6 +806,9 @@ struct MacSessionComposer: View {
         }
         .padding(.horizontal, 14).padding(.bottom, 8)
         .background(.bar)
+        .onChange(of: pauseForSuperwhisper, initial: true) { _, enabled in
+            dictation.setEnabled(enabled)
+        }
     }
 }
 

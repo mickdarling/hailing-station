@@ -49,7 +49,16 @@ public final class ReplyPlaybackController {
     public internal(set) var isMuted = false {
         didSet { pendingMuteAfter = nil; cancelMutedFirstAudio() }
     }
-    public internal(set) var isCaptureSuppressed = false
+    @ObservationIgnored let holdState = ReplyHoldState()
+    var holds: Set<ReplyPlaybackHold> = []
+    // A deliberate Replay can take its own turn during an automatic hold. It never releases
+    // the FIFO behind it, and a new capture edge (especially Talk) pauses it normally.
+    var replayOverride: ReplyStreamKey?
+    public var isCaptureSuppressed: Bool {
+        guard !holds.isEmpty else { return false }
+        guard let replayOverride else { return true }
+        return (activeKey ?? queue.first) != replayOverride
+    }
     public internal(set) var status = "No replies yet"
     let player: any ReplyAudioPlaying
     private let pcmPlayer: PCM16AudioPlayer?
@@ -76,6 +85,7 @@ public final class ReplyPlaybackController {
                 watchHeadIfChanged()
             }
             if oldValue != activeKey {
+                if activeKey != replayOverride { replayOverride = nil }
                 if activeKey != stopMuteWindow?.key { stopMuteWindow = nil }
                 clearSegmentBoundary()
             }
@@ -135,6 +145,7 @@ public final class ReplyPlaybackController {
         presentation(for: activeKey ?? queue.first) ?? latest
     }
     public func ingest(_ event: HostReplyEvent) {
+        checkSpeechOnset()
         if case .audio = event.frame.payload { noteEndpointAudio(event.endpointID) }
         if case .control(let control) = event.frame.payload { return handlePlaybackControl(control, event) }
         guard remember(event.frame.id), let descriptor = descriptor(in: event.frame),
@@ -197,13 +208,15 @@ extension ReplyPlaybackController {
     }
     func drain(afterStop: Bool = false) {
         let ready = prepareDrain()
+        checkSpeechOnset()
+        armHoldLimits()
         if afterStop, let key = queue.first, !key.isAnnouncement, !isMuted {
             // Promotion starts the window even when the head is waiting for frame zero.
             stopMuteWindow = (key, idleNow() + .milliseconds(100))
         }
         guard ready else { return }
         guard !isCaptureSuppressed, !isPaused else {
-            status = isCaptureSuppressed ? "Paused while listening" : "Paused"
+            status = isCaptureSuppressed ? holdStatus : "Paused"
             return
         }
         while let key = queue.first, var stream = streams[key],

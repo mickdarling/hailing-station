@@ -1,29 +1,21 @@
 import Foundation
 import HailProtocol
 extension ReplyPlaybackController {
+    var holdStatus: String {
+        if holds.contains(.tapToTalk) { return "Paused while listening" }
+        return holds.contains(.externalDictation) ? "Paused for dictation" : "Waiting for you to finish"
+    }
+
     /// Capture holds reply playback; new frames queue and a user pause remains authoritative.
-    public func beginCaptureSuppression() {
+    func pauseForCapture() {
         defer { syncIdleHold() }
-        guard !isCaptureSuppressed else { return }
-        isCaptureSuppressed = true
         if !isPaused, activeKey != nil {
             player.pause()
         }
-        status = "Paused while listening"
+        status = holdStatus
     }
-    public func endCaptureSuppression(resumingPlayback: Bool = true) {
+    func resumeAfterCapture() {
         defer { syncIdleHold() }
-        guard isCaptureSuppressed else { return }
-        isCaptureSuppressed = false
-        guard resumingPlayback else {
-            if activeKey != nil || hasQueuedPlayback {
-                isPaused = true
-                status = "Paused"
-            } else {
-                status = isMuted ? "Muted" : "Ready for replies"
-            }
-            return
-        }
         guard !isPaused else {
             status = "Paused"
             return
@@ -51,7 +43,7 @@ extension ReplyPlaybackController {
     func releaseRetiredPause() {
         guard isPaused, activeKey == nil else { return }
         isPaused = false
-        status = isCaptureSuppressed ? "Paused while listening" : (isMuted ? "Muted" : "Ready for replies")
+        status = isCaptureSuppressed ? holdStatus : (isMuted ? "Muted" : "Ready for replies")
         drain()
     }
 
@@ -66,10 +58,11 @@ extension ReplyPlaybackController {
     /// Resume is global and idempotent, even if the row or playback owner changed before the tap.
     public func resumePlayback() {
         guard isPaused else { return }
+        checkSpeechOnset()
         defer { syncIdleHold() }
         if isCaptureSuppressed {
             isPaused = false
-            status = "Paused while listening"
+            status = holdStatus
             return
         }
         guard let key = activeKey, prepareProactiveAudibility() else {
@@ -95,13 +88,13 @@ extension ReplyPlaybackController {
         let canUnmute = !isMuted || prepareProactiveAudibility()
         isMuted.toggle()
         player.setMuted(isMuted)
-        status = isCaptureSuppressed ? "Paused while listening" : playingStatus
+        status = isCaptureSuppressed ? holdStatus : playingStatus
         if !canUnmute { drain() }
     }
 }
 extension ReplyPlaybackController {
     public var statusForControls: String {
-        if isCaptureSuppressed { return "Paused while listening" }
+        if isCaptureSuppressed { return holdStatus }
         guard let presentationForControls else { return status }
         return presentationStatuses[presentationForControls.id] ?? status
     }
@@ -181,6 +174,7 @@ extension ReplyPlaybackController {
         playbackOrder = []
         activeKey = nil
         queue = [key] + queue.filter { $0 != key }
+        if !holds.isEmpty { replayOverride = key }
         streams[key] = ReplyStreamState(segments: Dictionary(uniqueKeysWithValues: audio.map { ($0.sequence, $0) }))
         idleWatch.aheadUntil = idleNow()
         idleWatch.bufferedUntil = idleNow()

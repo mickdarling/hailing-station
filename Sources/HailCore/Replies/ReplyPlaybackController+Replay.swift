@@ -1,8 +1,7 @@
 import Foundation
 import HailProtocol
 
-/// Completion order, independent of which reply is being replayed. Live streams own their own
-/// buffers. Only complete, contiguous replies enter this in-memory archive.
+/// Stores complete, contiguous replies in completion order, independent of replay order.
 struct ReplyReplayArchive {
     private struct Entry {
         let key: ReplyStreamKey
@@ -64,8 +63,7 @@ extension ReplyPlaybackController {
         updateReplayExpiries()
     }
 
-    // Capture can stall silently after the active player watchdog has stopped. One timer
-    // covers all completed updates, including the case where quiet buffers keep arriving.
+    // One timer expires completed updates even if capture stalls or stays quiet after playback.
     func updateReplayExpiries() {
         cancelReplayExpiry?()
         cancelReplayExpiry = nil
@@ -84,15 +82,14 @@ extension ReplyPlaybackController {
         }
     }
 
-    /// Retire the entire endpoint synchronously. Leave other endpoints' FIFO turns alone and
-    /// keep completed keys so late frames cannot restart them.
+    /// Retire only this endpoint synchronously. Keep completed keys so late frames cannot restart playback.
     func resetPlayback(for endpoint: HostEndpoint.Identifier) {
         privateClips[endpoint] = nil
         // An idle Pause loses its only Resume control with the latest row.
         if isPaused, livePlaybackOwnerID == nil, lastKey?.endpointID == endpoint {
             player.cancel()
             isPaused = false
-            status = isCaptureSuppressed ? "Paused while listening" : (isMuted ? "Muted" : "Ready for replies")
+            status = isCaptureSuppressed ? holdStatus : (isMuted ? "Muted" : "Ready for replies")
         }
         archive.removeAll(for: endpoint)
         updateReplayExpiries()
@@ -158,13 +155,12 @@ extension ReplyPlaybackController {
 
     private func canReplay(_ key: ReplyStreamKey) -> Bool {
         if archive[key]?.first?.reply?.sessionUpdateID != nil { _ = replayPolicyRevision }
-        return !isCaptureSuppressed && (activeKey == nil || activeKey == key) && proactiveReplayAllowed(key)
+        return !holds.contains(.tapToTalk) && (activeKey == nil || activeKey == key) && proactiveReplayAllowed(key)
     }
-
     public func replayLatest() { replay(lastKey, fromRow: false) }
     public func replay(for id: String) { replay(archive.key(for: id), fromRow: true) }
     private func replay(_ requested: ReplyStreamKey?, fromRow: Bool) {
-        guard !isCaptureSuppressed else {
+        guard !holds.contains(.tapToTalk) else {
             status = "Replay available after listening"
             return
         }
@@ -182,12 +178,14 @@ extension ReplyPlaybackController {
         playbackGeneration &+= 1
         let generation = playbackGeneration
         playbackOrder = [key]
+        if !holds.isEmpty { replayOverride = key }
         activeKey = key
         do {
             try player.replaceQueue(with: audio) { [weak self] in
                 self?.playbackFinished(key, generation: generation)
             }
             noteReplay(audio)
+            armHoldLimits()
             setPresentationStatus(nil, for: key)
             isPaused = false
             syncIdleHold()

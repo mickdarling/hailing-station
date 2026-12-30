@@ -45,6 +45,7 @@ public final class HostConnectionStore {
             if oldValue !== ambientController { oldValue?.privacyExit.stop() }
             ambientController?.reconnect.controller = ambientController
             ambientController?.reconnect.store = self
+            updateSpeechPermission()
         }
     }
     /// Which overheard turns hosts should send (#398): `off`, `owner` or `everyone`; re-sent to each capable host as it
@@ -114,6 +115,7 @@ public final class HostConnectionStore {
                 // An Off notice can settle Privacy even when the Stop never arrived on this socket.
                 if !replyPrivacyHolds.contains(host) { releasePrivacyPause(host) }
             }
+            updateSpeechPermission()
         }
     }
     // A tap during a socket gap has no host acknowledgement. A fresh Off snapshot cannot undo it.
@@ -218,6 +220,19 @@ extension HostConnectionStore {
             authorizePrivateClips(host)
         }
         onReplyFrame = { playback.ingest($0) }
+        updateSpeechPermission()
+    }
+
+    /// Only the current public microphone can delay playback. In particular the private
+    /// exit recognizer has no binding here. Reset private queues before releasing any hold.
+    fileprivate func updateSpeechPermission() {
+        guard let speech = replyPlayback?.holdState.speech else { return }
+        guard let controller = ambientController, controller.isListening, controller.pausedReason == nil,
+              let binding = controller.binding, let snapshot = snapshots[binding.hostID],
+              snapshot.state == .ready, snapshot.connectionGeneration == binding.connectionGeneration,
+              !replyPrivacyHolds.contains(binding.hostID), !privacyBlocksCapture(binding.hostID),
+              privacySwitch(binding.hostID).shown == .confirmedNotPrivate else { return speech.allow(false) }
+        speech.allow(true)
     }
 
     private func resetReplyAudio(_ host: HostEndpoint.Identifier) {
@@ -460,6 +475,7 @@ extension HostConnectionStore {
         recordDiagnostics(from: previous, to: snapshot.state)
         if snapshot.state == .ready, previous != .ready { hostBecameReady(snapshot.id) }
         if snapshot.state != .ready { forgetModes(snapshot.id) }
+        if generationChanged || previous != snapshot.state { updateSpeechPermission() }
     }
 
     /// Availability losses retire permits at the edge, even if a restore arrives before observers run.
@@ -797,6 +813,7 @@ extension HostConnectionStore {
     }
 
     private func receiveDuckMode(_ status: DuckModeStatus, fromSnapshot: Bool, host: HostEndpoint.Identifier) {
+        defer { updateSpeechPermission() }
         updatePrivacyHold(status, fromSnapshot: fromSnapshot, host: host)
         if !fromSnapshot {
             ambientController?.privacyExit.receive(status, host: host, store: self, connection: connections[host])
@@ -2048,6 +2065,7 @@ extension AmbientListeningController {
 
     /// Reports "listening or paused" once per change (see `onListeningChange`).
     func reportActivity() {
+        reconnect.store?.updateSpeechPermission()
         let active = isListening || pausedReason != nil
         guard active != reportedActivity else { return }
         reportedActivity = active
@@ -2295,6 +2313,7 @@ extension AmbientListeningController {
         guard isListening, let streamer, streamer.isStreaming else { return false }
         self.binding = binding
         preference?.remember(binding)
+        reconnect.store?.updateSpeechPermission()
         sendFailure = nil
         sendFailureCause = nil
         streamer.resumeTransport()
