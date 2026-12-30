@@ -46,6 +46,10 @@ struct StationScreen<Header: View, Listening: View, Pane: View, Dock: View, Rout
                                 Label("Privacy is not confirmed yet. Waiting for the Mac.", systemImage: "clock")
                                     .font(.callout).padding(.horizontal, 12)
                                     .accessibilityIdentifier("station.rail.privacy-pending")
+                            } else if case .status(let privacy) = dockPrivacy?.privacy, privacy.heldElsewhere {
+                                Label(privacy.detail, systemImage: "iphone.and.arrow.forward")
+                                    .font(.callout).padding(.horizontal, 12)
+                                    .accessibilityIdentifier("station.rail.privacy-elsewhere")
                             }
                             if listeningDetails {
                                 Text(railDetail).font(.callout).padding(.horizontal, 12)

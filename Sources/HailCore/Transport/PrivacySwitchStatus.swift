@@ -15,6 +15,8 @@ public struct PrivacyRequest: Equatable, Sendable {
 public struct PrivacySwitchLocal: Equatable, Sendable {
     public var request: PrivacyRequest?
     public var listeningStopped = false
+    /// The last explicit Off left another device holding the next start. Cleared with the live notice or socket.
+    var heldElsewhere = false
 
     public init(request: PrivacyRequest? = nil, listeningStopped: Bool = false) {
         (self.request, self.listeningStopped) = (request, listeningStopped)
@@ -45,6 +47,11 @@ public struct PrivacySwitchStatus: Equatable, Sendable {
     public let shown: Shown
     /// A tap is waiting for the host's notice.
     public let pending: Bool
+    /// Another holder is a reason to retry Off, never confirmation of this stream's privacy.
+    public let heldElsewhere: Bool
+
+    /// Direction for the next explicit tap once the control is enabled.
+    public var nextRequestOn: Bool { !isPrivate && !heldElsewhere }
 
     /// The only states in which the switch and indicator say private: both confirmed by the host.
     public var isPrivate: Bool { shown == .confirmedPrivate || shown == .privateListeningUnavailable }
@@ -53,8 +60,9 @@ public struct PrivacySwitchStatus: Equatable, Sendable {
     /// `requested`: a tap still waiting for its notice, if any. `listeningStopped`: the stream ended on this
     /// connection and this device is no longer listening.
     public init(ready: Bool, duck: DuckModeStatus?, requested: PrivacyRequest?, listeningStopped: Bool = false,
-                now: Date = Date()) {
+                heldElsewhere: Bool = false, now: Date = Date()) {
         pending = ready && requested.map { now < $0.at.addingTimeInterval(Self.pendingTimeout) } == true
+        self.heldElsewhere = ready && heldElsewhere && requested?.on != true
         guard ready, !pending, let duck else {
             shown = .unconfirmed
             return
@@ -78,6 +86,9 @@ public struct PrivacySwitchStatus: Equatable, Sendable {
 
     public var detail: String {
         if pending { return "Waiting for the Mac to confirm." }
+        if heldElsewhere {
+            return "Privacy was on for another device. Turn it off there, then retry Off here."
+        }
         switch shown {
         case .confirmedPrivate: return "The Mac confirmed privacy. It is only listening for its name."
         case .privateListeningUnavailable:

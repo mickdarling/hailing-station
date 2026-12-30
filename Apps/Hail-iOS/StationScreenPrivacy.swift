@@ -29,12 +29,14 @@ struct StationScreenPrivacy: Equatable {
     var label: StationPrivacyLabel {
         guard case .status(let status) = privacy else { return .unavailable }
         if status.pending { return .waiting }
+        if status.heldElsewhere, intent != nil { return .retryOff }
         if status.isPrivate { return .on }
         guard intent != nil else { return .unavailable }
         return status.shown == .confirmedNotPrivate ? .off : .unknown
     }
 
     var title: String {
+        if label == .retryOff { return label.rawValue }
         if case .status(let status) = privacy, status.isPrivate { return "Leave private mode" }
         return "Go private"
     }
@@ -59,7 +61,7 @@ struct StationScreenPrivacy: Equatable {
         }
         privacy = .status(settings.privacy)
         intent = settings.canRequestPrivacy && !settings.privacy.pending
-            ? .privacy(!settings.privacy.isPrivate, host: host.id, generation: host.connectionGeneration) : nil
+            ? .privacy(settings.privacy.nextRequestOn, host: host.id, generation: host.connectionGeneration) : nil
     }
 }
 
@@ -68,6 +70,7 @@ enum StationPrivacyLabel: String {
     case off = "Privacy off"
     case unknown = "Go private"
     case waiting = "Privacy pending"
+    case retryOff = "Retry Privacy Off"
     case unavailable = "Privacy N/A"
     case stop = "Stop mic"
 
@@ -77,6 +80,7 @@ enum StationPrivacyLabel: String {
         case .off: "lock.open"
         case .unknown: "lock"
         case .waiting: "clock"
+        case .retryOff: "arrow.clockwise"
         case .unavailable: "lock.slash"
         case .stop: "mic.slash"
         }
@@ -129,6 +133,7 @@ struct StationPrivacyButton: View {
     private var hint: String {
         switch label {
         case .waiting: "Waiting for the Mac to confirm."
+        case .retryOff: "Turn Privacy off on the other device first, then retry here."
         case .unavailable: "Privacy requires a connected Mac that supports it."
         case .on: "Leave private mode"
         case .off, .unknown: "Go private"

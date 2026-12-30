@@ -469,20 +469,22 @@ struct PrivacySwitchView: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let status = connections.privacySwitch(hostID, listening: listening, now: context.date)
+            let generation = connections.snapshots[hostID]?.connectionGeneration
             VStack(alignment: .leading, spacing: 4) {
-                Toggle(isOn: Binding(get: { status.isPrivate }, set: { on in
-                    Task { try? await connections.setPrivacy(on: on, host: hostID) }
-                })) {
+                PrivacySwitchControl(status: status, request: { on in
+                    Task {
+                        let current = connections.privacySwitch(hostID)
+                        guard let generation, connections.snapshots[hostID]?.connectionGeneration == generation,
+                              !current.pending, current.nextRequestOn == on else { return }
+                        try? await connections.setPrivacy(on: on, host: hostID)
+                    }
+                }, title: {
                     Label(status.title, systemImage: status.isPrivate ? "lock.fill" : "mic.fill")
                         .accessibilityIdentifier(status.shown == .privateListeningUnavailable
                             ? "station.privacy-unavailable" : "station.privacy-title")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(status.isPrivate ? Color.green : Color.orange)
-                }
-                .disabled(status.pending)
-                .accessibilityLabel("Privacy")
-                .accessibilityValue(status.title)
-                .accessibilityHint("Turns privacy on or off on the Mac. It shows private only once the Mac confirms.")
+                })
                 .accessibilityIdentifier("station.privacy-switch")
                 HStack(spacing: 6) {
                     if status.pending {
@@ -501,7 +503,7 @@ struct PrivacySwitchView: View {
     }
 
     private func detail(for status: PrivacySwitchStatus) -> String {
-        guard status.isPrivate, !listening, let controller = connections.ambientController,
+        guard status.isPrivate, !status.heldElsewhere, !listening, let controller = connections.ambientController,
               controller.ambientEnabled, controller.handoff == nil else { return status.detail }
         return "Ambient is paused here. Listening can resume when the Mac confirms privacy is off."
     }

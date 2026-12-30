@@ -932,6 +932,10 @@ transport. The regression tests use synthetic buffers and a fake child, with no 
 
 - **Private** only while the host has confirmed privacy on, on a ready connection.
 - **Not private** when the host has confirmed it off.
+- **Retry Privacy Off** (#1653) appears when the host answers Off with `held_elsewhere`. For example, if a phone
+  still holds Privacy, turn it off on the phone first, then retry on the Mac. There is no release broadcast.
+  Station keeps capture blocked and preserves any live stream notice. The other device's hold alone cannot
+  confirm Privacy here. Each retry sends one Off. Refreshing the display sends nothing.
 - **Recording may be on** for everything unconfirmed: no notice yet, a connection that is connecting or dropped, an on notice past its end, or a tap still waiting for its notice. A waiting tap shows a spinner and disables the switch for up to ten seconds; then the switch shows the host's last confirmed state again.
 - **Privacy on · listening unavailable** (`station.privacy-unavailable`) when privacy is confirmed and either the host ended the stream or local capture stopped on the same connection (#1596). Choose **Leave private mode** even if there is no microphone input. The Mac can release the reply hold with no running child. Wait for confirmation, then start listening separately. A route change, including connecting or disconnecting Bluetooth headphones, never requests Off.
 - A dropped or reconnected connection clears the indicator and any waiting tap.
