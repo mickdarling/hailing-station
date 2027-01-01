@@ -168,6 +168,29 @@ public struct PolicyFile: PolicyStore, PolicyChangeTracking {
         let durabilityFailure = try write(policy, in: dir, synchronizeDirectory: synchronizeDirectory)
         return PolicyUpdate(policy: policy, durabilityFailure: durabilityFailure)
     }
+    /// Keep the writer lock through the guarded tmux operation. A recovery request cannot edit
+    /// grants, and an out-of-band file or directory replacement invalidates the transaction.
+    func replaceBinding(
+        for target: String, verifiedBinding: @Sendable (Policy) async throws -> String,
+        didCommit: @Sendable (PolicyUpdate) async throws -> Void
+    ) async throws {
+        guard let dir = try openDirectory() else { throw Self.unwritable(directory) }
+        defer { close(dir) }
+        try lock(dir, waitBetweenAttempts: { usleep($0) })
+        defer { flock(dir, LOCK_UN) }
+        let before = try read(in: dir)
+        var next = before.policy
+        let binding = try await verifiedBinding(before.policy)
+        guard next.targets[target]?.tier == .open, !binding.isEmpty,
+              next.targets[target]?.binding != binding, try observation() == before.observation else {
+            throw PolicyFileError.busy(path.path)
+        }
+        next.targets[target]?.binding = binding
+        let failure = try write(next, in: dir, synchronizeDirectory: { fsync($0) })
+        // Keep competing writers out until memory and the audit trail have observed this commit.
+        try await didCommit(PolicyUpdate(policy: next, durabilityFailure: failure))
+    }
+
     /// Replaces a missing or malformed regular policy while holding the writer lock. `update` is the normal
     /// mutation path; this unconditional write exists for tests and an eventual explicit repair command.
     public func save(_ policy: Policy) throws {

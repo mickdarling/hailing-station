@@ -11,9 +11,10 @@ public enum ConnectionProbeDaemon {
         log: @escaping @Sendable (WebSocketListenerEvent) -> Void
     ) async throws {
         // One writer per audit directory: a second `AuditLog` on the same day's file is refused `inUse`.
+        let audit = AuditLog(directory: AuditHistory.standard().directory)
         let (listener, replyEndpoint) = try await compose(
             try runtimeOptions(arguments), host: host, hostName: hostName,
-            audit: AuditLog(directory: AuditHistory.standard().directory), log: log
+            audit: audit, log: log
         )
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
@@ -40,9 +41,21 @@ public enum ConnectionProbeDaemon {
             termination.cancel()
             interruption.cancel()
         }
+        try await serve(listener, replyEndpoint: replyEndpoint, host: host, audit: audit)
+    }
+
+    private static func serve(
+        _ listener: WebSocketListener, replyEndpoint: LocalReplyEndpoint?, host: HailHost, audit: AuditLog
+    ) async throws {
         do {
             _ = try await listener.start()
             try await replyEndpoint?.start()
+            #if os(macOS)
+            let control = try replyEndpoint.map { _ in
+                try LocalTargetControl.start(host: host, file: .standard(), audit: audit)
+            }
+            defer { control?.cancel() }
+            #endif
             await listener.waitUntilStopped()
             await replyEndpoint?.stop()
         } catch {

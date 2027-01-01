@@ -1,5 +1,19 @@
 public import Foundation
 
+/// The policy file's shape is wrong for this daemon.
+public enum PolicyFormatError: Error, Equatable, Sendable {
+    case unsupportedVersion(Int)
+    case unknownKeys([String])
+    case invalidGuardPattern(String)
+    case emptyGuardPatterns
+    case duplicateGuardName(String)
+    case emptyTargetID
+    case emptyBinding(String)
+    case missingVersion
+    case invalidRateLimit(Int)
+    case invalidVoiceGuards(String)
+}
+
 /// The on-disk form of `Policy` (#41 item 1): versioned, unknown keys refused, default guard list omitted,
 /// sorted keys. The signature (host key, #39) covers these bytes.
 extension Policy {
@@ -81,7 +95,9 @@ extension Decoder {
 }
 
 extension TargetPolicy {
-    enum CodingKeys: String, CodingKey, CaseIterable { case tier, capture, binding }
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case tier, capture, binding, allowedRotationCommands, recoveryPeers
+    }
 
     public init(from decoder: any Decoder) throws {
         try decoder.refuseUnknownKeys(besides: CodingKeys.self)
@@ -89,6 +105,23 @@ extension TargetPolicy {
         tier = try container.decode(Tier.self, forKey: .tier)
         capture = try container.decode(Bool.self, forKey: .capture)
         binding = try container.decode(String.self, forKey: .binding)
+        if container.contains(.allowedRotationCommands) {
+            allowedRotationCommands = try container.decode([[String]].self, forKey: .allowedRotationCommands)
+        }
+        if container.contains(.recoveryPeers) {
+            recoveryPeers = try container.decode([String].self, forKey: .recoveryPeers)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(tier, forKey: .tier)
+        try container.encode(capture, forKey: .capture)
+        try container.encode(binding, forKey: .binding)
+        if !allowedRotationCommands.isEmpty {
+            try container.encode(allowedRotationCommands, forKey: .allowedRotationCommands)
+        }
+        if !recoveryPeers.isEmpty { try container.encode(recoveryPeers, forKey: .recoveryPeers) }
     }
 }
 
