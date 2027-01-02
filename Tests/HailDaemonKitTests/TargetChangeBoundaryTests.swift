@@ -3,6 +3,61 @@ import Testing
 @testable import HailDaemonKit
 
 @Suite struct TargetChangeBoundaryTests {
+    @Test func controlCreatesPrivatePolicyDirectoryOnFirstStart() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hc-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = PolicyFile(directory: directory)
+        let host = try HailHost(registry: Registry(), store: file)
+        let audit = AuditLog(directory: directory.appendingPathComponent("audit"))
+        #expect(try PolicyFile.info(directory) == nil)
+        let control = try LocalTargetControl.start(host: host, file: file, audit: audit)
+        defer { control.cancel() }
+        let info = try #require(try PolicyFile.info(directory))
+        #expect(info.st_uid == getuid())
+        #expect(info.st_mode & 0o777 == 0o700)
+        #expect(try PolicyFile.info(file.path) == nil)
+        let socket = LocalTargetControl.socketURL(directory: directory, pid: getpid())
+        let created = try #require(try PolicyFile.info(socket))
+        #expect(created.st_mode & S_IFMT == S_IFSOCK)
+        control.cancel()
+        #expect(try PolicyFile.info(socket) == nil)
+    }
+
+    @Test func controlPreparesPrivateDirectoryBeforeCheckingSocketLength() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hc-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = PolicyFile(directory: root.appendingPathComponent(String(repeating: "a", count: 104)))
+        let host = try HailHost(registry: Registry(), store: file)
+        let audit = AuditLog(directory: root.appendingPathComponent("audit"))
+        #expect(throws: LocalReplyEndpointError.invalidSocketPath) {
+            try LocalTargetControl.start(host: host, file: file, audit: audit).cancel()
+        }
+        let info = try #require(try PolicyFile.info(file.directory))
+        #expect(info.st_uid == getuid())
+        #expect(info.st_mode & 0o777 == 0o700)
+        #expect(try PolicyFile.info(file.path) == nil)
+    }
+
+    @Test func controlRejectsSymlinkAndWritableAncestor() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hc-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try PolicyFile(directory: root).createDirectoryIfMissing()
+        let file = PolicyFile(directory: root.appendingPathComponent("config"))
+        let host = try HailHost(registry: Registry(), store: file)
+        let audit = AuditLog(directory: root.appendingPathComponent("audit"))
+        try FileManager.default.createSymbolicLink(at: file.directory, withDestinationURL: root)
+        #expect(throws: PolicyFileError.self) {
+            try LocalTargetControl.start(host: host, file: file, audit: audit).cancel()
+        }
+        try FileManager.default.removeItem(at: file.directory)
+        try #require(chmod(root.path, 0o777) == 0)
+        let resolved = try LocalReplyEndpoint.resolvedDirectory(root)
+        #expect(throws: LocalReplyEndpointError.failed("socket path has an unsafe ancestor: \(resolved.path)")) {
+            try LocalTargetControl.start(host: host, file: file, audit: audit).cancel()
+        }
+    }
+
     @Test func exactOwnerVectorStillCannotInsertShellOrTmuxSyntax() {
         let process = RotationProcess(trustedBinary: { _ in true })
         var grant = TargetPolicy(tier: .open, binding: "$1@1/%1:42")

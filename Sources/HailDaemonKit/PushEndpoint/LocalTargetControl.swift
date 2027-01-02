@@ -10,6 +10,9 @@ package enum LocalTargetControl {
     }
 
     private static func checkedSocketURL(for file: PolicyFile) throws -> URL {
+        try file.createDirectoryIfMissing()
+        guard let info = try PolicyFile.info(file.directory) else { throw LocalReplyEndpointError.invalidSocketPath }
+        try PolicyFile.check(info, at: file.directory, type: S_IFDIR)
         let directory = try LocalReplyEndpoint.resolvedDirectory(file.directory)
         try LocalReplyEndpoint.checkSocketAncestors(directory)
         guard let dir = try PolicyFile(directory: directory).openDirectory() else {
@@ -19,7 +22,9 @@ package enum LocalTargetControl {
         return socketURL(directory: directory, pid: getpid())
     }
 
-    static func start(host: HailHost, file: PolicyFile, audit: AuditLog) throws -> any DispatchSourceRead {
+    struct Listener { let cancel: () -> Void }
+
+    static func start(host: HailHost, file: PolicyFile, audit: AuditLog) throws -> Listener {
         let url = try checkedSocketURL(for: file)
         let server = try listen(at: url)
         guard let created = try? PolicyFile.info(url), created.st_uid == geteuid(),
@@ -51,13 +56,14 @@ package enum LocalTargetControl {
                 }
             }
         }
-        source.setCancelHandler {
-            close(server)
+        source.setCancelHandler { close(server) }
+        source.resume()
+        return Listener {
+            guard !source.isCancelled else { return }
+            source.cancel()
             if let current = try? PolicyFile.info(url),
                current.st_dev == created.st_dev, current.st_ino == created.st_ino { unlink(url.path) }
         }
-        source.resume()
-        return source
     }
 
     private static func listen(at url: URL) throws -> Int32 {

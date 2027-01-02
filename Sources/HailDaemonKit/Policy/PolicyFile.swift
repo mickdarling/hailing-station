@@ -1,4 +1,5 @@
 public import Foundation
+import Synchronization
 
 /// Where the policy lives between runs (#41 item 1). `HailHost` loads it once and saves after every
 /// change; both calls are synchronous so a change is committed under the host's isolation with no
@@ -33,6 +34,7 @@ struct PolicyObservation: Equatable, Sendable {
     /// Nil always accompanies the empty policy in an observed read.
     let identity: PolicyFileIdentity?
     var directory: PolicyDirectoryIdentity?
+    var retiringTarget: String?
 }
 
 struct ObservedPolicy: Sendable {
@@ -139,7 +141,29 @@ public struct PolicyFile: PolicyStore, PolicyChangeTracking {
     func load(beforeDecode: () -> Void) throws -> Policy {
         try loadObserved(beforeDecode: beforeDecode).policy
     }
-    func loadObserved() throws -> ObservedPolicy { try loadObserved(beforeDecode: {}) }
+    /// The host and control listener can construct separate stores for the same policy.
+    /// Only tracked host reads omit the rotating grant. Persistence always sees the complete policy.
+    private static let rotations = Mutex<[String: String]>([:])
+    private var retiringTarget: String? { Self.rotations.withLock { $0[directory.path] } }
+
+    /// Serialize with actor reads already in flight. retire also drains concurrent sink observations.
+    #if os(macOS)
+    func retire(_ target: String, on host: isolated HailHost) throws {
+        guard !host.lockdown.isOn else { throw TargetChangeError.policyUnavailable }
+        Self.rotations.withLock { $0[directory.path] = target }
+        host.targetPolicy.retire(target)
+    }
+    #endif
+
+    func loadObserved() throws -> ObservedPolicy {
+        let read = try loadObserved(beforeDecode: {})
+        guard let target = retiringTarget else { return read }
+        var policy = read.policy
+        policy.deny(target)
+        var stamp = read.observation
+        stamp.retiringTarget = target
+        return ObservedPolicy(policy: policy, observation: stamp)
+    }
     func loadObserved(beforeDecode: () -> Void) throws -> ObservedPolicy {
         guard let dir = try openDirectory() else {
             return ObservedPolicy(policy: Policy(), observation: PolicyObservation(identity: nil))
@@ -180,13 +204,18 @@ public struct PolicyFile: PolicyStore, PolicyChangeTracking {
         defer { flock(dir, LOCK_UN) }
         let before = try read(in: dir)
         var next = before.policy
-        let binding = try await verifiedBinding(before.policy)
-        guard next.targets[target]?.tier == .open, !binding.isEmpty,
-              next.targets[target]?.binding != binding, try observation() == before.observation else {
-            throw PolicyFileError.busy(path.path)
+        let failure: PolicyFileError?
+        do {
+            // The writer lock owns this retirement. Release on rollback or after rename, before reload.
+            defer { Self.rotations.withLock { $0[directory.path] = nil } }
+            let binding = try await verifiedBinding(before.policy)
+            guard next.targets[target]?.tier == .open, !binding.isEmpty,
+                  next.targets[target]?.binding != binding, try diskObservation() == before.observation else {
+                throw PolicyFileError.busy(path.path)
+            }
+            next.targets[target]?.binding = binding
+            failure = try write(next, in: dir, synchronizeDirectory: { fsync($0) })
         }
-        next.targets[target]?.binding = binding
-        let failure = try write(next, in: dir, synchronizeDirectory: { fsync($0) })
         // Keep competing writers out until memory and the audit trail have observed this commit.
         try await didCommit(PolicyUpdate(policy: next, durabilityFailure: failure))
     }
@@ -210,6 +239,12 @@ extension PolicyFile {
 
     /// Two lstats, no opens or content reads. Validate the directory even when the file is unchanged.
     func observation() throws -> PolicyObservation {
+        var stamp = try diskObservation()
+        stamp.retiringTarget = retiringTarget
+        return stamp
+    }
+
+    private func diskObservation() throws -> PolicyObservation {
         let directoryInfo = try Self.info(directory)
         if let directoryInfo { try Self.check(directoryInfo, at: directory, type: S_IFDIR) }
         let info = try Self.info(path)

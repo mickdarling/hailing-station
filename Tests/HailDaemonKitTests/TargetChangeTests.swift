@@ -4,12 +4,13 @@ import Testing
 
 /// No real tmux or policy. The runner models the server returning a PID synchronously at respawn.
 private actor RotationRunner: CommandRunner {
-    var live = "$1|20|%3|100|work"
-    var peer = "0|$2|21|%4|200|peer"
-    var after = "$1|20|%3|101|work"
+    var live = "$1|20|%3|100|work", peer = "0|$2|21|%4|200|peer", after = "$1|20|%3|101|work"
     var actions: [[String]] = []
+    private var beforeRespawn: (@Sendable () async -> Void)?
 
-    func set(live: String? = nil, peer: String? = nil, after: String? = nil) {
+    func set(live: String? = nil, peer: String? = nil, after: String? = nil,
+             beforeRespawn: (@Sendable () async -> Void)? = nil) {
+        self.beforeRespawn = beforeRespawn
         if let live { self.live = live }
         if let peer { self.peer = peer }
         if let after { self.after = after }
@@ -21,6 +22,7 @@ private actor RotationRunner: CommandRunner {
             return .init(exitCode: 0, stdout: "0|\(live)\n\(peer)\n")
         }
         actions.append(arguments)
+        await beforeRespawn?()
         live = after
         return .init(exitCode: 0, stdout: "$1@20/%3:101\n")
     }
@@ -32,10 +34,8 @@ private actor RotationRunner: CommandRunner {
         .appendingPathComponent("change-\(UUID())", isDirectory: true))
     private var audit: AuditLog { AuditLog(directory: file.directory.appendingPathComponent("audit")) }
     private let command = ["/opt/agents/agy", "--resume"]
-    private let target = "tmux:work"
-    private let peer = "tmux:peer"
-    private let old = "$1@20/%3:100"
-    private let new = "$1@20/%3:101"
+    private let target = "tmux:work", peer = "tmux:peer"
+    private let old = "$1@20/%3:100", new = "$1@20/%3:101"
 
     private func cleanup() { try? FileManager.default.removeItem(at: file.directory) }
 
@@ -170,5 +170,31 @@ private actor RotationRunner: CommandRunner {
         #expect(response.delivered == 1)
         #expect(await host.currentPolicy.targets[target]?.binding == new)
         #expect(await host.currentPolicy.targets[target]?.recoveryPeers == [peer])
+    }
+}
+
+extension TargetChangeTests {
+    @Test(arguments: [false, true])
+    func refreshDuringRotationKeepsOnlyTheChangingTargetRetired(rollback: Bool) async throws {
+        defer { cleanup() }
+        let host = try await setup()
+        let prior = await host.inputPolicyGeneration(for: target)
+        let other = await host.inputPolicyGeneration(for: peer)
+        await runner.set(after: rollback ? "$1|20|%3|102|work" : nil) {
+            #expect(await host.refreshedPolicy() != nil)
+            let fresh = await host.inputPolicyGeneration(for: target)
+            #expect(throws: HostError.self) { try fresh.requireCurrent() }
+            let unchanged = await host.inputPolicyGeneration(for: peer)
+            #expect(other.isSameGeneration(as: unchanged))
+        }
+        do {
+            try await change(rotate).apply(host: host, file: file, audit: audit)
+        } catch TargetChangeError.bindingMismatch where rollback {}
+        await runner.set()
+        #expect(await runner.actions.count == 1)
+        let restored = await host.inputPolicyGeneration(for: target)
+        try restored.requireCurrent()
+        #expect(restored.binding == (rollback ? old : new))
+        #expect(throws: HostError.self) { try prior.requireCurrent() }
     }
 }

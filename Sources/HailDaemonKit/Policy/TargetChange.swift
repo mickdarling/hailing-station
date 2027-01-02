@@ -40,7 +40,7 @@ struct TargetChange: Sendable {
                 guard policy.targets[self.target] == expected, await !host.lockdown.isOn else {
                     throw TargetChangeError.policyUnavailable
                 }
-                return try await verifiedBinding(in: policy, terminal: terminal, audit: audit, host: host)
+                return try await verifiedBinding(in: policy, terminal: terminal, audit: audit, host: host, file: file)
             } didCommit: { update in
                 try await finish(update, previous: expected.binding, host: host, audit: audit)
             }
@@ -64,7 +64,7 @@ struct TargetChange: Sendable {
     }
 
     private func verifiedBinding(
-        in policy: Policy, terminal: TmuxAdapter, audit: AuditLog, host: HailHost
+        in policy: Policy, terminal: TmuxAdapter, audit: AuditLog, host: HailHost, file: PolicyFile
     ) async throws -> String {
         let initial = try await terminal.rotationSessions()
         guard let live = initial[target], let grant = policy.targets[target],
@@ -80,8 +80,7 @@ struct TargetChange: Sendable {
         }
         // Fail closed on an unavailable audit writer before destroying a pane or granting a binding.
         try await audit.record(.targetChangeAuthorized(target: target, previous: grant.binding, actor: peer ?? "local"))
-        guard await !host.lockdown.isOn else { throw TargetChangeError.policyUnavailable }
-        host.targetPolicy.retire(target)
+        try await file.retire(target, on: host)
         let expected: String
         if peer == nil {
             guard process.isAgent(pid), process.permits(command, grant: grant) else {
