@@ -11,6 +11,9 @@ extension AuditChain {
         "revoked": ["device"], "rotated": ["key_id"],
         "connected": ["device"], "disconnected": ["device", "reason"], "allowed": ["target", "tier", "capture"],
         "denied": ["target"], "tier_changed": ["target", "tier"],
+        "target_change_authorized": ["target", "previous", "actor"],
+        "target_rotated": ["target", "previous", "binding"],
+        "target_rebound_peer": ["target", "previous", "binding", "peer"],
         "delivered": ["target", "device", "text_hash", "bytes", "confirmed", "guard_hits", "stripped"],
         "delivery_refused": ["target", "device", "reason"], "captured": ["target", "device"],
         "pushed": ["tool", "target", "bytes"], "lockdown": ["on", "reason"], "doctor_failed": ["check", "reason"]

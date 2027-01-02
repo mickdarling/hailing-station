@@ -30,6 +30,9 @@ public enum AuditEvent: Sendable, Equatable {
     case allowed(target: String, tier: String, capture: Bool)
     case denied(target: String)
     case tierChanged(target: String, tier: String)
+    case targetChangeAuthorized(target: String, previous: String, actor: String)
+    case targetRotated(target: String, previous: String, binding: String)
+    case targetReboundPeer(target: String, previous: String, binding: String, peer: String)
     /// `text` is the sanitised line as delivered; only its salted hash and length are stored.
     case delivered(target: String, device: AuditDevice, text: String, confirmed: Bool, guardHits: [String],
                    stripped: Int)
@@ -42,7 +45,8 @@ public enum AuditEvent: Sendable, Equatable {
     /// Every kind a v1 record may carry; `verify` refuses any other.
     public static let kinds: Set<String> = [
         "chain_opened", "paired", "revoked", "rotated", "connected", "disconnected", "allowed", "denied",
-        "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed"
+        "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed",
+        "target_change_authorized", "target_rotated", "target_rebound_peer"
     ]
 
     public var kind: String {
@@ -56,6 +60,9 @@ public enum AuditEvent: Sendable, Equatable {
         case .allowed: return "allowed"
         case .denied: return "denied"
         case .tierChanged: return "tier_changed"
+        case .targetChangeAuthorized: return "target_change_authorized"
+        case .targetRotated: return "target_rotated"
+        case .targetReboundPeer: return "target_rebound_peer"
         case .delivered: return "delivered"
         case .deliveryRefused: return "delivery_refused"
         case .captured: return "captured"

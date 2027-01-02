@@ -35,26 +35,15 @@ public struct TargetPolicy: Codable, Sendable, Equatable {
     /// different program under the same name and is refused until re-allowed (threat model B3). Never
     /// optional: an allow without an identity would deliver to whatever holds the name.
     public var binding: String
+    /// Exact owner-approved argv vectors. Empty lists delegate no rotation or recovery authority.
+    public var allowedRotationCommands: [[String]] = []
+    public var recoveryPeers: [String] = []
 
     public init(tier: Tier = .confirm, capture: Bool = false, binding: String) {
         self.tier = tier
         self.capture = capture
         self.binding = binding
     }
-}
-
-/// The policy file's shape is wrong for this daemon.
-public enum PolicyFormatError: Error, Equatable, Sendable {
-    case unsupportedVersion(Int)
-    case unknownKeys([String])
-    case invalidGuardPattern(String)
-    case emptyGuardPatterns
-    case duplicateGuardName(String)
-    case emptyTargetID
-    case emptyBinding(String)
-    case missingVersion
-    case invalidRateLimit(Int)
-    case invalidVoiceGuards(String)
 }
 
 /// The whole policy (#41), with file I/O and future signing separate. The versioned on-disk form refuses
@@ -85,7 +74,9 @@ public struct Policy: Codable, Sendable, Equatable {
     public mutating func allow(_ id: String, binding: String, tier: Tier = .confirm, capture: Bool = false) throws {
         guard !id.isEmpty else { throw PolicyFormatError.emptyTargetID }
         guard binding.contains(where: { !$0.isWhitespace }) else { throw PolicyFormatError.emptyBinding(id) }
-        targets[id] = TargetPolicy(tier: tier, capture: capture, binding: binding)
+        var grant = targets[id] ?? TargetPolicy(binding: binding)
+        (grant.tier, grant.capture, grant.binding) = (tier, capture, binding)
+        targets[id] = grant
     }
 
     public mutating func deny(_ id: String) {

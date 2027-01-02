@@ -5,7 +5,7 @@ extension AuditChain {
     static let maxGuardHits = 32
 
     /// The stored fields for an event, every external string cleaned and named in `untrusted`. Numbers
-    /// and booleans are the daemon's own; `text` becomes its salted hash and byte length. Both switches
+    /// and booleans are the daemon's own. Delivered text becomes its salted hash and byte length. The switches
     /// are exhaustive on purpose: a new case must be placed, and the coverage test asserts it stores
     /// something.
     func fields(for event: AuditEvent) -> ([String: AuditValue], [String]) {
@@ -23,15 +23,8 @@ extension AuditChain {
         case .disconnected(let device, let reason):
             builder.device(device)
             builder.external("reason", reason)
-        case .allowed(let target, let tier, let capture):
-            builder.external("target", target)
-            builder.own("tier", .string(AuditField.clean(tier)))
-            builder.own("capture", .bool(capture))
-        case .denied(let target):
-            builder.external("target", target)
-        case .tierChanged(let target, let tier):
-            builder.external("target", target)
-            builder.own("tier", .string(AuditField.clean(tier)))
+        case .allowed, .denied, .tierChanged, .targetChangeAuthorized, .targetRotated, .targetReboundPeer:
+            policyFields(for: event, into: &builder)
         case .lockdown(let on, let reason):
             builder.own("on", .bool(on))
             builder.external("reason", reason)
@@ -42,6 +35,33 @@ extension AuditChain {
             deliveryFields(for: event, into: &builder)
         }
         return (builder.fields, builder.untrusted.sorted())
+    }
+
+    private func policyFields(for event: AuditEvent, into builder: inout FieldBuilder) {
+        switch event {
+        case .allowed(let target, let tier, let capture):
+            builder.external("target", target)
+            builder.own("tier", .string(AuditField.clean(tier)))
+            builder.own("capture", .bool(capture))
+        case .denied(let target):
+            builder.external("target", target)
+        case .tierChanged(let target, let tier):
+            builder.external("target", target)
+            builder.own("tier", .string(AuditField.clean(tier)))
+        case .targetChangeAuthorized(let target, let previous, let actor):
+            builder.external("target", target)
+            builder.external("previous", previous)
+            builder.external("actor", actor)
+        case .targetRotated(let target, let previous, let binding),
+             .targetReboundPeer(let target, let previous, let binding, _):
+            builder.external("target", target)
+            builder.external("previous", previous)
+            builder.external("binding", binding)
+            if case .targetReboundPeer(_, _, _, let peer) = event { builder.external("peer", peer) }
+        case .chainOpened, .paired, .revoked, .rotated, .connected, .disconnected, .lockdown, .doctorFailed,
+             .delivered, .deliveryRefused, .captured, .pushed:
+            break
+        }
     }
 
     private func deliveryFields(for event: AuditEvent, into builder: inout FieldBuilder) {
@@ -70,7 +90,7 @@ extension AuditChain {
             builder.external("target", target)
             builder.own("bytes", .int(bytes))
         case .chainOpened, .paired, .revoked, .rotated, .connected, .disconnected, .allowed, .denied, .tierChanged,
-             .lockdown, .doctorFailed:
+             .lockdown, .doctorFailed, .targetChangeAuthorized, .targetRotated, .targetReboundPeer:
             break
         }
     }

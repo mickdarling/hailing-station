@@ -43,6 +43,8 @@ func makeHost(
 let usageText = """
     usage: haild targets
            haild targets allow <target-id> [--tier open|confirm|locked] [--capture]
+           haild targets rotate <target-id> -- <absolute-agent-path> [approved-args...]
+           haild targets rebind <target-id> --peer <peer-target-id>
            haild targets deny <target-id>
            haild targets tier <target-id> <open|confirm|locked>
            haild targets flush <target-id> [--yes]
@@ -152,7 +154,41 @@ func allowTarget(_ host: HailHost, _ arguments: ArraySlice<String>) async throws
         }
     }
     let allowed = try await host.allow(id, tier: tier, capture: capture)
+    if let socket = targetControlSocket() {
+        do { try await requestTargetChange(["reload"], socket: socket) } catch {
+            note("allow saved, live reload unconfirmed (\(error))")
+        }
+    }
     print("allowed \(id) at tier \(allowed.tier.rawValue)\(allowed.capture ? " with capture" : "")")
+}
+
+func targetControlSocket() -> URL? {
+    guard let status = DaemonStatus.read(from: DaemonStatus.standardFile()),
+          status.listener.state != "stopped", status.pid > 1 else { return nil }
+    return LocalTargetControl.socketURL(directory: PolicyFile.standard().directory, pid: status.pid)
+}
+
+func requestTargetChange(_ arguments: [String], socket: URL) async throws {
+    let request = try JSONEncoder().encode(arguments) + Data([10])
+    guard request.count <= 4096 else { throw ReplyClientError.failed("target request too large") }
+    let response: LocalReplyResponse
+    do { response = try await ReplyClient.transact(request, socketURL: socket) } catch ReplyClientError.unanswered {
+        throw ReplyClientError.failed("target change unconfirmed, check targets and audit before retrying")
+    }
+    guard response.delivered == 1, response.error == nil, response.code == nil else {
+        throw ReplyClientError.refused(response.error ?? "target change unconfirmed")
+    }
+}
+
+func changeTarget(_ arguments: [String]) async throws {
+    guard arguments.count >= 4,
+          (arguments[0] == "rotate" && arguments[2] == "--")
+            || (arguments[0] == "rebind" && arguments[2] == "--peer" && arguments.count == 4) else { usage() }
+    guard let socket = targetControlSocket() else { fail("target changes require a running personal terminal") }
+    do { try await requestTargetChange(arguments, socket: socket) } catch ReplyClientError.refused(let reason) {
+        fail("target change: \(reason)", code: 7)
+    }
+    print("updated binding for \(arguments[1])")
 }
 
 func manageTargets(_ host: HailHost, _ arguments: ArraySlice<String>) async throws {
@@ -161,6 +197,8 @@ func manageTargets(_ host: HailHost, _ arguments: ArraySlice<String>) async thro
         try await listTargets(host)
     case "allow":
         try await allowTarget(host, arguments.dropFirst())
+    case "rotate", "rebind":
+        try await changeTarget(Array(arguments))
     case "deny":
         guard arguments.count == 2, let id = arguments.last else { usage() }
         print(try await host.deny(id) ? "denied \(id)" : "\(id) was not allowed")

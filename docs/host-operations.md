@@ -229,6 +229,51 @@ Exit codes: 0 when held or for status; 75 only for `rate_limited` (the optional 
 3. Check the end of `haild.err.log` for `session_connected` and `session_disconnected` events.
 4. `listener_failed` with `Address already in use` means another listener holds the daemon's port on some address, often Tailscale Serve. See [Remote access through Tailscale Serve](#remote-access-through-tailscale-serve).
 
+## Rotate or recover an open tmux target (#1658)
+
+Use matching versions of the CLI and the running personal-terminal daemon. Older versions
+reject unknown policy keys and audit kinds. Rotation and peer recovery are off by default.
+To opt in, add these fields to the existing target object in the owner-only `policy.json`.
+Keep the binding set by `targets allow`.
+
+```json
+{
+  "allowedRotationCommands": [["/Users/me/bin/agy", "--resume"]],
+  "recoveryPeers": ["tmux:helper"]
+}
+```
+
+Use the canonical absolute path to a native, owner-owned `agy`, `codex`, `claude` or
+`claude.exe` binary. Writable paths shared with other users, symlinks, scripts and shell
+wrappers fail verification. Choose only trusted agent options. Each command is a complete
+argument vector with literal tokens limited to ASCII letters, digits and `_./:@+=-`.
+The target and peer session names can contain ASCII letters, digits, underscores and hyphens.
+Re-allowing a target preserves its configuration. Denying it removes that target's configuration.
+
+```sh
+haild targets rotate tmux:work -- /Users/me/bin/agy --resume
+haild targets rebind tmux:work --peer tmux:helper
+```
+
+Rotation **kills the pinned pane process** and starts the approved command with `exec`.
+Run recovery from a process descended from the named peer's pinned, live agent. Recovery
+requires an authorized, unlocked peer and a new foreground agent at one of the approved
+executable paths in the same session and pane. It does not launch a command or check its
+arguments. Both operations require an open target. The daemon checks the caller on a
+private local socket beside the policy. Same-account software can still edit unsigned policy.
+
+The daemon locks policy through verification and replaces the file atomically. A respawn
+cannot be undone if subsequent verification or persistence fails. In that case the old
+binding still refuses the new PID. The daemon records `target_change_authorized` before
+the change and `target_rotated` or `target_rebound_peer` after commit. A self-rotation
+can interrupt the CLI while the daemon finishes. For a lost response or a post-commit
+error, check `haild targets` and `haild audit tail` before taking further action.
+
+`haild status --json` lists mismatched target IDs in `bindingMismatch` and marks the
+report unhealthy. `haild doctor` prints a failed check for each rebound target. A failed
+tmux listing produces a separate failure. A successful change refreshes daemon policy
+for fresh requests. Existing streams and pending requests retain their original boundaries.
+
 ## Clear a stale prompt draft (#894)
 
 haild never types after unsent text: when a target's prompt already holds text, every delivery to it is refused (`haild.err.log` shows `tmux_input_pending reason=…`, and after an ambient request `haild doctor` warns `target_input`). `haild targets flush <target-id>` clears that text:

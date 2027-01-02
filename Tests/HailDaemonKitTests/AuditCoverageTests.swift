@@ -14,6 +14,9 @@ import Testing
         .connected(device: "ipad"), .disconnected(device: "ipad", reason: "closed"),
         .allowed(target: "tmux:a", tier: "confirm", capture: true), .denied(target: "tmux:a"),
         .tierChanged(target: "tmux:a", tier: "open"),
+        .targetChangeAuthorized(target: "tmux:a", previous: "$1@1/%1:2", actor: "local"),
+        .targetRotated(target: "tmux:a", previous: "$1@1/%1:2", binding: "$1@1/%1:3"),
+        .targetReboundPeer(target: "tmux:a", previous: "$1@1/%1:3", binding: "$1@1/%1:4", peer: "tmux:b"),
         .delivered(target: "tmux:a", device: "ipad", text: "ls", confirmed: true, guardHits: ["sudo"], stripped: 2),
         .deliveryRefused(target: "tmux:a", device: "ipad", reason: "locked"),
         .captured(target: "tmux:a", device: "ipad"), .pushed(tool: "vbsay", target: "tmux:a", bytes: 12),
@@ -36,7 +39,8 @@ import Testing
         #expect(kinds.count == Self.everyEvent.count, "kinds are distinct")
         #expect(kinds == [
             "chain_opened", "paired", "revoked", "rotated", "connected", "disconnected", "allowed", "denied",
-            "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed"
+            "tier_changed", "delivered", "delivery_refused", "captured", "pushed", "lockdown", "doctor_failed",
+            "target_change_authorized", "target_rotated", "target_rebound_peer"
         ])
     }
 

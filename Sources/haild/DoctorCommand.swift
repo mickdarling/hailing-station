@@ -17,7 +17,13 @@ func healthReport() async -> PolicyHealthReport {
         daemon: DaemonStatus.read(from: DaemonStatus.standardFile()),
         refusals: refusals, auditUnreadable: auditUnreadable
     )
-    return PolicyHealthReport(health: health, store: PolicyFile.standard(), live: await liveVoiceGuards())
+    let file = PolicyFile.standard()
+    var report = PolicyHealthReport(health: health, store: file, live: await liveVoiceGuards())
+    if let policy = try? file.load(), policy.targets.keys.contains(where: { $0.hasPrefix("tmux:") }) {
+        let terminal = TmuxAdapter(runner: ProcessCommandRunner(), tmux: tmuxPath, pollInterval: nil)
+        report.checkBindings(policy: policy, listing: try? await terminal.listTargets())
+    }
+    return report
 }
 
 /// Always exits 0 once printed: scripts read `healthy` for failures and each check's `outcome` for warnings.
@@ -114,6 +120,7 @@ func voiceGuardsMismatch(configured: String, live: LocalVoiceGuardsReport?) -> S
 struct PolicyHealthReport: Encodable {
     private let health: HealthReport
     var checks: [DoctorCheck]
+    private(set) var bindingMismatch: [String] = []
     var healthy: Bool { checks.allSatisfy { $0.outcome != .fail } }
     let voiceGuards: LocalVoiceGuardsReport.Value?
     let configuredVoiceGuards: VoiceGuards?
@@ -144,8 +151,28 @@ struct PolicyHealthReport: Encodable {
         }
     }
 
+    mutating func checkBindings(policy: Policy, listing: [AdapterTarget]?) {
+        guard let listing else {
+            checks.append(DoctorCheck(name: "target_bindings", outcome: .fail, detail: "tmux listing unavailable",
+                                      fix: "check tmux and run haild targets"))
+            return
+        }
+        for target in listing.sorted(by: { $0.name < $1.name }) {
+            let id = "tmux:\(target.name)"
+            guard let grant = policy.targets[id], let binding = target.binding,
+                  grant.binding != binding else { continue }
+            bindingMismatch.append(id)
+            checks.append(DoctorCheck(
+                name: "bindingMismatch", outcome: .fail,
+                detail: "\(AuditField.clean(id)) \(grant.tier.rawValue) rebound",
+                fix: "inspect the live pane before re-allowing it or requesting recovery from an authorized peer"
+            ))
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case cli, daemon, refusals, checks, healthy, voiceGuards, voiceGuardsEnforced, configuredVoiceGuards
+        case bindingMismatch
     }
 
     func encode(to encoder: any Encoder) throws {
@@ -154,6 +181,7 @@ struct PolicyHealthReport: Encodable {
         try container.encodeIfPresent(health.daemon, forKey: .daemon)
         try container.encodeIfPresent(health.refusals, forKey: .refusals)
         try container.encode(checks, forKey: .checks)
+        try container.encode(bindingMismatch, forKey: .bindingMismatch)
         try container.encode(healthy, forKey: .healthy)
         try container.encode(voiceGuards, forKey: .voiceGuards)
         try container.encode(live?.enforced, forKey: .voiceGuardsEnforced)
